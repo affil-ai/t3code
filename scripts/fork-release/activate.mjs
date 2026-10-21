@@ -19,7 +19,9 @@ import {
   checkDeploy,
   jobPath,
   readJson,
+  readReleaseDatabase,
   run,
+  sourceRoot,
   stateRoot,
   validateRequest,
   withLock,
@@ -27,7 +29,14 @@ import {
 } from "./release.mjs";
 import { assertIdle } from "./release-check.mjs";
 import { execute } from "./transport.mjs";
-import { publishWeb, verifyWeb } from "./web.mjs";
+import { verifyWeb } from "./web.mjs";
+import {
+  activationUnitArgs,
+  assertIndependentInstaller,
+  assertPreservedQueue,
+  runLinuxActivation,
+} from "./linux.mjs";
+import { verifyLinuxRuntime, verifyLinuxHealth, verifyLinuxProcess } from "./health.mjs";
 
 const home = process.env.T3CODE_HOME ?? join(homedir(), ".t3");
 const app = "/Applications/T3 Work.app";
@@ -211,8 +220,7 @@ export async function artifactMirror(artifact, operation) {
   }
 }
 
-async function discovery(version) {
-  const port = process.platform === "darwin" ? 3773 : 3779;
+async function discovery(version, port = process.platform === "darwin" ? 3773 : 3778) {
   const response = await fetch(`http://127.0.0.1:${port}/.well-known/t3/environment`, {
     signal: AbortSignal.timeout(3000),
   });
@@ -223,26 +231,94 @@ async function discovery(version) {
   }
 }
 
-async function linuxInstall(version, manifest, log) {
+async function linuxInstall(version, manifest, log, previous, alreadyInstalled) {
+  assertIndependentInstaller(await fs.readFile("/proc/self/cgroup", "utf8"));
+  const folder = jobPath(version);
+  const attempt = await fs.mkdtemp(join(folder, "activation-"));
+  const snapshotPath = join(attempt, "pre-handoff.json");
+  const queueSql =
+    "select run_id,thread_id,status,payload_json from orchestration_v2_projection_runs where status='queued' order by coalesce(json_extract(payload_json,'$.queuePosition'),9223372036854775807),run_id";
+  const queue = readReleaseDatabase(home, queueSql);
+  assertIdle(workloadCounts(home));
+  const snapshot = {
+    version,
+    commit: manifest.commit,
+    capturedAt: new Date().toISOString(),
+    queue,
+  };
+  await atomicJson(snapshotPath, snapshot);
+  const snapshotSha256 = createHash("sha256")
+    .update(await fs.readFile(snapshotPath))
+    .digest("hex");
   const artifact = manifest.artifacts.find((entry) => entry.platform === platform);
-  await artifactMirror(artifact, async (origin) => {
-    const current = await installedVersion();
-    const executable = join(home, "runtime/versions", current, "t3");
-    // Final observation immediately before invoking the native service updater.
-    assertIdle(workloadCounts(home));
-    await execute(executable, ["update", version, "--base-dir", home, "--yes"], {
-      env: { ...process.env, T3CODE_RELEASE_BASE_URL: origin },
-      stdio: ["ignore", log.fd, log.fd],
-    });
+  const events = [];
+  let runtime;
+  const checkpoint = async (value) => {
+    events.push({ ...value, at: new Date().toISOString() });
+    const record = {
+      version,
+      commit: manifest.commit,
+      previousVersion: previous,
+      snapshot: snapshotPath,
+      snapshotSha256,
+      ...value,
+      events,
+    };
+    await atomicJson(join(attempt, "activation.json"), record);
+    await atomicJson(join(folder, "linux-x64-activation.json"), record);
+  };
+  const health = await runLinuxActivation({
+    checkpoint,
+    update: async () => {
+      if (alreadyInstalled) return; // A retry never cuts resumed work again.
+      await artifactMirror(artifact, async (origin) => {
+        assertIdle(workloadCounts(home));
+        assertPreservedQueue(queue, readReleaseDatabase(home, queueSql));
+        await execute(
+          join(home, "runtime/versions", previous, "t3"),
+          ["update", version, "--base-dir", home, "--yes"],
+          {
+            env: { ...process.env, T3CODE_RELEASE_BASE_URL: origin },
+            stdio: ["ignore", log.fd, log.fd],
+            timeout: 10 * 60 * 1000,
+          },
+        );
+      });
+    },
+    start: (unit) =>
+      execute("systemctl", ["--user", "start", unit], {
+        stdio: ["ignore", log.fd, log.fd],
+        timeout: 120_000,
+      }),
+    serverReady: () => discovery(version),
+    verify: async () => {
+      runtime ??= await verifyLinuxRuntime(home, manifest);
+      const pid = Number(
+        run("systemctl", ["--user", "show", "t3code.service", "--property=MainPID", "--value"]),
+      );
+      const runningProcess = await verifyLinuxProcess(pid, home, manifest, runtime);
+      const result = await verifyLinuxHealth(manifest, { runtime });
+      const heldRequests = assertPreservedQueue(queue, readReleaseDatabase(home, queueSql));
+      return {
+        ...result,
+        runningProcess,
+        runtime: {
+          binarySha256: runtime.binarySha256,
+          client: {
+            commit: runtime.client.commit,
+            version: runtime.client.version,
+            indexSha256: runtime.client.indexSha256,
+            entryPath: runtime.client.entryPath,
+            entrySha256: runtime.client.entrySha256,
+            releaseMetadata: runtime.client.releaseMetadata,
+          },
+        },
+        heldRequests,
+        continuationSnapshot: snapshotPath,
+      };
+    },
   });
-  run("systemctl", [
-    "--user",
-    "is-active",
-    "t3code.service",
-    "t3code-browser-proxy.service",
-    "t3-even-terminal.service",
-    "t3-feedback-relay.service",
-  ]);
+  return health;
 }
 
 async function macInstall(version, manifest, log) {
@@ -320,17 +396,23 @@ async function macInstall(version, manifest, log) {
 }
 
 export async function activate(version) {
+  if (process.platform === "linux") {
+    assertIndependentInstaller(await fs.readFile("/proc/self/cgroup", "utf8"));
+  }
   return withLock(join(stateRoot, "activation.lock"), async () => {
     const manifest = await releaseGuard(version);
     const folder = jobPath(version);
     const receipt = join(folder, `${platform}-installed.json`);
-    if ((await installedVersion()) === version) {
+    const previous = await installedVersion();
+    const alreadyInstalled = previous === version;
+    if (alreadyInstalled) {
       // Version alone is not provenance. Unknown prior activation needs operator reconciliation.
       const prior = await readJson(receipt);
       if (prior.commit !== manifest.commit) throw Error("Installed provenance mismatch");
-      await discovery(version);
-      if (process.platform === "linux") await publishWeb(version);
-      return prior;
+      if (process.platform !== "linux") {
+        await discovery(version);
+        return prior;
+      }
     }
     const log = await fs.open(join(folder, `${platform}-install.log`), "a", 0o600);
     try {
@@ -340,11 +422,14 @@ export async function activate(version) {
         phase: "activating",
         startedAt: new Date().toISOString(),
       });
-      if (process.platform === "linux") await linuxInstall(version, manifest, log);
-      else if (process.platform === "darwin") await macInstall(version, manifest, log);
-      else throw Error("Unsupported host");
-      let healthy = false;
-      for (let attempt = 0; attempt < 30; attempt++) {
+      const linuxHealth =
+        process.platform === "linux"
+          ? await linuxInstall(version, manifest, log, previous, alreadyInstalled)
+          : null;
+      if (process.platform === "darwin") await macInstall(version, manifest, log);
+      else if (process.platform !== "linux") throw Error("Unsupported host");
+      let healthy = Boolean(linuxHealth);
+      for (let attempt = 0; !healthy && attempt < 30; attempt++) {
         try {
           await discovery(version);
           healthy = true;
@@ -371,14 +456,71 @@ export async function activate(version) {
         artifacts: manifest.artifacts.map(({ platform, sha256 }) => ({ platform, sha256 })),
         phase: "installed",
         verifiedAt: new Date().toISOString(),
+        ...(linuxHealth ? { health: linuxHealth } : {}),
       };
       await atomicJson(receipt, result);
-      if (process.platform === "linux") await publishWeb(version);
+      // The public gateway serves this installed bundled client. The optional
+      // staged static payload is not the route users load at t3.olumbe.com.
       return result;
+    } catch (error) {
+      await atomicJson(join(folder, `${platform}-activation-error.json`), {
+        version,
+        commit: manifest.commit,
+        phase: "failed",
+        reason: error.message,
+        at: new Date().toISOString(),
+      });
+      throw error;
     } finally {
       await log.close();
     }
   });
+}
+
+export async function startLinuxActivation(version) {
+  validateRequest(await readJson(join(jobPath(version), "request.json")));
+  await execute(
+    "systemd-run",
+    activationUnitArgs({
+      node: process.execPath,
+      script: join(sourceRoot, "scripts/fork-release/activate.mjs"),
+      version,
+      home,
+      state: stateRoot,
+    }),
+  );
+  return readJson(join(jobPath(version), `${platform}-installed.json`));
+}
+
+/** Read-only, including on a busy host. Never starts a unit or repairs a receipt. */
+export async function verifyInstalledLinux(version) {
+  if (process.platform !== "linux") throw Error("Verify the Ubuntu target on Linux");
+  const folder = jobPath(version);
+  const request = validateRequest(await readJson(join(folder, "request.json")));
+  const manifest = await readJson(join(folder, "manifest.json"));
+  if (manifest.version !== request.version || manifest.commit !== request.commit)
+    throw Error("Manifest does not match the release request");
+  const runtime = await verifyLinuxRuntime(home, manifest);
+  const pid = Number(
+    run("systemctl", ["--user", "show", "t3code.service", "--property=MainPID", "--value"]),
+  );
+  const runningProcess = await verifyLinuxProcess(pid, home, manifest, runtime);
+  const health = await verifyLinuxHealth(manifest, { runtime });
+  return {
+    version,
+    commit: manifest.commit,
+    checkedAt: new Date().toISOString(),
+    readOnly: true,
+    runningProcess,
+    binarySha256: runtime.binarySha256,
+    client: {
+      indexSha256: runtime.client.indexSha256,
+      entryPath: runtime.client.entryPath,
+      entrySha256: runtime.client.entrySha256,
+      releaseMetadata: runtime.client.releaseMetadata,
+    },
+    health,
+  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -387,14 +529,34 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     ? qualify(version, baseline, reviewedSharedDiff, reviewPath)
     : command === "check"
       ? releaseGuard(version).then(({ version, commit }) => ({ version, commit }))
-      : command === "install"
-        ? activate(version)
-        : Promise.reject(
-            Error("Usage: activate.mjs qualify VERSION BASELINE_SHA | install VERSION"),
-          )
+      : command === "verify"
+        ? verifyInstalledLinux(version)
+        : command === "install"
+          ? process.platform === "linux"
+            ? startLinuxActivation(version)
+            : activate(version)
+          : command === "install-detached" && process.platform === "linux"
+            ? activate(version)
+            : Promise.reject(
+                Error("Usage: activate.mjs qualify VERSION BASELINE_SHA | install VERSION"),
+              )
   )
     .then((result) => console.log(JSON.stringify(result)))
-    .catch((error) => {
+    .catch(async (error) => {
+      // The detached installer owns its failure receipt. A read-only verification
+      // must not repair or overwrite release state.
+      if (command === "install-detached") {
+        try {
+          await atomicJson(join(jobPath(version), `${platform}-activation-error.json`), {
+            version,
+            phase: "failed",
+            reason: error.message,
+            at: new Date().toISOString(),
+          });
+        } catch {
+          /* Keep the original error if private state is unavailable. */
+        }
+      }
       console.error(error.message);
       process.exitCode = 1;
     });

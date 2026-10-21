@@ -55,10 +55,10 @@ export async function watchLinux(version) {
         await new Promise((resolve) => setTimeout(resolve, 30_000));
         continue;
       }
-      await activate(version); // Rechecks idle, provenance, schema, and Office, then publishes web.
+      await activate(version); // Independent unit; rechecks idle, provenance, schema, and Office.
       await atomicJson(join(folder, "handoff-linux.json"), {
         ...request,
-        phase: "ubuntu-and-web-origin-installed",
+        phase: "ubuntu-and-bundled-web-origin-verified",
         browserVerification: "pending",
         at: new Date().toISOString(),
       });

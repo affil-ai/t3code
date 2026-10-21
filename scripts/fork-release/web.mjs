@@ -25,13 +25,14 @@ export const webRoot = join(homedir(), ".local/share/t3-work-web");
 export const publicUrl = "https://t3.olumbe.com";
 const metadataFile = "fork-release.json";
 
-export async function inventory(root, prefix = "") {
+export async function inventory(root, prefix = "", skipSourceMaps = false) {
   const files = {};
   for (const entry of await fs.readdir(join(root, prefix), { withFileTypes: true })) {
     const name = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (entry.isSymbolicLink()) throw Error("Web payload contains a symlink");
-    if (entry.isDirectory()) Object.assign(files, await inventory(root, name));
+    if (entry.isDirectory()) Object.assign(files, await inventory(root, name, skipSourceMaps));
     else if (entry.isFile() && name !== metadataFile) {
+      if (skipSourceMaps && name.endsWith(".map")) continue;
       if (name.endsWith(".map") || entry.name.startsWith(".")) throw Error("Unsafe web payload");
       files[name] = createHash("sha256")
         .update(await fs.readFile(join(root, name)))
@@ -39,6 +40,17 @@ export async function inventory(root, prefix = "") {
     }
   }
   return Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+// The same-origin gateway serves the archive's bundled client, not the hosted
+// static payload. Put provenance in the bytes that actually ship in that archive.
+export async function writeBundledWebMetadata(folder, request) {
+  validateRequest(request);
+  const files = await inventory(folder, "", true);
+  if (!files["index.html"]) throw Error("Bundled web has no entrypoint");
+  const result = { ...request, url: publicUrl, delivery: "bundled-client", files };
+  await atomicJson(join(folder, metadataFile), result);
+  return result;
 }
 
 export async function verifyWeb(folder, request) {

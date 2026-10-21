@@ -51,58 +51,121 @@ Use these states in release reports:
 4. **Qualified**: installed source, protocol, schema, and Office compatibility
    pass for the exact release.
 5. **Activated**: the target host installed the release.
-6. **Published**: the matching web payload was atomically published.
-7. **Verified**: receipts, live API metadata, and browser checks pass.
+6. **Served**: the public gateway serves the installed server's bundled client
+   at the exact version.
+7. **Verified**: receipts, live API metadata, public OAuth and MCP checks, and
+   an authenticated browser session pass.
 
 A build receipt is not an install receipt. An install receipt is not web
 verification. Report Mac, Ubuntu, and public web targets separately.
 
 ## Paired release
 
-### Public web is a required Ubuntu release target
+### Public web is the installed server's bundled client
 
-`https://t3.olumbe.com` is **not** the upstream Vercel app. The existing
-`t3-work-web.service` serves `~/.local/share/t3-work-web/current` behind
-Cloudflare Access and forwards backend traffic to Ubuntu's browser proxy.
-Do not change its authentication, credentials, tunnel, or service configuration.
+`https://t3.olumbe.com` is **not** the upstream Vercel app. The gateway
+(`t3-work-web.service`) sits behind Cloudflare Access. It forwards browser
+traffic to Ubuntu's browser proxy on port 3779, and the proxy serves the
+client that ships inside the installed server archive. Only the exact MCP and
+OAuth allowlist (`/mcp`, the OAuth endpoints, and their `.well-known`
+metadata) goes directly to the server on port 3778. Do not change the
+gateway's authentication, credentials, tunnel, or service configuration.
 
-Linux `release.mjs build` now stages a production web payload from the same
-isolated commit, with production branding, no source maps, and no baked-in
-backend origin. `web/fork-release.json` records the source SHA, release version,
-and every asset checksum. Linux activation refuses to proceed without this
-payload. After the server is installed and healthy, activation publishes the
-web files through `web.mjs`. Mac-only activation does **not** publish the web.
+The static directory under `~/.local/share/t3-work-web/current` is not the UI
+users load. `web.mjs publish` can still switch it, and Linux activation still
+requires the staged `web/` payload before it will restart the server, but
+switching that directory proves nothing about the public release. Ubuntu
+activation does not publish it. Mac-only activation touches neither Ubuntu nor
+the public web. If you switch the static directory, report it as a staged
+artifact only.
 
-For existing artifacts made before this integration, run on Ubuntu:
-
-```sh
-node scripts/fork-release/web.mjs build VERSION
-node scripts/fork-release/web.mjs publish VERSION
-```
-
-Build is preparation only. Publish requires a matching Ubuntu installed receipt,
-live version, and protocol. If Ubuntu is older and busy, stage the files and
-report the pending server activation. Do not bypass the idle or compatibility
-gates, and do not call a Mac-only release a completed release of all targets.
-The public-web files have their own single-writer lock. Publication checks
-checksums and backend compatibility before the atomic symlink change. Old hashed
-assets remain available for already-open clients; no service restart is needed.
+Linux `release.mjs build` writes `fork-release.json` into the archive's
+bundled client with the source SHA, release version, and every asset
+checksum. Those are the bytes the gateway serves, so that file is the
+provenance to check. An archive built before this metadata existed carries no
+such file. For it, the gateway answers `/fork-release.json` with the client's
+HTML fallback, so a 200 at that URL is never proof on its own. Verification
+compares the exact `index.html` and entry asset bytes instead and records the
+metadata as `legacy-absent`.
 
 To finish Ubuntu and public web after an earlier Mac-only install, stage and
 qualify the matching Ubuntu release, then run
 `node scripts/fork-release/handoff.mjs start-linux VERSION` on Ubuntu.
 This starts one detached user service (`t3-fork-release.service`), not a timer.
-It waits at most 24 hours for idle, rechecks all activation guards, installs
-Ubuntu, and publishes web. It never reinstalls the Mac or cancels work.
-Inspect `handoff-linux.json`, `handoff-error.json`, and the platform install
-log. A second installer is rejected by the fixed service name and shared lock.
+It waits at most 24 hours for idle, rechecks all activation guards, and runs
+the Linux activation described below. It never reinstalls the Mac or cancels
+work. Inspect `handoff-linux.json`, `handoff-error.json`, and the platform
+install log. A second installer is rejected by the fixed service name and
+shared lock. Its final phase, `ubuntu-and-bundled-web-origin-verified`, still
+leaves browser verification pending.
 
-`web-published.json` records the previous and new directories and source SHA.
-This proves origin publication, not public browser acceptance. Verify the live
-domain in an authenticated browser, read `/fork-release.json`, and check the
-grid and New agent button. If Access requires sign-in, report that exact
-blocker; never create temporary tokens or weaken Access for verification.
-Report Mac installed, Ubuntu installed, and public-web verified separately.
+### Linux activation runs outside the server
+
+On Ubuntu, `node scripts/fork-release/activate.mjs install VERSION` dispatches
+one transient user unit, `t3-fork-activation`, with `systemd-run --wait`, and
+reads `linux-x64-installed.json` when that unit exits. The unit runs the
+installer with `install-detached`. The installer refuses to run inside the
+`t3code.service` cgroup, because the native updater restarts that service and
+would kill an installer living in it. This holds whether a chat hosted on the
+server, an SSH session, or the Mac handoff invoked it. The `start-linux`
+handoff above already runs in its own unit and calls the same activation.
+
+Before the update, the installer rechecks idle, writes a private snapshot of
+the queued runs inside its activation attempt directory, and records that
+file's SHA-256 in `linux-x64-activation.json`. The same active-work gates apply
+as on every other path. There is no force or skip flag. The installer runs the
+native updater once from a loopback-only artifact mirror. It then starts `t3code.service` and waits,
+bounded, for the direct server on port 3778 to report the exact version and
+protocol 2. Only then does it start the existing browser proxy, whose unit
+pulls in the token refresh it depends on, and then the gateway. It never mints
+a credential or edits a service.
+
+Recovery is two bounded passes, and each pass only runs `systemctl --user
+start`. A pass never repeats the update, restarts a unit, cancels work, or
+rolls back the binary or the database. A rerun of `install` for a version
+that already has a receipt with the matching commit skips the updater and only
+starts and verifies. After the second failed pass the unit exits non-zero and
+`linux-x64-activation-error.json` records the reason. Every phase is
+checkpointed in `linux-x64-activation.json`: `updating`, `updater-failed`,
+`starting-server`, `starting-proxy`, `recovering`, `recovery-required`,
+`origin-verified`, and `failed`. A failed activation needs operator
+reconciliation of the server, the snapshot, and the queue. Nothing restores
+the previous binary or database for you.
+
+### What the Ubuntu receipt proves
+
+The installed receipt's `health` block records these checks separately:
+
+- The Linux archive's size and SHA-256 match the manifest, and the installed
+  `t3` binary and every bundled client file match the archive's bytes.
+- The `t3code.service` main PID, taken from systemd and never from a process
+  name search, runs the installed release executable with the exact binary hash.
+- The direct server and the browser proxy both answer the exact version,
+  protocol 2, and the same environment ID, and the proxy returns a protocol-2
+  shell snapshot.
+- The proxy serves the exact `index.html` and entry asset bytes.
+- The public origin answers the OAuth resource and authorization metadata with
+  the HTTPS origin, and `/mcp` answers 401 with a Bearer challenge.
+- The public root route serves the same client bytes.
+
+A redirect or a 403 on the public root, or any check that needs a browser
+session, leaves the public client `inconclusive` and the receipt status
+`inconclusive` with `browserSession: pending`. That is a pending result, not a
+failure and not a pass. A receipt is evidence that one run reached
+`installed`. It is not provenance for the process running now. On Ubuntu, run
+`node scripts/fork-release/activate.mjs verify VERSION` before reporting.
+This command is read-only and can run while the host is busy. Check `verifiedAt`
+against the service's start time when consulting an earlier receipt.
+
+Finish in a browser signed in through Cloudflare Access at
+`https://t3.olumbe.com`. The page must load from that origin, the connected
+environment must show the Ubuntu environment ID and version, and a read-only
+crew and schedule smoke must pass: open an agent, list its tasks, and list the
+scheduled tasks. Change no credentials, authentication, or network settings
+to get there. If Access requires sign-in you cannot complete, report that
+exact blocker. Never create temporary tokens or weaken Access for
+verification. Report Mac installed, Ubuntu installed, and public web verified
+separately.
 
 Keep requests, receipts, web metadata, current assets, and the previous known-good
 artifacts. Delete only disposable build checkouts after preserving their logs.
@@ -170,11 +233,12 @@ does not restart Ubuntu, and records `mac-installed` instead of paired success.
 Reconcile the Ubuntu rollout separately; never report both hosts installed.
 
 The one-shot launchd job waits up to 24 hours for both hosts to be idle. It does
-not create a recurring schedule. It installs Linux through the native updater
-using a loopback-only artifact mirror. It then installs the Mac bundle through
-a graceful quit and LaunchServices relaunch. It never force-kills the app.
-This works when the initiating chat is hosted in the Mac app: the installer
-waits until the chat turn has ended.
+not create a recurring schedule. It runs `activate.mjs install` on Ubuntu over
+SSH, which dispatches the Linux activation unit and returns when that unit
+exits. It then installs the Mac bundle through a graceful quit and
+LaunchServices relaunch. It never force-kills the app. This works when the
+initiating chat is hosted in the Mac app: the installer waits until the chat
+turn has ended.
 
 The Mac must stay awake and connected. An existing launchd job is never replaced.
 Inspect its private `handoff.json`, `handoff-error.json`, and `handoff.log` before
@@ -188,10 +252,10 @@ receipt requires reconciliation; the version string alone is not provenance.
 Keep the previous runtime and app bundle. No automatic database restore or
 binary rollback is attempted after startup.
 
-The installer verifies target API versions and Linux service health. This is
-not UI acceptance. Verify local and remote threads, repository navigation,
-browser proxy access, and Office behavior in the actual clients before marking
-the release complete.
+The installer verifies target API versions, and on Ubuntu the receipt's
+`health` block. This is not UI acceptance. Verify local and remote threads,
+repository navigation, browser proxy access, and Office behavior in the actual
+clients before marking the release complete.
 
 `manifest <fork-version>` combines both local platform receipts.
 `check-deploy <fork-version>` verifies both local artifact files and reads

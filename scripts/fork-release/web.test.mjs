@@ -8,7 +8,14 @@ const assert = NodeAssert.default;
 const fs = NodeFSP;
 const { join } = NodePath;
 const { tmpdir } = NodeOS;
-import { inventory, verifyWeb, switchWeb, assertBackend, publicUrl } from "./web.mjs";
+import {
+  inventory,
+  verifyWeb,
+  switchWeb,
+  assertBackend,
+  publicUrl,
+  writeBundledWebMetadata,
+} from "./web.mjs";
 import { atomicJson } from "./release.mjs";
 
 const request = {
@@ -46,6 +53,20 @@ test("web requires matching backend version and protocol", () => {
   assert.throws(() => assertBackend(request, { ...backend, orchestrationProtocolVersion: 1 }));
 });
 
+test("bundled client carries exact provenance without hashed source maps", async (t) => {
+  const { payload } = await fixture(t);
+  await fs.writeFile(join(payload, "assets/new.js.map"), "{}");
+  const metadata = await writeBundledWebMetadata(payload, request);
+  assert.equal(metadata.delivery, "bundled-client");
+  assert.equal(metadata.commit, request.commit);
+  assert.ok(metadata.files["index.html"]);
+  assert.ok(metadata.files["assets/new.js"]);
+  assert.equal(metadata.files["assets/new.js.map"], undefined);
+  assert.deepEqual(
+    JSON.parse(await fs.readFile(join(payload, "fork-release.json"), "utf8")),
+    metadata,
+  );
+});
 test("web metadata detects wrong commit and tampered asset", async (t) => {
   const { payload } = await fixture(t);
   await assert.rejects(verifyWeb(payload, { ...request, commit: "b".repeat(40) }));

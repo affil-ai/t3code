@@ -210,6 +210,8 @@ export async function build(version) {
           join(monitor, "t3-resource-monitor"),
         );
         execute("vp", ["run", "--filter", "t3", "build"], checkout, env);
+        const { writeBundledWebMetadata } = await import("./web.mjs");
+        await writeBundledWebMetadata(join(checkout, "apps/server/dist/client"), value);
         execute(process.execPath, ["apps/server/scripts/cli.ts", "build-exe"], checkout, env);
         execute(
           process.execPath,
