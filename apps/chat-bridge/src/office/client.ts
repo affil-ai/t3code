@@ -1,5 +1,6 @@
 import { ConvexClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
+import { ConvexError } from "convex/values";
 
 import type { ModelSelection } from "../modelCommand.ts";
 import type { SlackInboxRow, SlackRelaySource } from "../slack/relay.ts";
@@ -125,7 +126,19 @@ export interface OfficeApi {
   close(): Promise<void>;
 }
 
-/** Convex owns subscription reconnects. Neither its logger nor thrown errors may expose arguments. */
+/**
+ * A Convex error as one loggable line: its message and, for a ConvexError, its data.
+ * Convex doesn't echo arguments into errors; the token is stripped anyway.
+ */
+export function describeConvexError(error: unknown, token: string): string {
+  let text = error instanceof Error ? error.message : String(error);
+  if (error instanceof ConvexError) text += ` (data: ${JSON.stringify(error.data)})`;
+  if (token.length > 0) text = text.split(token).join("[redacted]");
+  text = text.replace(/\s+/g, " ").trim();
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text || "unknown error";
+}
+
+/** Convex owns socket reconnects. Neither its logger nor thrown errors may expose arguments. */
 export class OfficeClient implements OfficeApi, SlackRelaySource {
   private readonly client: ConvexClient;
   private readonly token: string;
@@ -149,7 +162,7 @@ export class OfficeClient implements OfficeApi, SlackRelaySource {
   /** Slack requests Office verified and stored for the bridge, oldest first. */
   subscribeSlackInbox(
     onRows: (rows: ReadonlyArray<SlackInboxRow>) => void,
-    onError: () => void,
+    onError: (reason: string) => void,
   ): () => void {
     return this.client.onUpdate(
       makeFunctionReference<
@@ -159,7 +172,7 @@ export class OfficeClient implements OfficeApi, SlackRelaySource {
       >("chatBridge:slackInbox"),
       { serviceToken: this.token },
       (rows) => onRows(rows),
-      () => onError(),
+      (error) => onError(describeConvexError(error, this.token)),
     );
   }
 

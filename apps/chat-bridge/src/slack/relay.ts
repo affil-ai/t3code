@@ -22,10 +22,13 @@ export interface SlackInboxRow {
 
 /** Office's side of the relay; `OfficeClient` in production, a fake in tests. */
 export interface SlackRelaySource {
-  /** Calls `onRows` with the undelivered rows, oldest first, now and whenever they change. */
+  /**
+   * Calls `onRows` with the undelivered rows, oldest first, now and whenever they change.
+   * `onError` gets a loggable reason; after it, that subscription never updates again.
+   */
   readonly subscribeSlackInbox: (
     onRows: (rows: ReadonlyArray<SlackInboxRow>) => void,
-    onError: () => void,
+    onError: (reason: string) => void,
   ) => () => void;
   /** Marks rows delivered; marking one twice is fine. */
   readonly slackDelivered: (ids: ReadonlyArray<string>) => Promise<void>;
@@ -143,6 +146,9 @@ export const RELAY_ACK_BATCH = 10;
 /** How long a handled row is remembered on disk, well past Office's redelivery of it. */
 const RELAY_ROW_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const RETRY_DELAY_MS = 2_000;
+/** Resubscribing after an inbox query error waits this long, doubling per failure up to the cap. */
+const RESUBSCRIBE_DELAY_MS = 2_000;
+const RESUBSCRIBE_MAX_DELAY_MS = 60_000;
 /** Ids remembered after delivery, so a stale snapshot doesn't replay them. */
 const SEEN_LIMIT = 2_000;
 
@@ -288,13 +294,53 @@ export function startSlackRelay(options: {
     }
   };
 
-  const unsubscribe = options.source.subscribeSlackInbox(
-    (rows) => {
-      latest = rows;
-      fill();
-    },
-    () => options.log("Slack relay: inbox subscription failed; waiting for Convex to reconnect."),
-  );
+  let unsubscribe: (() => void) | undefined;
+  let failures = 0;
+  /**
+   * Convex reports a query that threw through `onError` and never reruns it while the
+   * socket stays up, so each error drops that subscription and opens a fresh one. The
+   * fresh snapshot's rows go through the same dedupe as any other.
+   */
+  const subscribe = () => {
+    let current = true;
+    let stop: (() => void) | undefined;
+    const subscription = options.source.subscribeSlackInbox(
+      (rows) => {
+        if (!current) return;
+        if (failures > 0) {
+          options.log(`Slack relay: inbox subscription is back after ${failures} failure(s).`);
+          failures = 0;
+        }
+        latest = rows;
+        fill();
+      },
+      (reason) => {
+        if (!current) return;
+        current = false;
+        stop?.();
+        unsubscribe = undefined;
+        failures += 1;
+        const delay = Math.min(
+          RESUBSCRIBE_DELAY_MS * 2 ** (failures - 1),
+          RESUBSCRIBE_MAX_DELAY_MS,
+        );
+        options.log(
+          `Slack relay: inbox subscription failed (${reason}); resubscribing in ${delay / 1000} s.`,
+        );
+        void sleep(delay).then(() => {
+          if (!closed) subscribe();
+        });
+      },
+    );
+    if (!current) {
+      // Failed before `subscribeSlackInbox` returned.
+      subscription();
+      return;
+    }
+    stop = subscription;
+    unsubscribe = subscription;
+  };
+  subscribe();
 
   const settled = async () => {
     while (active.size > 0) await Promise.allSettled(active);
@@ -304,7 +350,7 @@ export function startSlackRelay(options: {
     idle: settled,
     close: async () => {
       closed = true;
-      unsubscribe();
+      unsubscribe?.();
       await settled();
     },
   };

@@ -29,13 +29,18 @@ function freshStore(): BridgeStore {
 
 function fakeOffice() {
   let push: ((rows: ReadonlyArray<SlackInboxRow>) => void) | undefined;
+  let fail: ((reason: string) => void) | undefined;
+  let subscriptions = 0;
   const delivered: Array<ReadonlyArray<string>> = [];
   const waiters: Array<{ id: string; resolve: () => void }> = [];
   const source: SlackRelaySource = {
-    subscribeSlackInbox: (onRows) => {
+    subscribeSlackInbox: (onRows, onError) => {
+      subscriptions += 1;
       push = onRows;
+      fail = onError;
       return () => {
         push = undefined;
+        fail = undefined;
       };
     },
     slackDelivered: async (ids) => {
@@ -47,7 +52,15 @@ function fakeOffice() {
     source,
     delivered,
     subscribed: () => push !== undefined,
+    subscriptions: () => subscriptions,
     push: (rows: ReadonlyArray<SlackInboxRow>) => push?.(rows),
+    /** The query errors, as Convex reports it: that subscription never updates again. */
+    fail: (reason: string) => {
+      const onError = fail;
+      push = undefined;
+      fail = undefined;
+      onError?.(reason);
+    },
     /** Resolves when `id` is marked delivered. */
     deliveredOf: (id: string) => new Promise<void>((resolve) => void waiters.push({ id, resolve })),
   };
@@ -89,6 +102,45 @@ it("gives up on a row that keeps failing after three tries and marks it delivere
   office.push([row("bad"), row("good")]);
   await relay.idle();
   assert.strictEqual(tries.get("good"), 1);
+  await relay.close();
+});
+
+it("resubscribes after the inbox query errors and delivers a row from the gap once", async () => {
+  const office = fakeOffice();
+  const tries = new Map<string, number>();
+  const logs: Array<string> = [];
+  const sleeps: Array<() => void> = [];
+  const handler: SlackWebhookHandler = async (request) => {
+    const body = (await request.json()) as { event_id: string };
+    tries.set(body.event_id, (tries.get(body.event_id) ?? 0) + 1);
+    return new Response("ok");
+  };
+  const relay = connectSlackRelay({
+    transport: "office-relay",
+    source: office.source,
+    store: freshStore(),
+    chat: { webhooks: { slack: handler } },
+    log: (line) => void logs.push(line),
+    sleep: () => new Promise<void>((resolve) => void sleeps.push(resolve)),
+    timeout: () => new Promise<void>(() => {}),
+  })!;
+  office.push([row("before")]);
+  await relay.idle();
+
+  office.fail("Server Error");
+  assert.isTrue(logs.some((line) => line.includes("Server Error")));
+  assert.strictEqual(sleeps.length, 1);
+  assert.isFalse(office.subscribed());
+
+  for (const wake of sleeps.splice(0)) wake();
+  await relay.idle();
+  assert.strictEqual(office.subscriptions(), 2);
+  // The fresh snapshot still lists the handled row beside the one that queued during the gap.
+  office.push([row("before"), row("gap")]);
+  await relay.idle();
+  assert.strictEqual(tries.get("before"), 1);
+  assert.strictEqual(tries.get("gap"), 1);
+  assert.deepStrictEqual(office.delivered.flat().toSorted(), ["before", "gap"]);
   await relay.close();
 });
 
