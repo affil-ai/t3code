@@ -31,6 +31,8 @@ function fakeOffice() {
   let push: ((rows: ReadonlyArray<SlackInboxRow>) => void) | undefined;
   let fail: ((reason: string) => void) | undefined;
   let subscriptions = 0;
+  /** What a one-off read of Office's inbox returns: the undelivered rows, oldest first. */
+  let pending: ReadonlyArray<SlackInboxRow> = [];
   const delivered: Array<ReadonlyArray<string>> = [];
   const waiters: Array<{ id: string; resolve: () => void }> = [];
   const source: SlackRelaySource = {
@@ -43,6 +45,7 @@ function fakeOffice() {
         fail = undefined;
       };
     },
+    peekSlackInbox: async () => pending,
     slackDelivered: async (ids) => {
       delivered.push(ids);
       for (const waiter of waiters.filter((each) => ids.includes(each.id))) waiter.resolve();
@@ -53,6 +56,9 @@ function fakeOffice() {
     delivered,
     subscribed: () => push !== undefined,
     subscriptions: () => subscriptions,
+    setPending: (rows: ReadonlyArray<SlackInboxRow>) => {
+      pending = rows;
+    },
     push: (rows: ReadonlyArray<SlackInboxRow>) => push?.(rows),
     /** The query errors, as Convex reports it: that subscription never updates again. */
     fail: (reason: string) => {
@@ -141,6 +147,67 @@ it("resubscribes after the inbox query errors and delivers a row from the gap on
   assert.strictEqual(tries.get("before"), 1);
   assert.strictEqual(tries.get("gap"), 1);
   assert.deepStrictEqual(office.delivered.flat().toSorted(), ["before", "gap"]);
+  await relay.close();
+});
+
+/** A row whose Slack event happened at `atMs`. */
+const rowAt = (id: string, atMs: number): SlackInboxRow => ({
+  ...row(id),
+  rawBody: JSON.stringify({
+    type: "event_callback",
+    event_id: id,
+    event: { event_ts: `${atMs / 1000}` },
+  }),
+});
+
+it("resubscribes when Office holds a row over 5 minutes old that the live subscription never showed", async () => {
+  const office = fakeOffice();
+  const tries = new Map<string, number>();
+  const logs: Array<string> = [];
+  let check: (() => Promise<void>) | undefined;
+  let now = 1_000_000_000_000;
+  const relay = connectSlackRelay({
+    transport: "office-relay",
+    source: office.source,
+    store: freshStore(),
+    chat: {
+      webhooks: {
+        slack: async (request) => {
+          const body = (await request.json()) as { event_id: string };
+          tries.set(body.event_id, (tries.get(body.event_id) ?? 0) + 1);
+          return new Response("ok");
+        },
+      },
+    },
+    log: (line) => void logs.push(line),
+    sleep: async () => {},
+    timeout: () => new Promise<void>(() => {}),
+    now: () => now,
+    every: (run) => {
+      check = run;
+      return () => {};
+    },
+  })!;
+  office.push([]);
+
+  // A row the subscription hasn't shown yet, but only a minute old: no action.
+  office.setPending([rowAt("stuck", now - 60_000)]);
+  await check!();
+  assert.strictEqual(office.subscriptions(), 1);
+
+  // Over 5 minutes old and still unseen: the subscription is stale, so it's replaced.
+  now += 5 * 60_000;
+  await check!();
+  assert.strictEqual(office.subscriptions(), 2);
+  assert.isTrue(logs.some((line) => line.includes("stuck") && line.includes("resubscribing")));
+  office.push([rowAt("stuck", now - 6 * 60_000)]);
+  await relay.idle();
+  assert.strictEqual(tries.get("stuck"), 1);
+
+  // Once handled, an old row that is only waiting for its delivery mark doesn't count.
+  office.setPending([rowAt("stuck", now - 6 * 60_000)]);
+  await check!();
+  assert.strictEqual(office.subscriptions(), 2);
   await relay.close();
 });
 
@@ -248,6 +315,7 @@ it("marks rows delivered at most Office's 10 ids at a time", async () => {
         push = onRows;
         return () => {};
       },
+      peekSlackInbox: async () => [],
       slackDelivered: async (ids) => {
         if (delivered.length === 0) await handledAll;
         delivered.push(ids);

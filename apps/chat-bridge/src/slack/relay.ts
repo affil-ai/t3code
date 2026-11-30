@@ -30,6 +30,8 @@ export interface SlackRelaySource {
     onRows: (rows: ReadonlyArray<SlackInboxRow>) => void,
     onError: (reason: string) => void,
   ) => () => void;
+  /** One read of the oldest undelivered rows, outside any subscription. */
+  readonly peekSlackInbox: (limit: number) => Promise<ReadonlyArray<SlackInboxRow>>;
   /** Marks rows delivered; marking one twice is fine. */
   readonly slackDelivered: (ids: ReadonlyArray<string>) => Promise<void>;
 }
@@ -149,6 +151,11 @@ const RETRY_DELAY_MS = 2_000;
 /** Resubscribing after an inbox query error waits this long, doubling per failure up to the cap. */
 const RESUBSCRIBE_DELAY_MS = 2_000;
 const RESUBSCRIBE_MAX_DELAY_MS = 60_000;
+/** How often Office's inbox is read directly to catch a subscription that went quiet without an error. */
+const STALE_CHECK_EVERY_MS = 120_000;
+/** A row Office holds this long that the live subscription never showed means it's stale. */
+const STALE_ROW_MS = 300_000;
+const STALE_CHECK_ROWS = 10;
 /** Ids remembered after delivery, so a stale snapshot doesn't replay them. */
 const SEEN_LIMIT = 2_000;
 
@@ -180,6 +187,9 @@ export function startSlackRelay(options: {
   readonly sleep?: (ms: number) => Promise<void>;
   /** Resolves when a row has run too long; tests pass a controllable one. */
   readonly timeout?: (ms: number) => Promise<void>;
+  /** Clock and repeating timer for the stale-subscription check; tests pass controllable ones. */
+  readonly now?: () => number;
+  readonly every?: (run: () => Promise<void>, ms: number) => () => void;
 }): SlackRelay {
   const realSleep = (ms: number) =>
     new Promise<void>((resolve) => {
@@ -342,6 +352,54 @@ export function startSlackRelay(options: {
   };
   subscribe();
 
+  const now = options.now ?? Date.now;
+  /** When the check first saw a row the relay didn't know, for rows without a Slack event time. */
+  const firstUnseenAt = new Map<string, number>();
+  const checkStale = async () => {
+    if (closed || unsubscribe === undefined) return;
+    let rows: ReadonlyArray<SlackInboxRow>;
+    try {
+      rows = await options.source.peekSlackInbox(STALE_CHECK_ROWS);
+    } catch {
+      options.log("Slack relay: reading the inbox for the stale-subscription check failed.");
+      return;
+    }
+    if (closed || unsubscribe === undefined) return;
+    const known = new Set(latest.map((each) => each.id));
+    const unseen = rows.filter(
+      (each) =>
+        !known.has(each.id) &&
+        !handled.has(each.id) &&
+        !inFlight.has(each.id) &&
+        !options.store.relayRowHandled(each.id),
+    );
+    const at = now();
+    for (const id of firstUnseenAt.keys()) {
+      if (!unseen.some((each) => each.id === id)) firstUnseenAt.delete(id);
+    }
+    for (const each of unseen) {
+      if (!firstUnseenAt.has(each.id)) firstUnseenAt.set(each.id, at);
+      const since = slackEventTimeMs(each) ?? firstUnseenAt.get(each.id) ?? at;
+      if (at - since < STALE_ROW_MS) continue;
+      options.log(
+        `Slack relay: inbox row ${each.id} is ${Math.round((at - since) / 60_000)} min old and the subscription never showed it; resubscribing.`,
+      );
+      firstUnseenAt.clear();
+      unsubscribe();
+      unsubscribe = undefined;
+      subscribe();
+      return;
+    }
+  };
+  const every =
+    options.every ??
+    ((run: () => Promise<void>, ms: number) => {
+      const timer = setInterval(() => void run(), ms);
+      timer.unref();
+      return () => clearInterval(timer);
+    });
+  const stopChecking = every(checkStale, STALE_CHECK_EVERY_MS);
+
   const settled = async () => {
     while (active.size > 0) await Promise.allSettled(active);
   };
@@ -350,6 +408,7 @@ export function startSlackRelay(options: {
     idle: settled,
     close: async () => {
       closed = true;
+      stopChecking();
       unsubscribe?.();
       await settled();
     },
@@ -369,6 +428,8 @@ export function connectSlackRelay(options: {
   readonly log: (line: string) => void;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly timeout?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+  readonly every?: (run: () => Promise<void>, ms: number) => () => void;
 }): SlackRelay | undefined {
   if (options.transport !== "office-relay") return undefined;
   const handler = options.chat.webhooks.slack;
@@ -380,5 +441,7 @@ export function connectSlackRelay(options: {
     log: options.log,
     ...(options.sleep ? { sleep: options.sleep } : {}),
     ...(options.timeout ? { timeout: options.timeout } : {}),
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.every ? { every: options.every } : {}),
   });
 }

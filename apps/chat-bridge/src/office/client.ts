@@ -176,6 +176,21 @@ export class OfficeClient implements OfficeApi, SlackRelaySource {
     );
   }
 
+  async peekSlackInbox(limit: number): Promise<ReadonlyArray<SlackInboxRow>> {
+    try {
+      return await this.client.query(
+        makeFunctionReference<
+          "query",
+          { serviceToken: string; limit?: number },
+          Array<SlackInboxRow>
+        >("chatBridge:slackInbox"),
+        { serviceToken: this.token, limit },
+      );
+    } catch {
+      throw new Error("Office slackInbox failed.");
+    }
+  }
+
   async slackDelivered(ids: ReadonlyArray<string>): Promise<void> {
     try {
       await this.client.mutation(

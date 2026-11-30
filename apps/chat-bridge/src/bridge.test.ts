@@ -3006,6 +3006,7 @@ async function relayedSlack(
         push = onRows;
         return () => {};
       },
+      peekSlackInbox: async () => [],
       slackDelivered: async (ids) => {
         if (options.deliveredFails === true) throw new Error("Office is unreachable");
         delivered.push({ ids, handled: handled() });
