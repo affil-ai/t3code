@@ -318,7 +318,8 @@ export class T3Threads {
   /** The run's last assistant message, or nothing if the run ended without one. */
   async finalAnswer(threadId: string, runId: string): Promise<string | undefined> {
     // Scan with one character per item to find the message, then read it whole.
-    let afterPosition: number | undefined;
+    // Start at -1: with no position, T3 0.1.13 and later return the newest page first.
+    let afterPosition = -1;
     let answer: ReadItem | undefined;
     for (;;) {
       const page = await this.t3.call<ReadResult>("t3_thread_read", {
@@ -327,7 +328,7 @@ export class T3Threads {
         limit: SCAN_PAGE,
         runLimit: 1,
         maxCharsPerItem: 1,
-        ...(afterPosition === undefined ? {} : { afterPosition }),
+        afterPosition,
       });
       for (const item of page.items) {
         if (item.type === "assistant_message" && item.runId === runId) answer = item;
@@ -369,7 +370,8 @@ export class T3Threads {
         limit: 100,
         runLimit: 1,
         maxCharsPerItem: ACTIVITY_CHARS,
-        ...(after < 0 ? {} : { afterPosition: after }),
+        // Always sent, -1 included: with no position T3 returns the newest page first.
+        afterPosition: after,
       });
       thread = read.thread;
       for (const item of read.items) {
