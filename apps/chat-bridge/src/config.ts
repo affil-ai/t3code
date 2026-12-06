@@ -23,6 +23,8 @@ export interface BridgeConfig {
   readonly channelProjects: ReadonlyArray<ChannelRoute>;
   /** The T3 project a direct message to the bot starts its thread in. Omit to ignore direct messages. */
   readonly dmProjectId?: string | undefined;
+  /** The linked machine `dmProjectId` is on. Omit for the T3 server itself. */
+  readonly dmEnvironmentId?: string | undefined;
   /** Start each direct-message thread in a new worktree from this branch. Omit to use the project root. */
   readonly dmWorktreeFrom?: string | undefined;
   /** Slack user ids who may use the bot. Everyone else gets a short refusal. */
@@ -154,9 +156,11 @@ function parseRoute(entry: unknown): ChannelRoute {
   const match = optionalText(entry, "match");
   const worktreeFrom = optionalText(entry, "worktreeFrom");
   const note = optionalText(entry, "note");
+  const environmentId = optionalText(entry, "environmentId");
   return {
     channelId: entry.channelId,
     projectId: entry.projectId,
+    ...(environmentId === undefined ? {} : { environmentId }),
     ...(match === undefined ? {} : { match }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(note === undefined ? {} : { note }),
@@ -213,8 +217,10 @@ function parseThreadRoute(raw: Record<string, unknown>, field: string): ThreadRo
     fail(`${field}.projectId is required.`);
   const worktreeFrom = optionalText(raw, "worktreeFrom");
   const note = optionalText(raw, "note");
+  const environmentId = optionalText(raw, "environmentId");
   return {
     projectId: raw.projectId as string,
+    ...(environmentId === undefined ? {} : { environmentId }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(note === undefined ? {} : { note }),
   };
@@ -338,6 +344,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     channelProjects,
     dmProjectId: raw.dmProjectId as string | undefined,
     dmWorktreeFrom,
+    dmEnvironmentId: optionalText(raw, "dmEnvironmentId"),
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),
     allowEveryone: raw.allowEveryone === true,
     toolsPort: toolsPort as number,
@@ -357,6 +364,7 @@ export const dmRoute = (config: BridgeConfig): ThreadRoute | undefined =>
     ? undefined
     : {
         projectId: config.dmProjectId,
+        ...(config.dmEnvironmentId === undefined ? {} : { environmentId: config.dmEnvironmentId }),
         ...(config.dmWorktreeFrom === undefined ? {} : { worktreeFrom: config.dmWorktreeFrom }),
       };
 

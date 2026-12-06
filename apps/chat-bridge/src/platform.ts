@@ -17,6 +17,11 @@ export class RetryAfter extends Error {
 /** Where a new thread goes: a T3 project, and optionally a new worktree. */
 export interface ThreadRoute {
   readonly projectId: string;
+  /**
+   * The linked machine the project is on, as the T3 server's `t3_environment_links` names it.
+   * Without it, the T3 server itself, or `t3EnvironmentId` when that is set.
+   */
+  readonly environmentId?: string | undefined;
   /** Start each thread in a new worktree from this branch on origin, such as "dev". Without it, the project's checkout. */
   readonly worktreeFrom?: string | undefined;
   /** Added to the thread's first turn, such as limits on what the agent may run. */

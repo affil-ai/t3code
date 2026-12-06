@@ -71,3 +71,46 @@ it("reads a short thread's activity from its first item", async () => {
   );
   assert.strictEqual(read.lastPosition, 4);
 });
+
+it("runs a thread's calls on the linked machine it was started on", async () => {
+  const calls: Array<{ tool: string; environmentId: string | undefined }> = [];
+  const t3: T3Tools = {
+    upload: async () => {},
+    call: async <T>(
+      tool: string,
+      _args: Record<string, unknown>,
+      options?: { environmentId?: string | undefined },
+    ): Promise<T> => {
+      calls.push({ tool, environmentId: options?.environmentId });
+      if (tool === "t3_thread_launch") return { threadId: "remote", runId: "run-1" } as T;
+      if (tool === "t3_thread_list") return { threads: [], nextCursor: null } as T;
+      return { runId: "run-1", status: "completed", timedOut: false } as T;
+    },
+  };
+  const machines = new Map<string, string>();
+  const threads = new T3Threads(t3, {}, () => {}, {
+    threadEnvironment: (threadId) => machines.get(threadId),
+    setThreadEnvironment: (threadId, environmentId) => void machines.set(threadId, environmentId),
+    threadEnvironments: () => [...new Set(machines.values())],
+  });
+
+  const start = { title: "t", text: "hi", attachments: [], requestId: "r" };
+  await threads.start({ ...start, projectId: "p", environmentId: "sprite-1" });
+  await threads.waitForRun("remote", "run-1", 1);
+  await threads.waitForRun("home", "run-1", 1);
+  await threads.updatedSince(0);
+  const imported = await threads.importFiles(
+    [{ name: "a.png", mimeType: "image/png", sizeBytes: 1, fetch: undefined }],
+    "sprite-1",
+  );
+
+  assert.deepStrictEqual(calls, [
+    { tool: "t3_thread_launch", environmentId: "sprite-1" },
+    { tool: "t3_thread_wait", environmentId: "sprite-1" },
+    { tool: "t3_thread_wait", environmentId: undefined },
+    { tool: "t3_thread_list", environmentId: undefined },
+    { tool: "t3_thread_list", environmentId: "sprite-1" },
+  ]);
+  assert.deepStrictEqual(imported.attachments, []);
+  assert.strictEqual(imported.skipped.length, 1);
+});

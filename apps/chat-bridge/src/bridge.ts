@@ -1281,7 +1281,10 @@ export class Bridge {
     if (!binding && !seed && platform.feedbackTarget) {
       const target = await platform.feedbackTarget(event);
       if (target) {
-        const imported = await this.threads.importFiles(this.inboundFiles(platform, event.files));
+        const imported = await this.threads.importFiles(
+          this.inboundFiles(platform, event.files),
+          this.threads.environmentOf(target.threadId),
+        );
         const sent = await this.threads.send({
           threadId: target.threadId,
           text: [
@@ -1353,7 +1356,10 @@ export class Bridge {
       }
       if (nothingElse && event.addressed) event = { ...event, text: BOUND_BARE_MENTION_REQUEST };
       const kept = this.store.context(binding.chatThreadKey);
-      const imported = await this.threads.importFiles(this.inboundFiles(platform, event.files));
+      const imported = await this.threads.importFiles(
+        this.inboundFiles(platform, event.files),
+        this.threads.environmentOf(binding.threadId),
+      );
       const context = keptText(
         platform,
         kept.map((message) => message.line),
@@ -1465,14 +1471,15 @@ export class Bridge {
     this.store.setMeta(launchKey, chatKey);
     earlier ??= event.historyNote ? [] : await this.loadEarlier(event);
     // The mention's own files come first, so they are the ones kept when there are too many.
-    const imported = await this.threads.importFiles([
-      ...this.inboundFiles(platform, event.files),
-      ...earlier.flatMap((message) => message.files),
-    ]);
+    const imported = await this.threads.importFiles(
+      [...this.inboundFiles(platform, event.files), ...earlier.flatMap((message) => message.files)],
+      route.environmentId,
+    );
     this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
     // The retry key makes a relaunch after a crash return the same thread.
     const started = await this.threads.start({
       projectId,
+      ...(route.environmentId === undefined ? {} : { environmentId: route.environmentId }),
       title: threadTitle(event.title ?? event.text, `${platform.name} request`),
       text: turnText(
         platform,

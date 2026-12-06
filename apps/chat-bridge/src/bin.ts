@@ -102,20 +102,30 @@ async function start(): Promise<void> {
     t3,
     { runtimeMode: config.runtimeMode, modelSelection: config.modelSelection },
     log,
+    store,
   );
-  // Fail now, not on the first Slack message, if T3 or a project is out of reach.
-  for (const { projectId } of config.channelProjects) {
-    await t3.call("t3_project_read", { projectId });
-  }
-  if (config.dmProjectId) await t3.call("t3_project_read", { projectId: config.dmProjectId });
-  if (config.slack.memberChannels)
-    await t3.call("t3_project_read", { projectId: config.slack.memberChannels.projectId });
-  if (config.imessage)
-    await t3.call("t3_project_read", { projectId: config.imessage.route.projectId });
-  for (const { projectId } of config.linear
-    ? [config.linear.defaultRoute, ...config.linear.teams]
-    : []) {
-    await t3.call("t3_project_read", { projectId });
+  // Fail now, not on the first Slack message, if T3 or a project is out of reach. A project
+  // on a linked machine is only warned about: that machine may be asleep or being set up.
+  const direct = dmRoute(config);
+  for (const route of [
+    ...config.channelProjects,
+    ...(direct ? [direct] : []),
+    ...(config.slack.memberChannels ? [config.slack.memberChannels] : []),
+    ...(config.imessage ? [config.imessage.route] : []),
+    ...(config.linear ? [config.linear.defaultRoute, ...config.linear.teams] : []),
+  ]) {
+    const read = t3.call(
+      "t3_project_read",
+      { projectId: route.projectId },
+      { environmentId: route.environmentId },
+    );
+    if (route.environmentId === undefined) await read;
+    else
+      await read.catch((error: unknown) => {
+        log(
+          `Project ${route.projectId} on ${route.environmentId} did not answer: ${String(error)}`,
+        );
+      });
   }
 
   // One core and one Chat SDK `Chat`; each platform is an adapter on it.

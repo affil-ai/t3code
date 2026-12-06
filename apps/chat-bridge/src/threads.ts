@@ -137,10 +137,18 @@ function mimeTypeOf(file: InboundFile): string {
   return mimeType === "" || mimeType.length > MIME_LIMIT ? "application/octet-stream" : mimeType;
 }
 
+/** Which linked machine each thread runs on; the bridge's store keeps it. */
+export interface ThreadEnvironments {
+  threadEnvironment(threadId: string): string | undefined;
+  setThreadEnvironment(threadId: string, environmentId: string): void;
+  threadEnvironments(): ReadonlyArray<string>;
+}
+
 export class T3Threads {
   private readonly t3: T3Tools;
   private readonly launchOptions: LaunchOptions;
   private readonly log: (line: string) => void;
+  private readonly environments: ThreadEnvironments | undefined;
   /** The server names one pending-request tool per action. */
   private splitPendingTools = false;
 
@@ -148,15 +156,40 @@ export class T3Threads {
     t3: T3Tools,
     launchOptions: LaunchOptions = {},
     log: (line: string) => void = () => {},
+    environments?: ThreadEnvironments,
   ) {
     this.t3 = t3;
     this.launchOptions = launchOptions;
     this.log = log;
+    this.environments = environments;
+  }
+
+  /** The linked machine a thread runs on, or nothing for one on the T3 server itself. */
+  environmentOf(threadId: string): string | undefined {
+    return this.environments?.threadEnvironment(threadId);
+  }
+
+  /** Calls a tool on the machine its thread runs on. */
+  private call<T>(
+    tool: string,
+    args: Record<string, unknown>,
+    options: { timeoutMs?: number; environmentId?: string | undefined } = {},
+  ): Promise<T> {
+    const environmentId =
+      options.environmentId ??
+      (typeof args.threadId === "string" ? this.environmentOf(args.threadId) : undefined);
+    return this.t3.call<T>(
+      tool,
+      args,
+      environmentId === undefined ? options : { ...options, environmentId },
+    );
   }
 
   /** Starts a thread on the message. `requestId` makes a retried launch return the same thread. */
   async start(input: {
     readonly projectId: string;
+    /** The linked machine the project is on; without it, the T3 server itself. */
+    readonly environmentId?: string | undefined;
     readonly title: string;
     readonly text: string;
     readonly attachments: ReadonlyArray<T3Attachment>;
@@ -166,7 +199,7 @@ export class T3Threads {
     /** Overrides the configured model for this thread. */
     readonly modelSelection?: ModelSelection | undefined;
   }): Promise<{ readonly threadId: string; readonly runId: string | null }> {
-    const result = await this.t3.call<{ threadId: string; runId: string | null }>(
+    const result = await this.call<{ threadId: string; runId: string | null }>(
       "t3_thread_launch",
       {
         projectId: input.projectId,
@@ -190,7 +223,10 @@ export class T3Threads {
             : {}),
         clientRequestId: input.requestId,
       },
+      { environmentId: input.environmentId },
     );
+    if (input.environmentId !== undefined)
+      this.environments?.setThreadEnvironment(result.threadId, input.environmentId);
     return { threadId: result.threadId, runId: result.runId };
   }
 
@@ -209,7 +245,7 @@ export class T3Threads {
     readonly requestId: string;
   }): Promise<{ readonly runId: string; readonly delivery: Delivery }> {
     if (input.attachments.length === 0) {
-      return this.t3.call("t3_thread_send", {
+      return this.call("t3_thread_send", {
         threadId: input.threadId,
         message: input.text,
         // `auto` steers the run in flight, or starts one when the thread is idle. T3
@@ -218,7 +254,7 @@ export class T3Threads {
         clientRequestId: input.requestId,
       });
     }
-    const sent = await this.t3.call<{ runId: string }>("t3_thread_send_attachments", {
+    const sent = await this.call<{ runId: string }>("t3_thread_send_attachments", {
       threadId: input.threadId,
       message: input.text,
       attachments: input.attachments,
@@ -226,8 +262,23 @@ export class T3Threads {
     return { runId: sent.runId, delivery: "sent" };
   }
 
-  /** Uploads chat files as pending T3 attachments. A file that fails is skipped, not fatal. */
-  async importFiles(files: ReadonlyArray<InboundFile>): Promise<ImportedFiles> {
+  /**
+   * Uploads chat files as pending T3 attachments. A file that fails is skipped, not fatal.
+   * T3 refuses attachments for a thread on a linked machine, so those files are all skipped.
+   */
+  async importFiles(
+    files: ReadonlyArray<InboundFile>,
+    environmentId?: string,
+  ): Promise<ImportedFiles> {
+    if (environmentId !== undefined) {
+      return {
+        attachments: [],
+        skipped: files.map((file) => ({
+          name: attachmentName(file.name),
+          reason: "not carried to this machine; download it from the chat",
+        })),
+      };
+    }
     const attachments: Array<T3Attachment> = [];
     const skipped: Array<{ name: string; reason: string }> = [];
     for (const file of files) {
@@ -284,7 +335,7 @@ export class T3Threads {
     runId: string,
     timeoutMs: number,
   ): Promise<{ readonly runId: string; readonly status: RunStatus; readonly timedOut: boolean }> {
-    const result = await this.t3.call<{
+    const result = await this.call<{
       runId: string | null;
       status: RunStatus;
       timedOut: boolean;
@@ -307,7 +358,7 @@ export class T3Threads {
     runId: string,
     timeoutMs: number,
   ): Promise<{ readonly timedOut: boolean }> {
-    const result = await this.t3.call<{ timedOut?: boolean }>(
+    const result = await this.call<{ timedOut?: boolean }>(
       "t3_thread_wait",
       { threadId, runId, timeoutMs, untilDelegatedWorkSettled: true },
       { timeoutMs: timeoutMs + 30_000 },
@@ -322,7 +373,7 @@ export class T3Threads {
     let afterPosition = -1;
     let answer: ReadItem | undefined;
     for (;;) {
-      const page = await this.t3.call<ReadResult>("t3_thread_read", {
+      const page = await this.call<ReadResult>("t3_thread_read", {
         threadId,
         view: "messages",
         limit: SCAN_PAGE,
@@ -344,7 +395,7 @@ export class T3Threads {
 
   /** One item's text, up to 50,000 characters. */
   async itemText(threadId: string, itemId: string): Promise<string> {
-    const full = await this.t3.call<ReadResult>("t3_thread_read", {
+    const full = await this.call<ReadResult>("t3_thread_read", {
       threadId,
       itemId,
       view: "activity",
@@ -364,7 +415,7 @@ export class T3Threads {
     const items: Array<ActivityItem> = [];
     let thread: ReadResult["thread"] | undefined;
     for (let page = 0; page < ACTIVITY_PAGES; page++) {
-      const read: ReadResult = await this.t3.call<ReadResult>("t3_thread_read", {
+      const read: ReadResult = await this.call<ReadResult>("t3_thread_read", {
         threadId,
         view: "activity",
         limit: 100,
@@ -404,16 +455,33 @@ export class T3Threads {
    */
   async updatedSince(since: number): Promise<ReadonlyArray<string>> {
     const threadIds: Array<string> = [];
+    // One machine out of reach must not hide what changed on the others.
+    for (const environmentId of [undefined, ...(this.environments?.threadEnvironments() ?? [])]) {
+      try {
+        threadIds.push(...(await this.updatedOn(environmentId, since)));
+      } catch (error) {
+        if (environmentId === undefined) throw error;
+        this.log(`Listing changed threads on ${environmentId} failed: ${String(error)}`);
+      }
+    }
+    return threadIds;
+  }
+
+  private async updatedOn(
+    environmentId: string | undefined,
+    since: number,
+  ): Promise<ReadonlyArray<string>> {
+    const threadIds: Array<string> = [];
     let cursor: number | undefined;
     for (let page = 0; page < LIST_PAGES; page++) {
-      const read = await this.t3.call<{
+      const read = await this.call<{
         readonly threads: ReadonlyArray<{ readonly threadId: string; readonly updatedAt: string }>;
         readonly nextCursor: number | null;
-      }>("t3_thread_list", {
-        allProjects: true,
-        limit: LIST_PAGE,
-        ...(cursor === undefined ? {} : { cursor }),
-      });
+      }>(
+        "t3_thread_list",
+        { allProjects: true, limit: LIST_PAGE, ...(cursor === undefined ? {} : { cursor }) },
+        { environmentId },
+      );
       for (const thread of read.threads) {
         if (Date.parse(thread.updatedAt) < since) return threadIds;
         threadIds.push(thread.threadId);
@@ -427,7 +495,7 @@ export class T3Threads {
 
   /** The position a few dozen items before the thread's end, or -1 for a short thread. */
   private async lookbackStart(threadId: string): Promise<number> {
-    const head = await this.t3.call<ReadResult>("t3_thread_read", {
+    const head = await this.call<ReadResult>("t3_thread_read", {
       threadId,
       view: "activity",
       limit: 1,
@@ -475,18 +543,18 @@ export class T3Threads {
   ): Promise<T> {
     if (!this.splitPendingTools) {
       try {
-        return await this.t3.call<T>("t3_pending_request", { action, ...args });
+        return await this.call<T>("t3_pending_request", { action, ...args });
       } catch (error) {
         if (!/Tool 't3_pending_request' not found/.test(String(error))) throw error;
         this.splitPendingTools = true;
       }
     }
-    return this.t3.call<T>(`t3_pending_request_${action}`, args);
+    return this.call<T>(`t3_pending_request_${action}`, args);
   }
 
   /** The thread's provider, model and options. */
   async modelSelection(threadId: string): Promise<ModelSelection> {
-    const read = await this.t3.call<{ modelSelection: ModelSelection }>("t3_thread_configure", {
+    const read = await this.call<{ modelSelection: ModelSelection }>("t3_thread_configure", {
       threadId,
     });
     return read.modelSelection;
@@ -494,22 +562,22 @@ export class T3Threads {
 
   /** Sets the model and options the thread's next turn runs with. */
   async setModel(threadId: string, modelSelection: ModelSelection): Promise<void> {
-    await this.t3.call("t3_thread_configure", { threadId, modelSelection });
+    await this.call("t3_thread_configure", { threadId, modelSelection });
   }
 
   /** Asks T3 to write a short title for the thread from its conversation. */
   async regenerateTitle(threadId: string): Promise<void> {
-    await this.t3.call("t3_thread_update", { threadId, action: "regenerate_title" });
+    await this.call("t3_thread_update", { threadId, action: "regenerate_title" });
   }
 
   /** Stops the thread's running turn; nothing happens when it is idle. */
   async interrupt(threadId: string, reason: string): Promise<void> {
-    await this.t3.call("t3_thread_interrupt", { threadId, reason });
+    await this.call("t3_thread_interrupt", { threadId, reason });
   }
 
   /** The thread's project, parent and latest run. */
   async shape(threadId: string): Promise<ThreadShape> {
-    const read = await this.t3.call<{
+    const read = await this.call<{
       readonly thread: {
         readonly projectId: string;
         readonly title?: string;
@@ -543,7 +611,7 @@ export class T3Threads {
 
   /** The run executing in the thread now, not a queued one; nothing between runs. */
   async activeRun(threadId: string): Promise<string | undefined> {
-    const read = await this.t3.call<{ readonly thread: { readonly activeRunId?: string | null } }>(
+    const read = await this.call<{ readonly thread: { readonly activeRunId?: string | null } }>(
       "t3_thread_read",
       { threadId, view: "messages", limit: 1, runLimit: 1, maxCharsPerItem: 1 },
     );
@@ -552,16 +620,18 @@ export class T3Threads {
 
   /** The folders a thread may share files from: its worktree, or its project's checkout. */
   async workspaceRoots(threadId: string): Promise<ReadonlyArray<string>> {
-    const read = await this.t3.call<ReadResult>("t3_thread_read", {
+    const read = await this.call<ReadResult>("t3_thread_read", {
       threadId,
       view: "messages",
       limit: 1,
       runLimit: 1,
       maxCharsPerItem: 1,
     });
-    const project = await this.t3.call<{ workspaceRoot?: string | null }>("t3_project_read", {
-      projectId: read.thread.projectId,
-    });
+    const project = await this.call<{ workspaceRoot?: string | null }>(
+      "t3_project_read",
+      { projectId: read.thread.projectId },
+      { environmentId: this.environmentOf(threadId) },
+    );
     return [read.thread.worktreePath, project.workspaceRoot].filter(
       (root): root is string => typeof root === "string" && root !== "",
     );

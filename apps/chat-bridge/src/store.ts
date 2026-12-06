@@ -105,6 +105,11 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
       created_at INTEGER NOT NULL,
       muted INTEGER NOT NULL DEFAULT 0
     );
+    -- The linked machine a thread runs on, for threads not on the T3 server itself.
+    CREATE TABLE IF NOT EXISTS thread_environment (
+      thread_id TEXT PRIMARY KEY,
+      environment_id TEXT NOT NULL
+    );
     -- Slack messages already handed to T3, so a redelivery never sends twice.
     CREATE TABLE IF NOT EXISTS handled_message (
       event_id TEXT PRIMARY KEY,
@@ -1009,6 +1014,31 @@ export class BridgeStore {
       .prepare("SELECT cursor FROM notification_cursor WHERE thread_id = ?")
       .get(threadId);
     return row === undefined ? undefined : Number(row.cursor);
+  }
+
+  /** The linked machine the thread runs on, or nothing for one on the T3 server itself. */
+  threadEnvironment(threadId: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT environment_id FROM thread_environment WHERE thread_id = ?")
+      .get(threadId);
+    return row === undefined ? undefined : String(row.environment_id);
+  }
+
+  setThreadEnvironment(threadId: string, environmentId: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO thread_environment (thread_id, environment_id) VALUES (?, ?)
+          ON CONFLICT (thread_id) DO UPDATE SET environment_id = excluded.environment_id`,
+      )
+      .run(threadId, environmentId);
+  }
+
+  /** Every linked machine a thread runs on. */
+  threadEnvironments(): Array<string> {
+    return this.db
+      .prepare("SELECT DISTINCT environment_id FROM thread_environment ORDER BY environment_id")
+      .all()
+      .map((row) => String(row.environment_id));
   }
 
   /** Where reading the thread's notification runs starts; a thread that has a cursor keeps it. */

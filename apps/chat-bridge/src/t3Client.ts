@@ -28,7 +28,8 @@ export interface T3Tools {
   call<T>(
     tool: string,
     args: Record<string, unknown>,
-    options?: { timeoutMs?: number },
+    /** `environmentId` runs a thread, project or pending-request call on that linked machine. */
+    options?: { timeoutMs?: number; environmentId?: string | undefined },
   ): Promise<T>;
   /** POSTs bytes to the upload URL `t3_attachment_prepare_upload` returned. */
   upload(relativeUrl: string, bytes: Uint8Array): Promise<void>;
@@ -82,14 +83,15 @@ export class T3Client implements T3Tools {
   async call<T>(
     tool: string,
     args: Record<string, unknown>,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; environmentId?: string | undefined } = {},
   ): Promise<T> {
     const timeout = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const environmentId = options.environmentId ?? this.environmentId;
     const routed =
-      this.environmentId &&
+      environmentId &&
       tool !== "t3_thread_send_attachments" &&
       /^t3_(?:thread_|project_|pending_request)/.test(tool)
-        ? { ...args, environmentId: this.environmentId }
+        ? { ...args, environmentId }
         : args;
     const attempt = async () =>
       (await this.connect()).callTool({ name: tool, arguments: routed }, undefined, {

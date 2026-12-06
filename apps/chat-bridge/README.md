@@ -249,6 +249,11 @@ DMs, a Linear team, iMessage) takes a project id and, optionally:
   `origin` (such as `main`), instead of the project's own checkout;
 - `note`: text added to the thread's first turn, such as limits on what the
   agent may do.
+- `environmentId`: the linked machine the project is on, as the T3 server's
+  `t3_environment_links` tool names it (`dmEnvironmentId` for Slack DMs).
+  Without it the thread starts on the T3 server itself. T3 does not carry
+  attachments to a linked machine, so the agent is told each file's name and
+  fetches it from the chat.
 
 The bridge checks at start-up that every configured project exists.
 
