@@ -41,6 +41,14 @@ import { OfficeClient } from "./office/client.ts";
 import { createThreadChannelReporter } from "./office/threadChannels.ts";
 import { createOfficeChannel } from "./office/platform.ts";
 import { runOfficeImport } from "./office/importCommand.ts";
+import {
+  isMovedSeed,
+  moveBindings,
+  movedHistoryNote,
+  oldThreadsToSave,
+  saveTail,
+  tailText,
+} from "./move.ts";
 import { startToolServer } from "./toolServer.ts";
 import { startWebhookServer, type WebhookRoute } from "./webhookServer.ts";
 
@@ -52,6 +60,7 @@ const { positionals, values } = NodeUtil.parseArgs({
   allowPositionals: true,
   options: {
     config: { type: "string" },
+    "from-environment": { type: "string" },
     "t3-url": { type: "string" },
     "callback-port": { type: "string", default: "3921" },
     name: { type: "string", default: "T3 Code" },
@@ -300,13 +309,19 @@ async function start(): Promise<void> {
     office === undefined
       ? undefined
       : await (async () => {
-          const project = await t3.call<{ workspaceRoot: string }>("t3_project_read", {
-            projectId: office.projectId,
-          });
+          const project = await t3.call<{ workspaceRoot: string }>(
+            "t3_project_read",
+            { projectId: office.projectId },
+            { environmentId: office.environmentId },
+          );
           const channel = createOfficeChannel({
             api: officeApi!,
             store,
-            route: { projectId: office.projectId, worktreeFrom: office.worktreeFrom },
+            route: {
+              projectId: office.projectId,
+              worktreeFrom: office.worktreeFrom,
+              ...(office.environmentId ? { environmentId: office.environmentId } : {}),
+            },
             home: dir,
             repositoryPath: office.repositoryPath ?? project.workspaceRoot,
             slack: platforms.find((platform) => platform.id === "slack"),
@@ -323,9 +338,13 @@ async function start(): Promise<void> {
       formerModelSelections: config.formerModelSelections,
     },
     platforms,
-    ...(officeChannel
-      ? { seedHistory: officeChannel.seedHistory, chatModel: officeChannel.chatModel }
-      : {}),
+    // A conversation moved from another server has no Office chat to ask; its own note is saved here.
+    seedHistory: async (seed) => {
+      if (isMovedSeed(seed)) return movedHistoryNote(db, seed);
+      if (!officeChannel) throw new Error("Office history is not configured for this seed.");
+      return officeChannel.seedHistory(seed);
+    },
+    ...(officeChannel ? { chatModel: officeChannel.chatModel } : {}),
     log,
   });
   const core = bridge;
@@ -557,6 +576,8 @@ function takeOfficeSettings():
       readonly serviceToken: string;
       readonly projectId: string;
       readonly worktreeFrom: string | undefined;
+      /** The linked machine Office chats start on; the T3 server itself when unset. */
+      readonly environmentId: string | undefined;
       /** A nextcard checkout with its packages installed, for the article workspace tool. */
       readonly repositoryPath: string | undefined;
     }
@@ -573,6 +594,7 @@ function takeOfficeSettings():
     ...connection,
     projectId,
     worktreeFrom: process.env.OFFICE_WORKTREE_FROM || undefined,
+    environmentId: process.env.OFFICE_T3_ENVIRONMENT_ID || undefined,
     repositoryPath: process.env.OFFICE_REPOSITORY_PATH || undefined,
   };
 }
@@ -665,9 +687,65 @@ async function resendSlack(channel: string | undefined, ts: string | undefined):
   }
 }
 
+/** Opens the bridge's database for a one-off command, refusing while a bridge runs on it. */
+function stoppedStore(what: string): { db: ReturnType<typeof openDatabase>; store: BridgeStore } {
+  const db = openDatabase(NodePath.join(dir, "bridge.db"));
+  const store = new BridgeStore(db);
+  const running = runningBridge(store);
+  if (running !== undefined) {
+    db.close();
+    throw new Error(`The bridge is running (pid ${running}). Stop it before ${what}.`);
+  }
+  return { db, store };
+}
+
+function runMoveBindings(): void {
+  const { db } = stoppedStore("move-bindings");
+  try {
+    const counts = moveBindings(db, values["dry-run"] === true);
+    print(
+      `${values["dry-run"] ? "Would move" : "Moved"} ${counts.conversations} conversation(s) (${counts.seeds} chat thread(s), ${counts.withOfficeChat} with an Office chat); left ${counts.skipped} on other platforms.`,
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/** Reads the last messages of each moved conversation's old thread from the server that holds it. */
+async function saveOldThreads(environmentId: string | undefined): Promise<void> {
+  const config = loadConfig(configFile);
+  const token = process.env.T3_TOKEN || savedToken(dir, config.t3Url);
+  if (!token) throw new Error(`Not signed in to ${config.t3Url}. Run \`t3-chat-bridge login\` first.`);
+  const { db } = stoppedStore("save-old-threads");
+  const t3 = new T3Client(new URL(config.t3Url), token, environmentId);
+  let saved = 0;
+  let failed = 0;
+  try {
+    for (const threadId of oldThreadsToSave(db)) {
+      try {
+        const read = await t3.call<{ items?: ReadonlyArray<{ type?: string; text?: string }> }>(
+          "t3_thread_read",
+          { threadId, limit: 40, maxCharsPerItem: 3000 },
+        );
+        saveTail(db, threadId, tailText(read.items ?? []));
+        saved++;
+      } catch {
+        failed++;
+      }
+      if ((saved + failed) % 50 === 0) print(`${saved} saved, ${failed} unreadable so far.`);
+    }
+    print(`Saved the last messages of ${saved} old thread(s); ${failed} could not be read.`);
+  } finally {
+    await t3.close().catch(() => {});
+    db.close();
+  }
+}
+
 async function main(): Promise<void> {
   const [command] = positionals;
   if (command === "start") return start();
+  if (command === "move-bindings") return runMoveBindings();
+  if (command === "save-old-threads") return saveOldThreads(values["from-environment"]);
   if (command === "resend-slack") return resendSlack(positionals[1], positionals[2]);
   if (command === "import-office") {
     const office = takeOfficeConnection();
@@ -690,7 +768,7 @@ async function main(): Promise<void> {
     return;
   }
   print(
-    "Usage: t3-chat-bridge <start | login | manifest | import-office [--dry-run] | resend-slack <channel> <ts>>. See apps/chat-bridge/README.md.",
+    "Usage: t3-chat-bridge <start | login | manifest | import-office [--dry-run] | move-bindings [--dry-run] | save-old-threads [--from-environment ID] | resend-slack <channel> <ts>>. See apps/chat-bridge/README.md.",
   );
   process.exitCode = command === undefined ? 0 : 1;
 }

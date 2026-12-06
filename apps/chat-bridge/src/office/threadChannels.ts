@@ -28,6 +28,8 @@ export interface ThreadChannelStore {
   bindingsSavedSince(since: number): ReadonlyArray<Binding & { readonly createdAt: number }>;
   meta(key: string): string | undefined;
   setMeta(key: string, value: string): void;
+  /** The linked machine a thread runs on; absent for one on the T3 server itself. */
+  threadEnvironment?(threadId: string): string | undefined;
 }
 
 export interface ThreadChannelReporterOptions {
@@ -82,7 +84,8 @@ export function createThreadChannelReporter(
 
   const toChannel = async (binding: Binding & { readonly createdAt: number }) => {
     const base = {
-      environmentId: options.environmentId,
+      // A thread on a linked machine is owned by that machine's environment.
+      environmentId: options.store.threadEnvironment?.(binding.threadId) ?? options.environmentId,
       threadId: binding.threadId,
       boundAt: binding.createdAt,
     };
