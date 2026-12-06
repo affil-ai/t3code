@@ -775,6 +775,7 @@ you don't use:
 | `t3Url`             | required               | The T3 server's origin.                                                                                   |
 | `t3EnvironmentId`   | unset                  | Optional. Checks that `t3Url` serves this environment and pins thread and project calls to it.            |
 | `toolsPort`         | `3920`                 | Loopback port of the chat-tools MCP server.                                                               |
+| `toolsHost`         | `127.0.0.1`            | Address the chat-tools server binds. Set another one to serve agents on other machines; then `T3_CHAT_BRIDGE_TOOLS_TOKEN` must be set, and callers that aren't on this machine send it as a bearer token. |
 | `runtimeMode`       | project default        | For new threads, such as `full-access`. Capped by the access approved at `login`.                         |
 | `modelSelection`    | project default        | For new threads: `{ instanceId, model, options? }`.                                                       |
 | `startTools`        | `false`                | Serve `slack_start` and `linear_start`.                                                                   |

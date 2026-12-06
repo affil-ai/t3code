@@ -35,6 +35,12 @@ export interface BridgeConfig {
   /** The port of the `chat_post` / `chat_react` MCP server on 127.0.0.1. */
   readonly toolsPort: number;
   /**
+   * The address the chat-tools server binds. `127.0.0.1` unless set. Another address
+   * serves agents on other machines, and then `T3_CHAT_BRIDGE_TOOLS_TOKEN` must be set:
+   * callers that aren't on this machine send it as a bearer token.
+   */
+  readonly toolsHost: string;
+  /**
    * Serve `slack_start` and `linear_start`. Off unless set to true: they take no chat
    * key, so every agent on the T3 server could call them.
    */
@@ -348,6 +354,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),
     allowEveryone: raw.allowEveryone === true,
     toolsPort: toolsPort as number,
+    toolsHost: optionalText(raw, "toolsHost") ?? "127.0.0.1",
     startTools: raw.startTools === true,
     runtimeMode: raw.runtimeMode as string | undefined,
     modelSelection: raw.modelSelection as ModelSelection | undefined,

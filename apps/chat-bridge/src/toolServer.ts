@@ -481,20 +481,68 @@ function mcpServer(deps: ToolDeps): Server {
   return server;
 }
 
-/** Serves the tools at `http://127.0.0.1:<port>/mcp`, statelessly: each request gets its own server. */
-export async function startToolServer(deps: ToolDeps, port: number): Promise<NodeHttp.Server> {
+const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+
+function tokenMatches(header: string | undefined, token: string): boolean {
+  const given = Buffer.from(header?.startsWith("Bearer ") ? header.slice(7) : "");
+  const wanted = Buffer.from(token);
+  return given.length === wanted.length && NodeCrypto.timingSafeEqual(given, wanted);
+}
+
+/** Whether a request may use the tools: any caller on this machine, or one that sends the token. */
+export function callerAllowed(
+  remoteAddress: string | undefined,
+  authorization: string | undefined,
+  token: string | undefined,
+): boolean {
+  if (LOOPBACK.has(remoteAddress ?? "")) return true;
+  return token !== undefined && token !== "" && tokenMatches(authorization, token);
+}
+
+export interface ToolServerOptions {
+  /** The address to bind. `127.0.0.1` unless set. */
+  readonly host?: string | undefined;
+  /** What a caller on another machine must send as a bearer token. Needed when `host` isn't loopback. */
+  readonly token?: string | undefined;
+}
+
+/**
+ * Serves the tools at `http://<host>:<port>/mcp`, statelessly: each request gets its own server.
+ * A caller on this machine needs nothing. One on another machine must send the token; without a
+ * token set, it is refused.
+ */
+export async function startToolServer(
+  deps: ToolDeps,
+  port: number,
+  options: ToolServerOptions = {},
+): Promise<NodeHttp.Server> {
+  const host = options.host ?? "127.0.0.1";
+  const token = options.token;
+  if (!LOOPBACK.has(host) && !token) {
+    throw new Error("toolsHost is not loopback, so T3_CHAT_BRIDGE_TOOLS_TOKEN must be set.");
+  }
   const http = NodeHttp.createServer((request, response) => {
     if (new URL(request.url ?? "/", "http://localhost").pathname !== "/mcp") {
       response.writeHead(404).end();
+      return;
+    }
+    const local = LOOPBACK.has(request.socket.remoteAddress ?? "");
+    if (!callerAllowed(request.socket.remoteAddress, request.headers.authorization, token)) {
+      response.writeHead(401).end();
       return;
     }
     const server = mcpServer(deps);
     // The SDK's own types disagree under exactOptionalPropertyTypes; stateless mode needs `undefined`.
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined as unknown as () => string,
-      // A web page cannot reach it by pointing its own hostname at 127.0.0.1.
-      enableDnsRebindingProtection: true,
-      allowedHosts: [`127.0.0.1:${port}`, `localhost:${port}`],
+      // A web page cannot reach it by pointing its own hostname at 127.0.0.1. A caller from
+      // another machine has shown the token, which a web page cannot send.
+      ...(local
+        ? {
+            enableDnsRebindingProtection: true,
+            allowedHosts: [`127.0.0.1:${port}`, `localhost:${port}`],
+          }
+        : {}),
     });
     response.on("close", () => {
       void transport.close();
@@ -509,7 +557,7 @@ export async function startToolServer(deps: ToolDeps, port: number): Promise<Nod
   });
   await new Promise<void>((resolve, reject) => {
     http.once("error", reject);
-    http.listen(port, "127.0.0.1", () => resolve());
+    http.listen(port, host, () => resolve());
   });
   return http;
 }

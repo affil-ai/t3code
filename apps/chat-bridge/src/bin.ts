@@ -371,6 +371,9 @@ async function start(): Promise<void> {
   const running = chat;
   const slack = running && slackParts?.connect(running);
   slackHost = slack;
+  // Read once and dropped, so agents the bridge starts never inherit it.
+  const toolsToken = process.env.T3_CHAT_BRIDGE_TOOLS_TOKEN || undefined;
+  delete process.env.T3_CHAT_BRIDGE_TOOLS_TOKEN;
   const tools = await startToolServer(
     {
       bindingByChatKey: (chatKey) => store.bindingByChatKey(chatKey),
@@ -421,6 +424,7 @@ async function start(): Promise<void> {
             },
     },
     config.toolsPort,
+    { host: config.toolsHost, token: toolsToken },
   );
   const webhookRoutes: Array<WebhookRoute> = config.linear
     ? [
@@ -490,7 +494,7 @@ async function start(): Promise<void> {
   // Office's relay already holds what Slack sent while the bridge was down; only Socket Mode reads Slack back.
   if (slack) await core.catchUp("slack", slack.missedEvents);
   log(
-    `Connected channels: ${platforms.map((platform) => platform.name).join(", ")}. T3: ${config.t3Url}. Chat tools at http://127.0.0.1:${config.toolsPort}/mcp`,
+    `Connected channels: ${platforms.map((platform) => platform.name).join(", ")}. T3: ${config.t3Url}. Chat tools at http://${config.toolsHost.includes(":") ? `[${config.toolsHost}]` : config.toolsHost}:${config.toolsPort}/mcp`,
   );
   // The first start reports every binding the bridge holds; later ones only what's new.
   void threadChannels?.sync().then((result) => {

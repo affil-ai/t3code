@@ -7,7 +7,7 @@ import { assert, it } from "vite-plus/test";
 
 import type { OutboundMessage, Reaction } from "./platform.ts";
 import { startSlackThread } from "./slack/start.ts";
-import { callTool, slackStartRefusal, type ToolDeps } from "./toolServer.ts";
+import { callerAllowed, callTool, slackStartRefusal, type ToolDeps } from "./toolServer.ts";
 
 function harness() {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "chat-bridge-"));
@@ -333,4 +333,14 @@ it("sets a status only while the thread has a run in flight", async () => {
   assert.isUndefined(set.isError);
   const idle = await callTool(deps, "chat_status", { chatKey: "key-1", status: "idle thread" });
   assert.isTrue(idle.isError);
+});
+
+it("lets in callers on this machine, and others only with the token", () => {
+  assert.strictEqual(callerAllowed("127.0.0.1", undefined, undefined), true);
+  assert.strictEqual(callerAllowed("::1", undefined, "secret"), true);
+  assert.strictEqual(callerAllowed("fdaa::3", undefined, "secret"), false);
+  assert.strictEqual(callerAllowed("fdaa::3", "Bearer wrong!", "secret"), false);
+  assert.strictEqual(callerAllowed("fdaa::3", "Bearer secret", "secret"), true);
+  assert.strictEqual(callerAllowed("fdaa::3", "Bearer ", ""), false);
+  assert.strictEqual(callerAllowed("fdaa::3", "Bearer secret", undefined), false);
 });
