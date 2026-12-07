@@ -91,6 +91,12 @@ export interface SlackConfig {
    */
   readonly deliverBots: ReadonlyArray<string>;
   /**
+   * Continue a thread the bot posted in when the bridge has no record of it: a reply there
+   * starts a new T3 thread that reads the Slack thread first. For a bridge started without
+   * the database of the one it replaces. Off unless true.
+   */
+  readonly adoptOwnThreads: boolean;
+  /**
    * Serve every channel the bot is a member of, except Slack Connect channels: a mention in
    * one without a `channelProjects` entry starts its thread on this route, and `slack_start`
    * may post there. Omit to serve only `channelProjects`.
@@ -278,7 +284,7 @@ function parseLinear(raw: unknown): LinearConfig | undefined {
 }
 
 function parseSlack(raw: unknown): SlackConfig {
-  if (raw === undefined) return { transport: "socket", deliverBots: [] };
+  if (raw === undefined) return { transport: "socket", deliverBots: [], adoptOwnThreads: false };
   if (!isRecord(raw)) return fail("slack must be an object.");
   const transport = raw.transport ?? "socket";
   if (transport !== "socket" && transport !== "office-relay")
@@ -287,6 +293,7 @@ function parseSlack(raw: unknown): SlackConfig {
     transport: transport as SlackConfig["transport"],
     deliverBots:
       raw.deliverBots === undefined ? [] : stringList(raw.deliverBots, "slack.deliverBots"),
+    adoptOwnThreads: raw.adoptOwnThreads === true,
     ...(raw.memberChannels === undefined
       ? {}
       : {

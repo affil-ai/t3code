@@ -64,6 +64,8 @@ export function slackPlatform(options: {
   readonly access: Access;
   readonly channelRoutes: ReadonlyArray<ChannelRoute>;
   readonly directRoute?: ThreadRoute | undefined;
+  /** Continue threads the bot posted in that the bridge has no record of; see `slack.adoptOwnThreads`. */
+  readonly adoptOwnThreads?: boolean | undefined;
   /** Where a mention in an unlisted channel the bot is a member of starts; see `slack.memberChannels`. */
   readonly memberRoute?: ThreadRoute | undefined;
   /**
@@ -109,6 +111,9 @@ export function slackPlatform(options: {
     rename: (chatThreadKey, title) => connected().rename(chatThreadKey, title),
     download: (url) => connected().download(url),
     history: (chatThreadKey, messageId) => connected().history(chatThreadKey, messageId),
+    ...(options.adoptOwnThreads
+      ? { tookPart: (chatThreadKey, messageId) => connected().tookPart(chatThreadKey, messageId) }
+      : {}),
     feedbackTarget: (event) => connected().feedbackTarget(event),
     bound: (chatThreadKey) => connected().follow(chatThreadKey),
     silentByDefault: true,

@@ -121,6 +121,8 @@ export interface SlackChatHost {
   readonly updateBlocks: (message: BlockMessage & { readonly messageId: string }) => Promise<void>;
   /** The thread's messages before `messageId`, oldest first; none when the message starts the thread. */
   readonly history: (chatThreadKey: string, messageId: string) => Promise<Array<EarlierMessage>>;
+  /** Whether the bot has posted in the thread before `messageId`. */
+  readonly tookPart: (chatThreadKey: string, messageId: string) => Promise<boolean>;
   /** Downloads a Slack file with the bot's token. */
   readonly download: (url: string) => Promise<Uint8Array>;
   /**
@@ -525,6 +527,38 @@ export function createSlackHost(options: SlackChatHostOptions): {
   };
 
   let identity: Promise<{ userId: string; botId: string | undefined }> | undefined;
+  const ownIdentity = () => {
+    identity ??= slack.webClient.auth
+      .test()
+      .then((auth) => {
+        if (!auth.user_id) throw new Error("Slack did not return the bot identity.");
+        return { userId: auth.user_id, botId: auth.bot_id };
+      })
+      .catch((error: unknown) => {
+        identity = undefined;
+        throw error;
+      });
+    return identity;
+  };
+  const tookPart = async (chatThreadKey: string, messageId: string) => {
+    const { channel, threadTs } = slack.decodeThreadId(chatThreadKey);
+    if (!threadTs || !tsBefore(threadTs, messageId)) return false;
+    const own = await ownIdentity();
+    const raw = await readPages((cursor) =>
+      slack.webClient.conversations.replies({
+        channel,
+        ts: threadTs,
+        latest: messageId,
+        inclusive: false,
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      }),
+    );
+    return raw.some(
+      (message) =>
+        message.user === own.userId || (own.botId !== undefined && message.bot_id === own.botId),
+    );
+  };
   const feedbackTarget: SlackChatHost["feedbackTarget"] = async (event) => {
     const { channel, threadTs } = slack.decodeThreadId(event.chatThreadKey);
     const threaded = Boolean(threadTs && tsBefore(threadTs, event.messageId));
@@ -1008,6 +1042,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
         });
       },
       history,
+      tookPart,
       feedbackTarget,
       download,
       startThread: async (channel, text, replyTo) => {

@@ -252,6 +252,12 @@ export interface ChatPlatform {
     messageId: string,
   ) => Promise<ReadonlyArray<EarlierMessage>>;
   /**
+   * Whether the bot posted in the thread before `messageId`. When present, a reply in a thread
+   * the bridge has no record of, but the bot took part in, starts a thread that continues it:
+   * for a bridge whose record of earlier conversations was left behind on another server.
+   */
+  readonly tookPart?: (chatThreadKey: string, messageId: string) => Promise<boolean>;
+  /**
    * Starts a new conversation for a thread that asks for one, such as a Slack
    * thread under an opening message, and returns its chat thread key. With
    * `replyTo`, the opening message is a reply under that existing message.

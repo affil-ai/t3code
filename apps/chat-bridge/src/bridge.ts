@@ -580,6 +580,8 @@ export class Bridge {
   private readonly platforms: ReadonlyArray<ChatPlatform>;
   private readonly schedule: (ms: number, run: () => void) => void;
   private readonly log: (line: string) => void;
+  /** Threads with no record here, by whether the bot had posted in them; in memory only. */
+  private readonly ownThreads = new Map<string, boolean>();
   private readonly dmMachines: ReadonlyArray<{
     readonly environmentId: string;
     readonly projectId: string;
@@ -624,6 +626,23 @@ export class Bridge {
     this.seedHistory = options.seedHistory;
     this.chatModel = options.chatModel;
     this.dmMachines = options.dmMachines ?? [];
+  }
+
+  /** Whether a reply in a thread with no record here continues a conversation the bot was in. */
+  private async adopts(platform: ChatPlatform, event: InboundEvent): Promise<boolean> {
+    if (platform.tookPart === undefined || event.forAnotherBot === true) return false;
+    const known = this.ownThreads.get(event.chatThreadKey);
+    if (known !== undefined) return known;
+    let own = false;
+    try {
+      own = await platform.tookPart(event.chatThreadKey, event.messageId);
+    } catch (error) {
+      this.log(`Checking who posted before ${event.eventId} failed: ${String(error)}`);
+      return false;
+    }
+    if (this.ownThreads.size > 5000) this.ownThreads.clear();
+    this.ownThreads.set(event.chatThreadKey, own);
+    return own;
   }
 
   /** A person's own machine for Slack direct messages when one is ready, else the shared route. */
@@ -1431,7 +1450,7 @@ export class Bridge {
       });
       return { type: "followed_up", threadId: binding.threadId, delivery: sent.delivery };
     }
-    if (event.kind === "follow_up" && seed === undefined)
+    if (event.kind === "follow_up" && seed === undefined && !(await this.adopts(platform, event)))
       return { type: "ignored", reason: "unbound_thread" };
     if (seed && event.forAnotherBot === true) return { type: "ignored", reason: "unbound_thread" };
 

@@ -155,6 +155,7 @@ async function start(): Promise<void> {
             channelRoutes: config.channelProjects,
             memberRoute: config.slack.memberChannels,
             directRoute: dmRoute(config),
+            adoptOwnThreads: config.slack.adoptOwnThreads,
             eligibility: slackEligibility(slackTransport),
           }),
         ]

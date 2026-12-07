@@ -391,6 +391,8 @@ function harness(
     directRoute?: ThreadRoute;
     post?: (reply: Reply) => Promise<void>;
     history?: () => Promise<ReadonlyArray<EarlierMessage>>;
+    /** Whether the bot posted earlier in a thread the bridge has no record of. */
+    tookPart?: (chatThreadKey: string) => Promise<boolean>;
     /** Renames to the chat thread fail this many times before they succeed. */
     renameFailures?: number;
     routes?: ReadonlyArray<ChannelRoute>;
@@ -491,6 +493,7 @@ function harness(
           return new Uint8Array([1, 2, 3]);
         },
         ...(options.history ? { history: options.history } : {}),
+        ...(options.tookPart ? { tookPart: options.tookPart } : {}),
         quiet: async (chatThreadKey) => void quieted.push(chatThreadKey),
         acknowledgeFirst: true,
         backgroundStatus: true,
@@ -744,6 +747,30 @@ it("starts the thread without history when reading it fails", async () => {
   assert.strictEqual(outcome.type, "started");
   const message = String(t3.calls.find((call) => call.tool === "t3_thread_launch")!.args.message);
   assert.notInclude(message, "Earlier in this Slack thread");
+});
+
+it("continues a thread the bot posted in when it has no record of it", async () => {
+  const asked: Array<string> = [];
+  const { t3, bridge } = harness(freshDatabase(), {
+    history: async () => [said("Office", "Opened the pull request.")],
+    tookPart: async (chatThreadKey) => {
+      asked.push(chatThreadKey);
+      return chatThreadKey === "slack:C1:100.1";
+    },
+  });
+  // Someone else's thread stays ignored, and Slack is asked about it only once.
+  const other = { kind: "follow_up" as const, chatThreadKey: "slack:C1:300.1" };
+  assert.deepStrictEqual(await bridge.receive(event("300.5", other)), {
+    type: "ignored",
+    reason: "unbound_thread",
+  });
+  await bridge.receive(event("300.6", other));
+  assert.deepStrictEqual(asked, ["slack:C1:300.1"]);
+
+  const outcome = await bridge.receive(event("100.5", { kind: "follow_up" }));
+  assert.strictEqual(outcome.type, "started");
+  const message = String(t3.calls.find((call) => call.tool === "t3_thread_launch")!.args.message);
+  assert.include(message, "Opened the pull request.");
 });
 
 it("keeps the newest earlier messages within the size limit", () => {
