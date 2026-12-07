@@ -27,6 +27,11 @@ export interface BridgeConfig {
   /** The linked machine `dmProjectId` is on. Omit for the T3 server itself. */
   readonly dmEnvironmentId?: string | undefined;
   /**
+   * A file holding the thread id of the orchestrator on the bridge's T3 server. With it, chat
+   * threads get `orchestrator_ask`. Read on each call, so a new orchestrator needs no restart.
+   */
+  readonly orchestratorThreadFile?: string | undefined;
+  /**
    * Linked machines kept ready for direct messages, one person each. An entry with a `userId`
    * is that person's. Anyone else's first direct message takes a free unnamed one for good;
    * with none free, theirs go to `dmProjectId`.
@@ -370,6 +375,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     dmProjectId: raw.dmProjectId as string | undefined,
     dmWorktreeFrom,
     dmEnvironmentId: optionalText(raw, "dmEnvironmentId"),
+    orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
     dmMachines: parseDmMachines(raw.dmMachines),
     machines: parseMachines(raw.machines),
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),

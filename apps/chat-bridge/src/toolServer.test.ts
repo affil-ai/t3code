@@ -344,3 +344,28 @@ it("lets in callers on this machine, and others only with the token", () => {
   assert.strictEqual(callerAllowed("fdaa::3", "Bearer ", ""), false);
   assert.strictEqual(callerAllowed("fdaa::3", "Bearer secret", undefined), false);
 });
+
+it("sends a chat's request to the orchestrator once", async () => {
+  const { deps } = harness();
+  const asked: Array<{ threadId: string; text: string }> = [];
+  const withOrchestrator: ToolDeps = {
+    ...deps,
+    askOrchestrator: async ({ binding, text }) => {
+      asked.push({ threadId: binding.threadId, text });
+      return "Sent to the orchestrator.";
+    },
+  };
+  const sent = await callTool(withOrchestrator, "orchestrator_ask", {
+    chatKey: "key-1",
+    text: " Merge PR 12? ",
+  });
+  assert.isUndefined(sent.isError);
+  assert.deepStrictEqual(asked, [{ threadId: "t", text: "Merge PR 12?" }]);
+  const unknownKey = await callTool(withOrchestrator, "orchestrator_ask", { chatKey: "nope", text: "x" });
+  assert.isTrue(unknownKey.isError);
+  const empty = await callTool(withOrchestrator, "orchestrator_ask", { chatKey: "key-1", text: " " });
+  assert.isTrue(empty.isError);
+  const noOrchestrator = await callTool(deps, "orchestrator_ask", { chatKey: "key-1", text: "x" });
+  assert.isTrue(noOrchestrator.isError);
+  assert.lengthOf(asked, 1);
+});

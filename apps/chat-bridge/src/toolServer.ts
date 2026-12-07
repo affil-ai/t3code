@@ -75,6 +75,17 @@ export interface ToolDeps {
   readonly startLinear?: ((request: LinearStartRequest) => Promise<string>) | undefined;
   /** Starts a Slack thread for a thread; absent without Slack. Returns what to tell the caller. */
   readonly startSlack?: ((request: SlackStartRequest) => Promise<string>) | undefined;
+  /**
+   * Sends a chat thread's request to the orchestrator's thread; absent when the bridge has no
+   * orchestrator. Returns what to tell the caller.
+   */
+  readonly askOrchestrator?:
+    | ((request: {
+        readonly binding: Binding;
+        readonly text: string;
+        readonly requestId: string;
+      }) => Promise<string>)
+    | undefined;
 }
 
 export interface LinearStartRequest {
@@ -138,6 +149,20 @@ const LINEAR_START_TOOL = {
       },
     },
     required: ["threadId"],
+  },
+};
+
+const ORCHESTRATOR_ASK_TOOL = {
+  name: "orchestrator_ask",
+  description:
+    "Send a request to Vivek's orchestrator from the chat thread with this chat key, for an approval or decision that is Vivek's to give. It arrives at once. Say what you want to do and its exact target, who asked and why, how to undo it, and the risk tier if it is a PR. One request per call, no secrets. Then tell the person in one line that the request is with the orchestrator and end your turn: the answer arrives in your thread as a message that starts with \"Orchestrator decision:\".",
+  inputSchema: {
+    type: "object" as const,
+    properties: {
+      chatKey: { type: "string", description: "The chat key from the chat message." },
+      text: { type: "string", maxLength: MAX_OPENING },
+    },
+    required: ["chatKey", "text"],
   },
 };
 
@@ -458,6 +483,14 @@ export async function callTool(
       if (eyes && instead === undefined) deps.acknowledged.add(binding.chatThreadKey);
       return text(instead ?? `Reacted with :${bare}:.`);
     }
+    if (name === "orchestrator_ask") {
+      if (deps.askOrchestrator === undefined)
+        return text("This bridge has no orchestrator to ask. Ask in the chat instead.", true);
+      const request = stringArg(args, "text")?.trim() ?? "";
+      if (request === "" || request.length > MAX_OPENING)
+        return text(`text must be 1 to ${MAX_OPENING} characters.`, true);
+      return text(await deps.askOrchestrator({ binding, text: request, requestId: invocationId }));
+    }
     if (name === "chat_status") {
       const status = stringArg(args, "status")?.trim() ?? "";
       if (status === "" || status.length > MAX_STATUS)
@@ -498,6 +531,7 @@ function mcpServer(deps: ToolDeps): Server {
       ...TOOLS,
       ...(deps.startLinear === undefined ? [] : [LINEAR_START_TOOL]),
       ...(deps.startSlack === undefined ? [] : [SLACK_START_TOOL]),
+      ...(deps.askOrchestrator === undefined ? [] : [ORCHESTRATOR_ASK_TOOL]),
     ],
   }));
   server.setRequestHandler(CallToolRequestSchema, (request) =>
