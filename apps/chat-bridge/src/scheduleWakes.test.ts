@@ -26,7 +26,14 @@ type Machines = Record<string, () => Array<ScheduledTaskState>>;
 
 function setup(
   machines: Machines,
-  options: { db?: NodeSqlite.DatabaseSync; maxHoldMs?: number } = {},
+  options: {
+    db?: NodeSqlite.DatabaseSync;
+    maxHoldMs?: number;
+    /** 0 unless set, so these cases decide at the first look; the minimum hold has its own case. */
+    minHoldMs?: number;
+    /** Each machine's threads as `t3_thread_list` returns them now. */
+    threads?: Record<string, () => Array<{ threadId: string; status: string }>>;
+  } = {},
 ) {
   const db = options.db ?? new NodeSqlite.DatabaseSync(":memory:");
   ensureSchema(db);
@@ -44,6 +51,8 @@ function setup(
       calls.push(`${tool} ${environmentId}`);
       const list = machines[environmentId]!();
       // Two projects, so tasks are gathered across them.
+      if (tool === "t3_thread_list")
+        return { threads: options.threads?.[environmentId]?.() ?? [] } as T;
       if (tool === "t3_project_list")
         return { projects: [{ id: "p1" }, { id: "p2" }], nextCursor: null } as T;
       return { tasks: args.projectId === "p1" ? list : [] } as T;
@@ -70,6 +79,7 @@ function setup(
     },
     log: (line) => lines.push(line),
     recheckMs: MIN,
+    minHoldMs: options.minHoldMs ?? 0,
     ...(options.maxHoldMs === undefined ? {} : { maxHoldMs: options.maxHoldMs }),
   });
   const live = () => timers.filter((timer) => timer.live).sort((a, b) => a.at - b.at);
@@ -137,6 +147,58 @@ it("wakes the machine with the earliest due task and holds it until the run ends
   assert.strictEqual(bridge.nextTimer(), 50);
   assert.isTrue(bridge.lines.some((line) => line.startsWith("Waking b for scheduled task b1")));
   assert.isTrue(bridge.lines.includes("Let b sleep after holding it 120s for b1."));
+});
+
+it("holds a wake for the minimum time before deciding, then lets go when nothing runs", async () => {
+  let a = [task("a1", T0 + 5 * MIN)];
+  const bridge = setup({ a: () => a }, { minHoldMs: 20_000 });
+  await bridge.start();
+  // The task already left the list and no thread runs: T3 has not started the run yet.
+  a = [];
+  await bridge.advanceTo(5 + 19 / 60);
+  assert.deepEqual(bridge.held(), ["a"], "held through the minimum");
+  await bridge.advanceTo(5 + 20 / 60);
+  assert.deepEqual(bridge.held(), []);
+  assert.isTrue(bridge.lines.some((line) => line.startsWith("Let a sleep after holding it 20s")));
+});
+
+it("holds while a thread on the machine runs, after a one-time task leaves the list", async () => {
+  let a = [{ ...task("a1", T0 + 5 * MIN), boundThreadId: "t1" }];
+  let threads = [{ threadId: "t1", status: "idle" }];
+  const bridge = setup({ a: () => a }, { minHoldMs: 20_000, threads: { a: () => threads } });
+  await bridge.start();
+  // Once fired, a one-time task is gone from the list, and its run is only queued.
+  a = [];
+  threads = [{ threadId: "t1", status: "queued" }];
+  await bridge.advanceTo(5);
+  assert.isTrue(
+    bridge.lines.includes(
+      "Waking a for scheduled task a1 (thread t1), due 2026-12-07T19:05:00.000Z.",
+    ),
+  );
+  await bridge.advanceTo(6);
+  assert.deepEqual(bridge.held(), ["a"], "held while the run is queued");
+  threads = [
+    { threadId: "t1", status: "running" },
+    { threadId: "chat", status: "completed" },
+  ];
+  await bridge.advanceTo(8);
+  assert.deepEqual(bridge.held(), ["a"], "held while the run is in progress");
+  // Threads that finished, or wait on a person, do not hold the machine.
+  threads = [
+    { threadId: "t1", status: "completed" },
+    { threadId: "chat", status: "waiting" },
+  ];
+  await bridge.advanceTo(9);
+  assert.deepEqual(bridge.held(), []);
+  assert.isTrue(
+    bridge.lines.some(
+      (line) =>
+        line.startsWith("Let a sleep after holding it") &&
+        line.endsWith("no longer listed, so ran once: a1."),
+    ),
+  );
+  assert.strictEqual(bridge.nextTimer(), undefined);
 });
 
 it("lets go at the ceiling and does not wake for a task T3 did not run until its time changes", async () => {

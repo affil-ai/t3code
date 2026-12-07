@@ -337,6 +337,7 @@ async function start(): Promise<void> {
         environmentIds: Object.keys(config.machines),
         hold: (environmentId, signal) => holdMachineAwake(config.machines[environmentId]!, signal),
         maxHoldMs: config.scheduleWakeMaxMinutes * 60_000,
+        minHoldMs: config.scheduleWakeMinSeconds * 1000,
         log: (line) => log(`schedule wakes: ${line}`),
       })
     : undefined;

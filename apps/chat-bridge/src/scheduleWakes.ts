@@ -13,7 +13,11 @@ export interface ScheduledTaskState {
   readonly enabled: boolean;
   readonly nextRunAt: string | null;
   readonly lastRunStatus: string;
+  readonly boundThreadId?: string | null | undefined;
 }
+
+/** Thread statuses that mean a run is under way or about to start. `waiting` (on a person) is not. */
+const ACTIVE_THREAD_STATUSES = ["preparing", "queued", "starting", "running"];
 
 export interface ScheduleWakeStore {
   scheduleWakes(): Array<ScheduleWake>;
@@ -28,6 +32,8 @@ export interface ScheduleWakeStore {
 export type WakeTimer = (ms: number, run: () => void) => () => void;
 
 export const DEFAULT_MAX_HOLD_MS = 30 * 60_000;
+/** A wake holds at least this long before deciding, so T3 can start the due run. */
+export const DEFAULT_MIN_HOLD_MS = 20_000;
 const RECHECK_MS = 30_000;
 const RETRY_BASE_MS = 60_000;
 const RETRY_MAX_MS = 30 * 60_000;
@@ -41,8 +47,14 @@ const MAX_TIMER_MS = 24 * 60 * 60_000;
 interface Wake {
   readonly started: number;
   readonly controller: AbortController;
-  readonly due: ReadonlyArray<string>;
+  /** The tasks due at the wake. A one-time task leaves the list once it fires; its run is a thread. */
+  readonly due: ReadonlyArray<{
+    readonly scheduledTaskId: string;
+    readonly boundThreadId?: string | null | undefined;
+  }>;
   tasks: ReadonlyArray<ScheduledTaskState> | undefined;
+  /** Threads on the machine with a run under way at the last read. */
+  activeThreads: ReadonlyArray<string>;
   misses: number;
   holdFailures: number;
 }
@@ -56,6 +68,8 @@ interface MachineState {
   retryAt: number;
   /** When a failed refresh is tried again, in epoch ms. */
   refreshAt: number | undefined;
+  /** The tasks as last read, by id, for their bound threads. */
+  lastTasks: Map<string, ScheduledTaskState>;
 }
 
 export const realWakeTimer: WakeTimer = (ms, run) => {
@@ -71,6 +85,7 @@ export class ScheduleWakes {
   private readonly setTimer: WakeTimer;
   private readonly log: (line: string) => void;
   private readonly maxHoldMs: number;
+  private readonly minHoldMs: number;
   private readonly recheckMs: number;
   private readonly machines = new Map<string, MachineState>();
   private readonly inflight = new Set<Promise<void>>();
@@ -88,6 +103,7 @@ export class ScheduleWakes {
     readonly setTimer?: WakeTimer;
     readonly log?: (line: string) => void;
     readonly maxHoldMs?: number;
+    readonly minHoldMs?: number;
     readonly recheckMs?: number;
   }) {
     this.store = options.store;
@@ -97,6 +113,7 @@ export class ScheduleWakes {
     this.setTimer = options.setTimer ?? realWakeTimer;
     this.log = options.log ?? (() => {});
     this.maxHoldMs = options.maxHoldMs ?? DEFAULT_MAX_HOLD_MS;
+    this.minHoldMs = options.minHoldMs ?? DEFAULT_MIN_HOLD_MS;
     this.recheckMs = options.recheckMs ?? RECHECK_MS;
     for (const environmentId of options.environmentIds)
       this.machines.set(environmentId, {
@@ -105,6 +122,7 @@ export class ScheduleWakes {
         failures: 0,
         retryAt: 0,
         refreshAt: undefined,
+        lastTasks: new Map(),
       });
   }
 
@@ -196,7 +214,22 @@ export class ScheduleWakes {
     return [...byId.values()];
   }
 
+  /** Threads on the machine, in any project and subagents included, with a run under way. */
+  private async readActiveThreads(environmentId: string): Promise<Array<string>> {
+    const page = await this.t3.call<{ threads: Array<{ threadId: string; status: string }> }>(
+      "t3_thread_list",
+      { allProjects: true, includeSubagents: true, statuses: ACTIVE_THREAD_STATUSES, limit: 10 },
+      { environmentId },
+    );
+    return page.threads
+      .filter((thread) => ACTIVE_THREAD_STATUSES.includes(thread.status))
+      .map((thread) => thread.threadId);
+  }
+
   private save(environmentId: string, tasks: ReadonlyArray<ScheduledTaskState>): void {
+    this.machines.get(environmentId)!.lastTasks = new Map(
+      tasks.map((task) => [task.scheduledTaskId, task]),
+    );
     this.store.replaceScheduleWakes(
       environmentId,
       tasks.flatMap((task) => {
@@ -264,17 +297,35 @@ export class ScheduleWakes {
     const wake: Wake = {
       started: this.now(),
       controller: new AbortController(),
-      due: due.map((row) => row.scheduledTaskId),
+      due: due.map((row) => ({
+        scheduledTaskId: row.scheduledTaskId,
+        boundThreadId: machine.lastTasks.get(row.scheduledTaskId)?.boundThreadId,
+      })),
       tasks: undefined,
+      activeThreads: [],
       misses: 0,
       holdFailures: 0,
     };
     machine.wake = wake;
     this.log(
-      `Waking ${environmentId} for scheduled task ${wake.due.join(", ")}, due ${new Date(Math.min(...due.map((row) => row.nextRunAt))).toISOString()}.`,
+      `Waking ${environmentId} for scheduled task ${this.describe(wake)}, due ${new Date(Math.min(...due.map((row) => row.nextRunAt))).toISOString()}.`,
     );
     this.keepHolding(environmentId, wake);
-    void this.track(this.checkWake(environmentId, wake));
+    // T3 queues the run when the machine wakes but marks it running only later; deciding at once let go too early.
+    const cancel = this.setTimer(Math.min(this.minHoldMs, this.maxHoldMs), () => {
+      void this.track(this.checkWake(environmentId, wake));
+    });
+    wake.controller.signal.addEventListener("abort", cancel, { once: true });
+  }
+
+  private describe(wake: Wake): string {
+    return wake.due
+      .map((task) =>
+        task.boundThreadId
+          ? `${task.scheduledTaskId} (thread ${task.boundThreadId})`
+          : task.scheduledTaskId,
+      )
+      .join(", ");
   }
 
   /** Holds the machine, asking again each time a hold ends, until the wake is over. */
@@ -329,7 +380,12 @@ export class ScheduleWakes {
   private async checkWake(environmentId: string, wake: Wake): Promise<void> {
     if (this.stopped || wake.controller.signal.aborted) return;
     try {
-      wake.tasks = await this.readTasks(environmentId);
+      const [tasks, activeThreads] = await Promise.all([
+        this.readTasks(environmentId),
+        this.readActiveThreads(environmentId),
+      ]);
+      wake.tasks = tasks;
+      wake.activeThreads = activeThreads;
       wake.misses = 0;
     } catch (error) {
       wake.misses += 1;
@@ -337,7 +393,12 @@ export class ScheduleWakes {
       if (wake.misses >= WAKE_READ_ATTEMPTS) return this.endWake(environmentId, wake, "no answer");
     }
     if (this.stopped) return;
-    if (wake.tasks !== undefined && wake.misses === 0 && !this.busy(environmentId, wake.tasks))
+    if (
+      wake.tasks !== undefined &&
+      wake.misses === 0 &&
+      wake.activeThreads.length === 0 &&
+      !this.busy(environmentId, wake.tasks)
+    )
       return this.endWake(environmentId, wake, "done");
     const left = wake.started + this.maxHoldMs - this.now();
     if (left <= 0) return this.endWake(environmentId, wake, "ceiling");
@@ -356,7 +417,7 @@ export class ScheduleWakes {
       const wait = this.backoff(machine);
       machine.retryAt = this.now() + wait;
       this.log(
-        `${environmentId} did not answer while held ${held}s for ${wake.due.join(", ")}; trying again in ${Math.round(wait / 1000)}s.`,
+        `${environmentId} did not answer while held ${held}s for ${this.describe(wake)}; trying again in ${Math.round(wait / 1000)}s.`,
       );
     } else {
       machine.failures = 0;
@@ -375,8 +436,10 @@ export class ScheduleWakes {
           );
         }
       }
+      const listed = new Set(wake.tasks.map((task) => task.scheduledTaskId));
+      const gone = wake.due.filter((task) => !listed.has(task.scheduledTaskId));
       this.log(
-        `Let ${environmentId} sleep after holding it ${held}s for ${wake.due.join(", ")}${outcome === "ceiling" ? " (hit the ceiling)" : ""}.`,
+        `Let ${environmentId} sleep after holding it ${held}s for ${this.describe(wake)}${outcome === "ceiling" ? ` (hit the ceiling; threads still running: ${wake.activeThreads.join(", ") || "none"})` : ""}${gone.length > 0 ? `; no longer listed, so ran once: ${gone.map((task) => task.scheduledTaskId).join(", ")}` : ""}.`,
       );
     }
     this.arm();

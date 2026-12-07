@@ -56,6 +56,8 @@ export interface BridgeConfig {
   readonly scheduleWakes: boolean;
   /** The longest one wake holds a machine, in minutes. Default 30. */
   readonly scheduleWakeMaxMinutes: number;
+  /** The shortest one wake holds a machine before deciding, in seconds, so T3 can start the run. Default 20. */
+  readonly scheduleWakeMinSeconds: number;
   /** The port of the `chat_post` / `chat_react` MCP server on 127.0.0.1. */
   readonly toolsPort: number;
   /**
@@ -352,6 +354,10 @@ export function parseConfig(raw: unknown): BridgeConfig {
   if (typeof scheduleWakeMaxMinutes !== "number" || !(scheduleWakeMaxMinutes > 0)) {
     fail("scheduleWakeMaxMinutes must be a positive number of minutes.");
   }
+  const scheduleWakeMinSeconds = raw.scheduleWakeMinSeconds ?? 20;
+  if (typeof scheduleWakeMinSeconds !== "number" || !(scheduleWakeMinSeconds >= 0)) {
+    fail("scheduleWakeMinSeconds must be a number of seconds.");
+  }
   if (raw.startTools !== undefined && typeof raw.startTools !== "boolean") {
     fail("startTools must be true or false.");
   }
@@ -395,6 +401,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     machines,
     scheduleWakes: raw.scheduleWakes !== false && Object.keys(machines).length > 0,
     scheduleWakeMaxMinutes: scheduleWakeMaxMinutes as number,
+    scheduleWakeMinSeconds: scheduleWakeMinSeconds as number,
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),
     allowEveryone: raw.allowEveryone === true,
     toolsPort: toolsPort as number,

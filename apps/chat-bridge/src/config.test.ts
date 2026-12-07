@@ -44,6 +44,11 @@ it("fills defaults and rejects a bad config", () => {
   const base = { t3Url: "http://x", channelProjects: [], allowedUserIds: [], machines };
   assert.isTrue(parseConfig(base).scheduleWakes, "on by default with machines");
   assert.strictEqual(parseConfig(base).scheduleWakeMaxMinutes, 30);
+  assert.strictEqual(parseConfig(base).scheduleWakeMinSeconds, 20);
+  assert.throws(
+    () => parseConfig({ ...base, scheduleWakeMinSeconds: -1 }),
+    /scheduleWakeMinSeconds/,
+  );
   assert.isFalse(parseConfig({ ...base, scheduleWakes: false }).scheduleWakes);
   assert.throws(
     () => parseConfig({ ...base, scheduleWakeMaxMinutes: 0 }),
