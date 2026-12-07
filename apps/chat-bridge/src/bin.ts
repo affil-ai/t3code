@@ -115,8 +115,9 @@ async function start(): Promise<void> {
     log,
     store,
   );
-  // Fail now, not on the first Slack message, if T3 or a project is out of reach. A project
-  // on a linked machine is only warned about: that machine may be asleep or being set up.
+  // Fail now, not on the first Slack message, if T3 or a project on it is out of reach. A
+  // project on a linked machine is not checked: asking wakes the machine, and with one machine
+  // per channel that made every start wait on each of them in turn.
   const direct = dmRoute(config);
   for (const route of [
     ...config.channelProjects,
@@ -125,18 +126,8 @@ async function start(): Promise<void> {
     ...(config.imessage ? [config.imessage.route] : []),
     ...(config.linear ? [config.linear.defaultRoute, ...config.linear.teams] : []),
   ]) {
-    const read = t3.call(
-      "t3_project_read",
-      { projectId: route.projectId },
-      { environmentId: route.environmentId },
-    );
-    if (route.environmentId === undefined) await read;
-    else
-      await read.catch((error: unknown) => {
-        log(
-          `Project ${route.projectId} on ${route.environmentId} did not answer: ${String(error)}`,
-        );
-      });
+    if (route.environmentId !== undefined) continue;
+    await t3.call("t3_project_read", { projectId: route.projectId });
   }
 
   // One core and one Chat SDK `Chat`; each platform is an adapter on it.
@@ -312,11 +303,16 @@ async function start(): Promise<void> {
     office === undefined
       ? undefined
       : await (async () => {
-          const project = await t3.call<{ workspaceRoot: string }>(
-            "t3_project_read",
-            { projectId: office.projectId },
-            { environmentId: office.environmentId },
-          );
+          // With the article checkout given, the project is not read: on a linked machine that
+          // would wake it at every start.
+          const project =
+            office.repositoryPath !== undefined && office.environmentId !== undefined
+              ? { workspaceRoot: office.repositoryPath }
+              : await t3.call<{ workspaceRoot: string }>(
+                  "t3_project_read",
+                  { projectId: office.projectId },
+                  { environmentId: office.environmentId },
+                );
           const channel = createOfficeChannel({
             api: officeApi!,
             store,
