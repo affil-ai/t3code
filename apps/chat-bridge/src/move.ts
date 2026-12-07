@@ -146,3 +146,68 @@ export function movedHistoryNote(db: NodeSqlite.DatabaseSync, seed: Conversation
     .filter(Boolean)
     .join("\n\n");
 }
+
+export interface ImportCounts {
+  seeds: number;
+  histories: number;
+  /** Conversations that already continue here, or already have a seed here. */
+  kept: number;
+}
+
+/**
+ * Brings the seeds and saved old-thread tails of another bridge database into this one, for a
+ * bridge that started on a new server before the old database was available. A conversation
+ * that is already bound or seeded here is left as it is. Run it on a stopped bridge.
+ */
+export function importMoved(
+  db: NodeSqlite.DatabaseSync,
+  fromFile: string,
+  dryRun: boolean,
+): ImportCounts {
+  ensureMoveSchema(db);
+  const counts: ImportCounts = { seeds: 0, histories: 0, kept: 0 };
+  db.prepare("ATTACH DATABASE ? AS old").run(fromFile);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const taken = db.prepare(
+      `SELECT count(*) AS n FROM old.conversation_seed s
+       WHERE s.chat_thread_key IN (SELECT chat_thread_key FROM main.binding)
+          OR s.chat_thread_key IN (SELECT chat_thread_key FROM main.conversation_seed)`,
+    );
+    counts.kept = Number((taken.get() as { n: number }).n);
+    // A group is taken whole or not at all: its chats share one Office chat or one old thread.
+    const seeds = db
+      .prepare(
+        `INSERT INTO main.conversation_seed (chat_thread_key, channel_id, chat_id, old_thread_id, sync)
+         SELECT s.chat_thread_key, s.channel_id, s.chat_id, s.old_thread_id, s.sync
+         FROM old.conversation_seed s
+         WHERE s.chat_id NOT IN (
+           SELECT o.chat_id FROM old.conversation_seed o
+           WHERE o.chat_thread_key IN (SELECT chat_thread_key FROM main.binding)
+              OR o.chat_thread_key IN (SELECT chat_thread_key FROM main.conversation_seed)
+         )`,
+      )
+      .run();
+    counts.seeds = Number(seeds.changes);
+    const hasHistory = db
+      .prepare("SELECT 1 FROM old.sqlite_master WHERE type = 'table' AND name = 'moved_history'")
+      .get();
+    if (hasHistory) {
+      const histories = db
+        .prepare(
+          `INSERT INTO main.moved_history (old_thread_id, text)
+           SELECT old_thread_id, text FROM old.moved_history WHERE true
+           ON CONFLICT (old_thread_id) DO NOTHING`,
+        )
+        .run();
+      counts.histories = Number(histories.changes);
+    }
+    db.exec(dryRun ? "ROLLBACK" : "COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  } finally {
+    db.exec("DETACH DATABASE old");
+  }
+  return counts;
+}

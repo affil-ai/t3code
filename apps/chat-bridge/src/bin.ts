@@ -42,6 +42,7 @@ import { createThreadChannelReporter } from "./office/threadChannels.ts";
 import { createOfficeChannel } from "./office/platform.ts";
 import { runOfficeImport } from "./office/importCommand.ts";
 import {
+  importMoved,
   isMovedSeed,
   moveBindings,
   movedHistoryNote,
@@ -756,6 +757,20 @@ async function main(): Promise<void> {
   if (command === "start") return start();
   if (command === "move-bindings") return runMoveBindings();
   if (command === "save-old-threads") return saveOldThreads(values["from-environment"]);
+  if (command === "import-moved") {
+    const from = positionals[1];
+    if (!from) throw new Error("Usage: t3-chat-bridge import-moved <old bridge.db> [--dry-run]");
+    const { db } = stoppedStore("import-moved");
+    try {
+      const counts = importMoved(db, from, values["dry-run"] === true);
+      print(
+        `${values["dry-run"] ? "Would import" : "Imported"} ${counts.seeds} seed(s) and ${counts.histories} saved thread tail(s); left ${counts.kept} that already continue here.`,
+      );
+    } finally {
+      db.close();
+    }
+    return;
+  }
   if (command === "resend-slack") return resendSlack(positionals[1], positionals[2]);
   if (command === "import-office") {
     const office = takeOfficeConnection();
@@ -778,7 +793,7 @@ async function main(): Promise<void> {
     return;
   }
   print(
-    "Usage: t3-chat-bridge <start | login | manifest | import-office [--dry-run] | move-bindings [--dry-run] | save-old-threads [--from-environment ID] | resend-slack <channel> <ts>>. See apps/chat-bridge/README.md.",
+    "Usage: t3-chat-bridge <start | login | manifest | import-office [--dry-run] | move-bindings [--dry-run] | save-old-threads [--from-environment ID] | import-moved <old bridge.db> [--dry-run] | resend-slack <channel> <ts>>. See apps/chat-bridge/README.md.",
   );
   process.exitCode = command === undefined ? 0 : 1;
 }

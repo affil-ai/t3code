@@ -1,6 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { assert, it } from "vite-plus/test";
 
-import { isMovedSeed, moveBindings, movedHistoryNote, oldThreadsToSave, saveTail, tailText } from "./move.ts";
+import { importMoved, isMovedSeed, moveBindings, movedHistoryNote, oldThreadsToSave, saveTail, tailText } from "./move.ts";
 import { BridgeStore, ensureSchema, openDatabase } from "./store.ts";
 
 function seeded() {
@@ -57,4 +62,38 @@ it("moves Slack and Office conversations to seeds and leaves other platforms bou
   const note = movedHistoryNote(db, alone);
   assert.match(note, /channel C1, thread_ts 100\.000100/);
   assert.ok(note.indexOf("Fix the fee table.") < note.indexOf("Opened the pull request."));
+});
+
+it("imports another bridge's seeds, leaving conversations that already continue here", () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "bridge-move-"));
+  const oldFile = NodePath.join(dir, "old.db");
+  const old = openDatabase(oldFile);
+  ensureSchema(old);
+  const oldStore = new BridgeStore(old);
+  const bind = (store: BridgeStore, chatThreadKey: string, threadId: string) =>
+    store.insertBinding({
+      chatThreadKey,
+      channelId: chatThreadKey.split(":")[1] ?? "",
+      projectId: "p",
+      threadId,
+      chatKey: `key-${chatThreadKey}`,
+      createdByUserId: "U1",
+    });
+  bind(oldStore, "slack:C1:100.000100", "old-a");
+  bind(oldStore, "slack:C1:200.000200", "old-b");
+  moveBindings(old, false);
+  saveTail(old, "old-a", "Agent:\ndone");
+  old.close();
+
+  const live = openDatabase(":memory:");
+  ensureSchema(live);
+  const store = new BridgeStore(live);
+  // This conversation already continued on the new server.
+  bind(store, "slack:C1:200.000200", "new-b");
+
+  assert.deepStrictEqual(importMoved(live, oldFile, false), { seeds: 1, histories: 1, kept: 1 });
+  assert.strictEqual(store.seed("slack:C1:100.000100")?.oldThreadId, "old-a");
+  assert.strictEqual(store.seed("slack:C1:200.000200"), undefined);
+  assert.match(movedHistoryNote(live, store.seed("slack:C1:100.000100")!), /done/);
+  NodeFS.rmSync(dir, { recursive: true });
 });
