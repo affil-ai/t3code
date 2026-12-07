@@ -25,6 +25,11 @@ export interface BridgeConfig {
   readonly dmProjectId?: string | undefined;
   /** The linked machine `dmProjectId` is on. Omit for the T3 server itself. */
   readonly dmEnvironmentId?: string | undefined;
+  /**
+   * Linked machines kept ready for direct messages, one person each. A person's first
+   * direct message takes a free one for good; with none free, theirs go to `dmProjectId`.
+   */
+  readonly dmMachines: ReadonlyArray<{ readonly environmentId: string; readonly projectId: string }>;
   /** Start each direct-message thread in a new worktree from this branch. Omit to use the project root. */
   readonly dmWorktreeFrom?: string | undefined;
   /** Slack user ids who may use the bot. Everyone else gets a short refusal. */
@@ -351,6 +356,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     dmProjectId: raw.dmProjectId as string | undefined,
     dmWorktreeFrom,
     dmEnvironmentId: optionalText(raw, "dmEnvironmentId"),
+    dmMachines: parseDmMachines(raw.dmMachines),
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),
     allowEveryone: raw.allowEveryone === true,
     toolsPort: toolsPort as number,
@@ -363,6 +369,20 @@ export function parseConfig(raw: unknown): BridgeConfig {
     linear: parseLinear(raw.linear),
     slack: parseSlack(raw.slack),
   };
+}
+
+function parseDmMachines(
+  raw: unknown,
+): ReadonlyArray<{ readonly environmentId: string; readonly projectId: string }> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return fail("dmMachines must be a list.");
+  return raw.map((entry: unknown) => {
+    const each = entry as { environmentId?: unknown; projectId?: unknown };
+    if (typeof each?.environmentId !== "string" || typeof each.projectId !== "string") {
+      return fail("Each dmMachines entry needs an environmentId and a projectId.");
+    }
+    return { environmentId: each.environmentId, projectId: each.projectId };
+  });
 }
 
 /** The route a direct message starts its thread on, or undefined when DMs are ignored. */

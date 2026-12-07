@@ -105,6 +105,12 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
       created_at INTEGER NOT NULL,
       muted INTEGER NOT NULL DEFAULT 0
     );
+    -- The machine each person's direct messages run on, taken from the config's dmMachines.
+    CREATE TABLE IF NOT EXISTS dm_machine (
+      user_id TEXT PRIMARY KEY,
+      environment_id TEXT NOT NULL UNIQUE,
+      project_id TEXT NOT NULL
+    );
     -- The linked machine a thread runs on, for threads not on the T3 server itself.
     CREATE TABLE IF NOT EXISTS thread_environment (
       thread_id TEXT PRIMARY KEY,
@@ -1031,6 +1037,36 @@ export class BridgeStore {
           ON CONFLICT (thread_id) DO UPDATE SET environment_id = excluded.environment_id`,
       )
       .run(threadId, environmentId);
+  }
+
+  /**
+   * The machine a person's direct messages run on. A person without one takes the first of
+   * `machines` that nobody has, and keeps it; undefined when every machine is taken.
+   */
+  dmMachine(
+    userId: string,
+    machines: ReadonlyArray<{ readonly environmentId: string; readonly projectId: string }>,
+  ): { environmentId: string; projectId: string } | undefined {
+    return this.transaction(() => {
+      const mine = this.db
+        .prepare("SELECT environment_id, project_id FROM dm_machine WHERE user_id = ?")
+        .get(userId);
+      if (mine) {
+        return { environmentId: String(mine.environment_id), projectId: String(mine.project_id) };
+      }
+      const taken = new Set(
+        this.db
+          .prepare("SELECT environment_id FROM dm_machine")
+          .all()
+          .map((row) => String(row.environment_id)),
+      );
+      const free = machines.find((machine) => !taken.has(machine.environmentId));
+      if (free === undefined) return undefined;
+      this.db
+        .prepare("INSERT INTO dm_machine (user_id, environment_id, project_id) VALUES (?, ?, ?)")
+        .run(userId, free.environmentId, free.projectId);
+      return { environmentId: free.environmentId, projectId: free.projectId };
+    });
   }
 
   /** Every linked machine a thread runs on. */

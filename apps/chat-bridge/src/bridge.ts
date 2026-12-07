@@ -580,6 +580,10 @@ export class Bridge {
   private readonly platforms: ReadonlyArray<ChatPlatform>;
   private readonly schedule: (ms: number, run: () => void) => void;
   private readonly log: (line: string) => void;
+  private readonly dmMachines: ReadonlyArray<{
+    readonly environmentId: string;
+    readonly projectId: string;
+  }>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly seedHistory: ((seed: ConversationSeed) => Promise<string>) | undefined;
@@ -598,6 +602,11 @@ export class Bridge {
     readonly sleep?: (ms: number) => Promise<void>;
     readonly now?: () => number;
     readonly seedHistory?: (seed: ConversationSeed) => Promise<string>;
+    /** Machines kept ready for Slack direct messages, one person each. */
+    readonly dmMachines?: ReadonlyArray<{
+      readonly environmentId: string;
+      readonly projectId: string;
+    }>;
     /**
      * The model of the Office chat a conversation imported from the old server
      * continues, for platforms whose events carry no model of their own (Slack).
@@ -614,6 +623,21 @@ export class Bridge {
     this.now = options.now ?? Date.now;
     this.seedHistory = options.seedHistory;
     this.chatModel = options.chatModel;
+    this.dmMachines = options.dmMachines ?? [];
+  }
+
+  /** A person's own machine for Slack direct messages when one is ready, else the shared route. */
+  private directRoute(platform: ChatPlatform, userId: string): ThreadRoute | undefined {
+    const shared = platform.directRoute;
+    if (shared === undefined || platform.id !== "slack" || this.dmMachines.length === 0) {
+      return shared;
+    }
+    const machine = this.store.dmMachine(userId, this.dmMachines);
+    if (machine === undefined) {
+      this.log(`No free machine for ${userId}'s direct messages; using the shared one.`);
+      return shared;
+    }
+    return { ...shared, ...machine };
   }
 
   /**
@@ -1414,7 +1438,7 @@ export class Bridge {
     const routes = platform.channelRoutes ?? [];
     // A channel with its own routes keeps them; `memberRoute` only serves the rest.
     const route: ThreadRoute | undefined = event.direct
-      ? platform.directRoute
+      ? this.directRoute(platform, event.author.userId)
       : routes.some((entry) => entry.channelId === event.channelId)
         ? routeFor(routes, event.channelId, event.text)
         : await platform.memberRoute?.(event.channelId);

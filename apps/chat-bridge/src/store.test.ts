@@ -102,3 +102,18 @@ it("moves a conversation to a new key with its context, and never onto a bound k
   assert.strictEqual(store.meta(`linear_session:${ISSUE}`), SESSION);
   assert.isUndefined(store.meta("missing"));
 });
+
+it("gives each person a direct-message machine of their own and keeps it", () => {
+  const store = freshStore();
+  const machines = [
+    { environmentId: "env-a", projectId: "p-a" },
+    { environmentId: "env-b", projectId: "p-b" },
+  ];
+  assert.deepStrictEqual(store.dmMachine("U1", machines), machines[0]);
+  assert.deepStrictEqual(store.dmMachine("U2", machines), machines[1]);
+  assert.deepStrictEqual(store.dmMachine("U1", machines), machines[0]);
+  assert.strictEqual(store.dmMachine("U3", machines), undefined);
+  // A machine added later goes to the next person without one.
+  const more = [...machines, { environmentId: "env-c", projectId: "p-c" }];
+  assert.deepStrictEqual(store.dmMachine("U3", more), more[2]);
+});

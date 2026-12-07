@@ -338,6 +338,7 @@ async function start(): Promise<void> {
       formerModelSelections: config.formerModelSelections,
     },
     platforms,
+    dmMachines: config.dmMachines,
     // A conversation moved from another server has no Office chat to ask; its own note is saved here.
     seedHistory: async (seed) => {
       if (isMovedSeed(seed)) return movedHistoryNote(db, seed);
