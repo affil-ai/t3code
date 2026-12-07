@@ -39,6 +39,16 @@ it("fills defaults and rejects a bad config", () => {
     /allowEveryone/,
   );
   assert.throws(() => parseConfig({ channelProjects: [], allowedUserIds: [] }), /t3Url/);
+  assert.isFalse(config.scheduleWakes, "no machines, nothing to wake");
+  const machines = { env: { fileUrl: "https://sprite.example/__file", keyFile: "/k" } };
+  const base = { t3Url: "http://x", channelProjects: [], allowedUserIds: [], machines };
+  assert.isTrue(parseConfig(base).scheduleWakes, "on by default with machines");
+  assert.strictEqual(parseConfig(base).scheduleWakeMaxMinutes, 30);
+  assert.isFalse(parseConfig({ ...base, scheduleWakes: false }).scheduleWakes);
+  assert.throws(
+    () => parseConfig({ ...base, scheduleWakeMaxMinutes: 0 }),
+    /scheduleWakeMaxMinutes/,
+  );
   assert.throws(
     () =>
       parseConfig({

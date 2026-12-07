@@ -73,6 +73,15 @@ export interface AskedRecord {
   readonly closed: boolean;
 }
 
+/** A scheduled task's next run on a linked machine, as last read; see `scheduleWakes.ts`. */
+export interface ScheduleWake {
+  readonly environmentId: string;
+  readonly scheduledTaskId: string;
+  /** Epoch ms. */
+  readonly nextRunAt: number;
+  readonly skipped: boolean;
+}
+
 /** A Slack message saved before the bridge acts on it, so a crash or a T3 failure cannot lose it. */
 export interface InboxEntry {
   readonly eventId: string;
@@ -220,6 +229,16 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS notification_cursor (
       thread_id TEXT PRIMARY KEY,
       cursor INTEGER NOT NULL
+    );
+    -- A cache of each linked machine's enabled scheduled tasks and when each runs next, so a
+    -- restart still wakes a sleeping machine on time. T3 stays the scheduler; see scheduleWakes.ts.
+    -- skipped: the task stayed due through a whole hold, so it is not woken for again at this time.
+    CREATE TABLE IF NOT EXISTS schedule_wake (
+      environment_id TEXT NOT NULL,
+      scheduled_task_id TEXT NOT NULL,
+      next_run_at INTEGER NOT NULL,
+      skipped INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (environment_id, scheduled_task_id)
     );
   `);
   // Databases made before threads could be muted, or replies knew who asked.
@@ -1082,6 +1101,61 @@ export class BridgeStore {
       );
       return free === undefined ? undefined : assign(free);
     });
+  }
+
+  /** The cached next run of every enabled scheduled task on linked machines. */
+  scheduleWakes(): Array<ScheduleWake> {
+    return this.db
+      .prepare(
+        "SELECT environment_id, scheduled_task_id, next_run_at, skipped FROM schedule_wake ORDER BY next_run_at",
+      )
+      .all()
+      .map((row) => ({
+        environmentId: String(row.environment_id),
+        scheduledTaskId: String(row.scheduled_task_id),
+        nextRunAt: Number(row.next_run_at),
+        skipped: Number(row.skipped) === 1,
+      }));
+  }
+
+  /** Replaces a machine's cached tasks; a task skipped at the same time stays skipped. */
+  replaceScheduleWakes(
+    environmentId: string,
+    tasks: ReadonlyArray<{ readonly scheduledTaskId: string; readonly nextRunAt: number }>,
+  ): void {
+    this.transaction(() => {
+      const skipped = new Set(
+        this.db
+          .prepare(
+            "SELECT scheduled_task_id, next_run_at FROM schedule_wake WHERE environment_id = ? AND skipped = 1",
+          )
+          .all(environmentId)
+          .map((row) => `${String(row.scheduled_task_id)} ${Number(row.next_run_at)}`),
+      );
+      this.db.prepare("DELETE FROM schedule_wake WHERE environment_id = ?").run(environmentId);
+      const insert = this.db.prepare(
+        "INSERT INTO schedule_wake (environment_id, scheduled_task_id, next_run_at, skipped) VALUES (?, ?, ?, ?)",
+      );
+      for (const task of tasks)
+        insert.run(
+          environmentId,
+          task.scheduledTaskId,
+          task.nextRunAt,
+          skipped.has(`${task.scheduledTaskId} ${task.nextRunAt}`) ? 1 : 0,
+        );
+    });
+  }
+
+  /** Stops waking for a task at this run time; a new time clears it. */
+  skipScheduleWake(environmentId: string, scheduledTaskId: string, nextRunAt: number): void {
+    this.db
+      .prepare(
+        `INSERT INTO schedule_wake (environment_id, scheduled_task_id, next_run_at, skipped)
+          VALUES (?, ?, ?, 1)
+          ON CONFLICT (environment_id, scheduled_task_id) DO UPDATE SET
+            next_run_at = excluded.next_run_at, skipped = 1`,
+      )
+      .run(environmentId, scheduledTaskId, nextRunAt);
   }
 
   /** Every linked machine a thread runs on. */

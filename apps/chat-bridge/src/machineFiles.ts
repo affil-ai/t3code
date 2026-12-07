@@ -56,3 +56,28 @@ export async function readMachineFile(
   if (data.length > maxBytes) throw new MachineFileError(REFUSALS[413]!(file.path, first));
   return { data, filename: file.name ?? NodePath.basename(file.path) };
 }
+
+/**
+ * Keeps the machine awake until its hold request ends, about ten minutes, or `signal` aborts.
+ * The machine's front proxy serves `/__hold/<key>` with the same key as its files.
+ */
+export async function holdMachineAwake(
+  machine: MachineFiles,
+  signal: AbortSignal,
+  fetchHold: typeof fetch = fetch,
+): Promise<void> {
+  const key = NodeFS.readFileSync(machine.keyFile, "utf8").trim();
+  const url = new URL(`/__hold/${encodeURIComponent(key)}`, machine.fileUrl);
+  try {
+    const response = await fetchHold(url, { signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`The machine refused to stay awake (HTTP ${response.status}).`);
+    }
+    // The proxy writes a byte every 20 s and ends the response when its hold is up.
+    if (response.body) for await (const _ of response.body) if (signal.aborted) break;
+  } catch (error) {
+    if (signal.aborted) return;
+    throw error;
+  }
+}

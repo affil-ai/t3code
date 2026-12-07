@@ -591,6 +591,7 @@ export class Bridge {
   private readonly now: () => number;
   private readonly seedHistory: ((seed: ConversationSeed) => Promise<string>) | undefined;
   private readonly chatModel: ((chatId: string) => Promise<ModelSelection | undefined>) | undefined;
+  private readonly onFollowedRunEnd: ((threadId: string) => void) | undefined;
 
   constructor(options: {
     readonly store: BridgeStore;
@@ -616,6 +617,8 @@ export class Bridge {
      * continues, for platforms whose events carry no model of their own (Slack).
      */
     readonly chatModel?: (chatId: string) => Promise<ModelSelection | undefined>;
+    /** Told when a run the bridge followed ends, by its thread; see `ScheduleWakes.runEnded`. */
+    readonly onFollowedRunEnd?: (threadId: string) => void;
   }) {
     this.store = options.store;
     this.threads = options.threads;
@@ -627,6 +630,7 @@ export class Bridge {
     this.now = options.now ?? Date.now;
     this.seedHistory = options.seedHistory;
     this.chatModel = options.chatModel;
+    this.onFollowedRunEnd = options.onFollowedRunEnd;
     this.dmMachines = options.dmMachines ?? [];
   }
 
@@ -1871,6 +1875,7 @@ export class Bridge {
         if (this.answerQueue.get(reply.chatThreadKey) === mine) {
           this.answerQueue.delete(reply.chatThreadKey);
         }
+        if (!this.stopped) this.onFollowedRunEnd?.(reply.threadId);
         return this.runEnded(reply.chatThreadKey, reply.runId);
       }),
     );

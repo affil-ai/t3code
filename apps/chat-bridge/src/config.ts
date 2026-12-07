@@ -49,6 +49,13 @@ export interface BridgeConfig {
    * `chat_post` can send a file from a thread that runs there.
    */
   readonly machines: Readonly<Record<string, MachineFiles>>;
+  /**
+   * Wake each machine in `machines` when one of its T3 scheduled tasks is due, and hold it awake
+   * until the run ends. On by default when `machines` has any; `scheduleWakes: false` turns it off.
+   */
+  readonly scheduleWakes: boolean;
+  /** The longest one wake holds a machine, in minutes. Default 30. */
+  readonly scheduleWakeMaxMinutes: number;
   /** The port of the `chat_post` / `chat_react` MCP server on 127.0.0.1. */
   readonly toolsPort: number;
   /**
@@ -338,6 +345,13 @@ export function parseConfig(raw: unknown): BridgeConfig {
   if (raw.allowEveryone !== undefined && typeof raw.allowEveryone !== "boolean") {
     fail("allowEveryone must be true or false.");
   }
+  if (raw.scheduleWakes !== undefined && typeof raw.scheduleWakes !== "boolean") {
+    fail("scheduleWakes must be true or false.");
+  }
+  const scheduleWakeMaxMinutes = raw.scheduleWakeMaxMinutes ?? 30;
+  if (typeof scheduleWakeMaxMinutes !== "number" || !(scheduleWakeMaxMinutes > 0)) {
+    fail("scheduleWakeMaxMinutes must be a positive number of minutes.");
+  }
   if (raw.startTools !== undefined && typeof raw.startTools !== "boolean") {
     fail("startTools must be true or false.");
   }
@@ -368,6 +382,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
   ) {
     fail("formerModelSelections must be a list of model selections.");
   }
+  const machines = parseMachines(raw.machines);
   return {
     t3Url,
     t3EnvironmentId: optionalText(raw, "t3EnvironmentId"),
@@ -377,7 +392,9 @@ export function parseConfig(raw: unknown): BridgeConfig {
     dmEnvironmentId: optionalText(raw, "dmEnvironmentId"),
     orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
     dmMachines: parseDmMachines(raw.dmMachines),
-    machines: parseMachines(raw.machines),
+    machines,
+    scheduleWakes: raw.scheduleWakes !== false && Object.keys(machines).length > 0,
+    scheduleWakeMaxMinutes: scheduleWakeMaxMinutes as number,
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),
     allowEveryone: raw.allowEveryone === true,
     toolsPort: toolsPort as number,

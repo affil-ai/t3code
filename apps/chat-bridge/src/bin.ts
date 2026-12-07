@@ -50,7 +50,8 @@ import {
   saveTail,
   tailText,
 } from "./move.ts";
-import { readMachineFile } from "./machineFiles.ts";
+import { holdMachineAwake, readMachineFile } from "./machineFiles.ts";
+import { ScheduleWakes } from "./scheduleWakes.ts";
 import { startToolServer } from "./toolServer.ts";
 import { startWebhookServer, type WebhookRoute } from "./webhookServer.ts";
 
@@ -329,9 +330,25 @@ async function start(): Promise<void> {
           platforms.push(channel.platform);
           return channel;
         })();
+  const scheduleWakes = config.scheduleWakes
+    ? new ScheduleWakes({
+        store,
+        t3,
+        environmentIds: Object.keys(config.machines),
+        hold: (environmentId, signal) => holdMachineAwake(config.machines[environmentId]!, signal),
+        maxHoldMs: config.scheduleWakeMaxMinutes * 60_000,
+        log: (line) => log(`schedule wakes: ${line}`),
+      })
+    : undefined;
   bridge = new Bridge({
     store,
     threads,
+    ...(scheduleWakes
+      ? {
+          onFollowedRunEnd: (threadId: string) =>
+            scheduleWakes.runEnded(threads.environmentOf(threadId)),
+        }
+      : {}),
     settings: {
       modelSelection: config.modelSelection,
       formerModelSelections: config.formerModelSelections,
@@ -412,7 +429,10 @@ async function start(): Promise<void> {
         config.orchestratorThreadFile === undefined
           ? undefined
           : async ({ binding, text, requestId }) => {
-              const orchestrator = NodeFS.readFileSync(config.orchestratorThreadFile!, "utf8").trim();
+              const orchestrator = NodeFS.readFileSync(
+                config.orchestratorThreadFile!,
+                "utf8",
+              ).trim();
               if (!/^[\w.:%-]{1,300}$/.test(orchestrator))
                 throw new Error("the orchestrator's thread id file is empty or malformed");
               const environmentId = threads.environmentOf(binding.threadId);
@@ -529,6 +549,8 @@ async function start(): Promise<void> {
   // What a restart left in the inbox first, then what Slack sent while the bridge was down.
   await officeChannel?.start(core);
   await core.resume();
+  // Reads each machine's schedules in the background; startup never waits on a sleeping machine.
+  scheduleWakes?.start();
   // Office's relay sends what Slack posted while the bridge was down first, then live traffic.
   const slackRelay =
     slack && running && officeApi
@@ -568,6 +590,7 @@ async function start(): Promise<void> {
   const shutdown = async () => {
     log("Shutting down.");
     core.stop();
+    scheduleWakes?.stop();
     threadChannels?.stop();
     await slackRelay?.close();
     await officeChannel?.close();
@@ -745,7 +768,8 @@ function runMoveBindings(): void {
 async function saveOldThreads(environmentId: string | undefined): Promise<void> {
   const config = loadConfig(configFile);
   const token = process.env.T3_TOKEN || savedToken(dir, config.t3Url);
-  if (!token) throw new Error(`Not signed in to ${config.t3Url}. Run \`t3-chat-bridge login\` first.`);
+  if (!token)
+    throw new Error(`Not signed in to ${config.t3Url}. Run \`t3-chat-bridge login\` first.`);
   const { db } = stoppedStore("save-old-threads");
   const t3 = new T3Client(new URL(config.t3Url), token, environmentId);
   let saved = 0;
