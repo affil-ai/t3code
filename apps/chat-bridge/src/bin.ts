@@ -49,6 +49,7 @@ import {
   saveTail,
   tailText,
 } from "./move.ts";
+import { readMachineFile } from "./machineFiles.ts";
 import { startToolServer } from "./toolServer.ts";
 import { startWebhookServer, type WebhookRoute } from "./webhookServer.ts";
 
@@ -398,6 +399,13 @@ async function start(): Promise<void> {
     {
       bindingByChatKey: (chatKey) => store.bindingByChatKey(chatKey),
       workspaceRoots: (threadId) => threads.workspaceRoots(threadId),
+      machineFile: (threadId) => {
+        const environmentId = threads.environmentOf(threadId);
+        const machine = environmentId === undefined ? undefined : config.machines[environmentId];
+        return machine === undefined
+          ? undefined
+          : (roots, file, maxBytes) => readMachineFile(machine, roots, file, maxBytes);
+      },
       post: (message) => core.postFromAgent(message),
       react: (reaction) => reactOn(platforms, reaction),
       acknowledged: new Set(),

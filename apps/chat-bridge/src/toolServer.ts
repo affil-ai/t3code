@@ -29,6 +29,7 @@ import {
   QUIET_RULES,
   type Reaction,
 } from "./platform.ts";
+import { MachineFileError } from "./machineFiles.ts";
 import type { Binding } from "./store.ts";
 import { SLACK_ACKNOWLEDGE } from "./slack/platform.ts";
 import { SLACK_REPLY_STYLE } from "./slack/replyStyle.ts";
@@ -45,6 +46,21 @@ export interface ToolDeps {
   readonly bindingByChatKey: (chatKey: string) => Binding | undefined;
   /** Folders the thread may share files from. */
   readonly workspaceRoots: (threadId: string) => Promise<ReadonlyArray<string>>;
+  /**
+   * Reads a shared file for a thread that runs on another machine; undefined for a thread on
+   * this one, whose files are read from disk.
+   */
+  readonly machineFile?:
+    | ((
+        threadId: string,
+      ) =>
+        | ((
+            roots: ReadonlyArray<string>,
+            file: { readonly path: string; readonly name?: string | undefined },
+            maxBytes: number,
+          ) => Promise<OutboundFile>)
+        | undefined)
+    | undefined;
   readonly post: (message: OutboundMessage) => Promise<void>;
   /** Reacts, or says why it didn't: a note for the agent in place of "Reacted". */
   readonly react: (reaction: Reaction) => Promise<string | undefined>;
@@ -392,9 +408,18 @@ export async function callTool(
         for (const file of requested) {
           const filePath = stringArg(file, "path");
           if (!filePath) return text("Each file needs a path.", true);
-          files.push(
-            await readWorkspaceFile(roots, { path: filePath, name: stringArg(file, "name") }),
-          );
+          const wanted = { path: filePath, name: stringArg(file, "name") };
+          const remote = deps.machineFile?.(binding.threadId);
+          try {
+            files.push(
+              remote
+                ? await remote(roots, wanted, MAX_FILE_BYTES)
+                : await readWorkspaceFile(roots, wanted),
+            );
+          } catch (error) {
+            if (error instanceof MachineFileError) return text(error.message, true);
+            throw error;
+          }
         }
       }
       // Posted as before whatever its kind: on Linear and Office the run's final message stays the answer.

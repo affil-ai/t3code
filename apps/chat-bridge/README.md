@@ -776,6 +776,7 @@ you don't use:
 | `t3EnvironmentId`   | unset                  | Optional. Checks that `t3Url` serves this environment and pins thread and project calls to it.            |
 | `toolsPort`         | `3920`                 | Loopback port of the chat-tools MCP server.                                                               |
 | `dmMachines`        | none                   | Linked machines kept ready for Slack direct messages, one person each: `[{"environmentId": …, "projectId": …}]`. A person's first direct message takes a free one for good; with none free, theirs go to `dmProjectId`. |
+| `machines`          | none                   | Linked machines that serve their workspace files to the bridge, by environment id: `{"<id>": {"fileUrl": "https://host/__file", "keyFile": "/path/to/key"}}`. With an entry, `chat_post` can send a file from a thread on that machine; without one it can't. |
 | `toolsHost`         | `127.0.0.1`            | Address the chat-tools server binds. Set another one to serve agents on other machines; then `T3_CHAT_BRIDGE_TOOLS_TOKEN` must be set, and callers that aren't on this machine send it as a bearer token. |
 | `runtimeMode`       | project default        | For new threads, such as `full-access`. Capped by the access approved at `login`.                         |
 | `modelSelection`    | project default        | For new threads: `{ instanceId, model, options? }`.                                                       |

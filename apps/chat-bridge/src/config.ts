@@ -3,6 +3,7 @@
  * The bridge's settings file. Secrets never go here: Slack tokens come from
  * the environment, and the T3 login is saved separately by `login`.
  */
+import type { MachineFiles } from "./machineFiles.ts";
 import type { ModelSelection } from "./modelCommand.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -37,6 +38,11 @@ export interface BridgeConfig {
   /** Also allow every full member of the workspace. Off unless set to true. */
   readonly allowEveryone: boolean;
   /** `steer` joins a reply to the run in flight; `queue` runs it after. */
+  /**
+   * Linked machines that serve their workspace files to the bridge, by environment id, so
+   * `chat_post` can send a file from a thread that runs there.
+   */
+  readonly machines: Readonly<Record<string, MachineFiles>>;
   /** The port of the `chat_post` / `chat_react` MCP server on 127.0.0.1. */
   readonly toolsPort: number;
   /**
@@ -357,6 +363,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     dmWorktreeFrom,
     dmEnvironmentId: optionalText(raw, "dmEnvironmentId"),
     dmMachines: parseDmMachines(raw.dmMachines),
+    machines: parseMachines(raw.machines),
     allowedUserIds: stringList(raw.allowedUserIds, "allowedUserIds"),
     allowEveryone: raw.allowEveryone === true,
     toolsPort: toolsPort as number,
@@ -369,6 +376,25 @@ export function parseConfig(raw: unknown): BridgeConfig {
     linear: parseLinear(raw.linear),
     slack: parseSlack(raw.slack),
   };
+}
+
+function parseMachines(raw: unknown): Readonly<Record<string, MachineFiles>> {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return fail("machines must be an object keyed by environment id.");
+  }
+  const machines: Record<string, MachineFiles> = {};
+  for (const [environmentId, entry] of Object.entries(raw)) {
+    const each = entry as { fileUrl?: unknown; keyFile?: unknown };
+    if (typeof each?.fileUrl !== "string" || !URL.canParse(each.fileUrl)) {
+      return fail(`machines.${environmentId}.fileUrl must be a URL.`);
+    }
+    if (typeof each.keyFile !== "string" || each.keyFile === "") {
+      return fail(`machines.${environmentId}.keyFile must be a file path.`);
+    }
+    machines[environmentId] = { fileUrl: each.fileUrl, keyFile: each.keyFile };
+  }
+  return machines;
 }
 
 function parseDmMachines(
