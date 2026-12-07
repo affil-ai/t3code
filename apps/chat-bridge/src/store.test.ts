@@ -116,4 +116,12 @@ it("gives each person a direct-message machine of their own and keeps it", () =>
   // A machine added later goes to the next person without one.
   const more = [...machines, { environmentId: "env-c", projectId: "p-c" }];
   assert.deepStrictEqual(store.dmMachine("U3", more), more[2]);
+  // A machine named for a person is theirs, replaces the one they held, and goes to nobody else.
+  const named = [...more, { environmentId: "env-u1", projectId: "p-u1", userId: "U1" }];
+  assert.deepStrictEqual(store.dmMachine("U1", named), {
+    environmentId: "env-u1",
+    projectId: "p-u1",
+  });
+  assert.strictEqual(store.dmMachine("U4", named)?.environmentId, "env-a");
+  assert.strictEqual(store.dmMachine("U5", named), undefined);
 });

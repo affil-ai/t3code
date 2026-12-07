@@ -27,10 +27,11 @@ export interface BridgeConfig {
   /** The linked machine `dmProjectId` is on. Omit for the T3 server itself. */
   readonly dmEnvironmentId?: string | undefined;
   /**
-   * Linked machines kept ready for direct messages, one person each. A person's first
-   * direct message takes a free one for good; with none free, theirs go to `dmProjectId`.
+   * Linked machines kept ready for direct messages, one person each. An entry with a `userId`
+   * is that person's. Anyone else's first direct message takes a free unnamed one for good;
+   * with none free, theirs go to `dmProjectId`.
    */
-  readonly dmMachines: ReadonlyArray<{ readonly environmentId: string; readonly projectId: string }>;
+  readonly dmMachines: ReadonlyArray<DmMachine>;
   /** Start each direct-message thread in a new worktree from this branch. Omit to use the project root. */
   readonly dmWorktreeFrom?: string | undefined;
   /** Slack user ids who may use the bot. Everyone else gets a short refusal. */
@@ -404,17 +405,29 @@ function parseMachines(raw: unknown): Readonly<Record<string, MachineFiles>> {
   return machines;
 }
 
-function parseDmMachines(
-  raw: unknown,
-): ReadonlyArray<{ readonly environmentId: string; readonly projectId: string }> {
+export interface DmMachine {
+  readonly environmentId: string;
+  readonly projectId: string;
+  /** The Slack user this machine is for. */
+  readonly userId?: string | undefined;
+}
+
+function parseDmMachines(raw: unknown): ReadonlyArray<DmMachine> {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) return fail("dmMachines must be a list.");
   return raw.map((entry: unknown) => {
-    const each = entry as { environmentId?: unknown; projectId?: unknown };
+    const each = entry as { environmentId?: unknown; projectId?: unknown; userId?: unknown };
     if (typeof each?.environmentId !== "string" || typeof each.projectId !== "string") {
       return fail("Each dmMachines entry needs an environmentId and a projectId.");
     }
-    return { environmentId: each.environmentId, projectId: each.projectId };
+    if (each.userId !== undefined && typeof each.userId !== "string") {
+      return fail("A dmMachines userId must be a Slack user id.");
+    }
+    return {
+      environmentId: each.environmentId,
+      projectId: each.projectId,
+      ...(each.userId === undefined ? {} : { userId: each.userId }),
+    };
   });
 }
 

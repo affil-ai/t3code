@@ -1040,14 +1040,31 @@ export class BridgeStore {
   }
 
   /**
-   * The machine a person's direct messages run on. A person without one takes the first of
-   * `machines` that nobody has, and keeps it; undefined when every machine is taken.
+   * The machine a person's direct messages run on. One named for them in `machines` is theirs,
+   * even if they held another before. Otherwise they keep the one they have, or take the first
+   * that nobody has and that is named for nobody; undefined when none is left.
    */
   dmMachine(
     userId: string,
-    machines: ReadonlyArray<{ readonly environmentId: string; readonly projectId: string }>,
+    machines: ReadonlyArray<{
+      readonly environmentId: string;
+      readonly projectId: string;
+      readonly userId?: string | undefined;
+    }>,
   ): { environmentId: string; projectId: string } | undefined {
     return this.transaction(() => {
+      const assign = (machine: { readonly environmentId: string; readonly projectId: string }) => {
+        this.db
+          .prepare(
+            `INSERT INTO dm_machine (user_id, environment_id, project_id) VALUES (?, ?, ?)
+             ON CONFLICT (user_id) DO UPDATE SET
+               environment_id = excluded.environment_id, project_id = excluded.project_id`,
+          )
+          .run(userId, machine.environmentId, machine.projectId);
+        return { environmentId: machine.environmentId, projectId: machine.projectId };
+      };
+      const named = machines.find((machine) => machine.userId === userId);
+      if (named !== undefined) return assign(named);
       const mine = this.db
         .prepare("SELECT environment_id, project_id FROM dm_machine WHERE user_id = ?")
         .get(userId);
@@ -1060,12 +1077,10 @@ export class BridgeStore {
           .all()
           .map((row) => String(row.environment_id)),
       );
-      const free = machines.find((machine) => !taken.has(machine.environmentId));
-      if (free === undefined) return undefined;
-      this.db
-        .prepare("INSERT INTO dm_machine (user_id, environment_id, project_id) VALUES (?, ?, ?)")
-        .run(userId, free.environmentId, free.projectId);
-      return { environmentId: free.environmentId, projectId: free.projectId };
+      const free = machines.find(
+        (machine) => machine.userId === undefined && !taken.has(machine.environmentId),
+      );
+      return free === undefined ? undefined : assign(free);
     });
   }
 

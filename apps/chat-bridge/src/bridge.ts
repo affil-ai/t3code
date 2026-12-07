@@ -585,6 +585,7 @@ export class Bridge {
   private readonly dmMachines: ReadonlyArray<{
     readonly environmentId: string;
     readonly projectId: string;
+    readonly userId?: string | undefined;
   }>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
@@ -608,6 +609,7 @@ export class Bridge {
     readonly dmMachines?: ReadonlyArray<{
       readonly environmentId: string;
       readonly projectId: string;
+      readonly userId?: string | undefined;
     }>;
     /**
      * The model of the Office chat a conversation imported from the old server
