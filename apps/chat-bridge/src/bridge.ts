@@ -2509,19 +2509,41 @@ export class Bridge {
     const existing = this.store.bindingByThreadId(input.threadId);
     if (existing?.chatThreadKey === input.chatThreadKey) return;
     const chatKey = NodeCrypto.randomBytes(16).toString("hex");
-    this.store.replaceBinding({
+    const binding = {
       chatThreadKey: input.chatThreadKey,
       channelId: input.channelId,
       projectId: shape.projectId,
       threadId: input.threadId,
       chatKey,
       createdByUserId: input.createdByUserId,
-    });
-    await this.platform(input.chatThreadKey)
-      .bound?.(input.chatThreadKey)
-      .catch((error: unknown) => {
-        this.log(`Following ${input.chatThreadKey} failed: ${String(error)}`);
-      });
+    };
+    // A conversation moved from another server waits as a seed, with every chat it covered. The
+    // thread takes them all, as the first message there would have, so none is left behind.
+    const seed = this.store.seed(input.chatThreadKey);
+    const taken =
+      seed === undefined
+        ? [input.chatThreadKey]
+        : this.store.seeds(seed.chatId).map((each) => each.chatThreadKey);
+    if (seed === undefined) {
+      this.store.replaceBinding(binding);
+    } else {
+      await this.linkConversations(
+        this.store.seeds(seed.chatId).map((each) => ({
+          chatThreadKey: each.chatThreadKey,
+          channelId: each.channelId,
+          createdByUserId: input.createdByUserId,
+        })),
+        seed.sync,
+      );
+      this.store.consumeSeed(seed, binding);
+    }
+    for (const key of taken) {
+      await this.platform(key)
+        .bound?.(key)
+        .catch((error: unknown) => {
+          this.log(`Following ${key} failed: ${String(error)}`);
+        });
+    }
     // Runs notifications start from now on are the chat's; earlier ones were not.
     await this.startNotificationsAtEnd(input.threadId, true).catch((error: unknown) => {
       this.log(`Reading where ${input.threadId} ends failed: ${String(error)}`);

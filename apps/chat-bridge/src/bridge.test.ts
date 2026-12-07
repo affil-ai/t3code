@@ -2022,6 +2022,28 @@ it("posts the answer of a subagent's run that ended before its work was attached
   ]);
 });
 
+it("takes over a moved conversation and every chat it covered when a thread is attached", async () => {
+  const { bridge, store, attach } = subagentHarness("completed");
+  for (const [chatThreadKey, channelId] of [
+    ["slack:C1:500.1", "C1"],
+    ["slack:C1:600.1", "C1"],
+  ] as const) {
+    store.insertSeed({
+      chatThreadKey,
+      channelId,
+      chatId: "chat-9",
+      oldThreadId: "old",
+      sync: true,
+    });
+  }
+  await attach();
+  await bridge.idle();
+  assert.strictEqual(store.binding("slack:C1:500.1")?.threadId, "child-thread");
+  assert.strictEqual(store.binding("slack:C1:600.1")?.threadId, "child-thread");
+  assert.isUndefined(store.seed("slack:C1:500.1"));
+  assert.isUndefined(store.seed("slack:C1:600.1"));
+});
+
 it("attaches any thread to one conversation, and moves a bound conversation only when asked", async () => {
   const { t3, bridge, store } = subagentHarness("completed");
   const refusal = (chatThreadKey: string | undefined, replace = false) =>
