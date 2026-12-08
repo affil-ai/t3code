@@ -828,9 +828,10 @@ export class Bridge {
         const outcome = await this.handle(event);
         for (const eventId of together) {
           this.store.finish(eventId);
-          // Kept when the bridge gives up instead: T3 may hold a thread whose answer was lost,
-          // and a message saved again (`resend-slack`) must return to that machine.
-          this.store.clearMeta(launchTargetKey(eventId));
+          // Cleared once the message reached a thread. Kept when it didn't (the bridge gave
+          // up, or a retry ended as ignored): T3 may hold a thread whose answer was lost, and
+          // a message saved again (`resend-slack`) must return to that machine.
+          if (outcome.type !== "ignored") this.store.clearMeta(launchTargetKey(eventId));
           outcomes.set(eventId, outcome);
         }
         this.log(`${together.join(" + ")}: ${describeOutcome(outcome)}`);

@@ -4124,6 +4124,30 @@ it("finishes a hand-off on its first machine after the channel's route was remov
   assert.lengthOf(new Set(stuck.went("t3_thread_launch")), 1, "every try went to one machine");
 });
 
+it("keeps a launched message's machine when its retry ends as ignored", async () => {
+  const db = freshDatabase();
+  const machines = machineT3();
+  machines.state.loseLaunchAnswers = 1;
+  const pool = poolOf({ "env-a": { cpuUsedPercent: 50 }, "env-b": { cpuUsedPercent: 10 } });
+  const before = harness(db, { routes: POOLED, place: () => pool.place, t3: machines.t3 });
+  assert.deepStrictEqual(await before.bridge.receive(event("100.1")), { type: "pending" });
+  before.bridge.stop();
+  // By the retry the author can't be confirmed as allowed (a Slack lookup failing reads the same).
+  const after = harness(db, {
+    routes: POOLED,
+    place: () => pool.place,
+    t3: machines.t3,
+    slack: { access: { allowedUserIds: [] } },
+  });
+  after.setClock(60_000);
+  await after.bridge.resume();
+  assert.isUndefined(after.store.inboxHead("slack:C1:100.1"), "the retry was handled as ignored");
+  assert.strictEqual(
+    (JSON.parse(after.store.meta(launchTargetKey("slack:C1:100.1"))!) as ThreadRoute).environmentId,
+    "env-b",
+  );
+});
+
 it("reads no machine load for a message that starts no thread", async () => {
   const pool = poolOf({ "env-a": {}, "env-b": {} });
   const { bridge, t3 } = harness(undefined, { routes: POOLED, place: () => pool.place });
