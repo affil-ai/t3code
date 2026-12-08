@@ -539,15 +539,16 @@ export class BridgeStore {
 
   /**
    * The bound Slack direct-message thread that starts at `ts`, by its conversation key. A
-   * DM's channel id is not known from the person's member id, and a ts is one thread's.
+   * DM's channel id is not known from the person's member id. Slack's ts is unique only
+   * within one conversation, so when two bound DMs share it there is no answer.
    */
   slackDmThread(ts: string): string | undefined {
-    const row = this.db
+    const rows = this.db
       .prepare(
-        "SELECT chat_thread_key FROM binding WHERE chat_thread_key LIKE ? ESCAPE '!' LIMIT 1",
+        "SELECT chat_thread_key FROM binding WHERE chat_thread_key LIKE ? ESCAPE '!' LIMIT 2",
       )
-      .get(`slack:D%:${ts.replace(/[!%_]/g, "!$&")}`);
-    return row === undefined ? undefined : String(row.chat_thread_key);
+      .all(`slack:D%:${ts.replace(/[!%_]/g, "!$&")}`);
+    return rows.length === 1 ? String(rows[0]!.chat_thread_key) : undefined;
   }
 
   /** Binds the conversation to another thread, replacing its binding if it has one. */

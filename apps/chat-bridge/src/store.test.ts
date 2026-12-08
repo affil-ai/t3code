@@ -165,4 +165,7 @@ it("finds a bound Slack DM thread by its ts", () => {
   assert.strictEqual(store.slackDmThread("100.1"), "slack:D0DM000001:100.1");
   assert.isUndefined(store.slackDmThread("200.1"), "a channel thread is not a DM");
   assert.isUndefined(store.slackDmThread("100.%"));
+  // The same ts in two people's DMs names neither: the check after the post decides.
+  bind("slack:D0DM000002:100.1");
+  assert.isUndefined(store.slackDmThread("100.1"));
 });
