@@ -1151,51 +1151,125 @@ it("steers a message that arrives during a run into that run, and answers once f
   assert.strictEqual(statuses.filter((line) => line.endsWith(" active")).length, 1);
 });
 
-it("waits for a starting run to take steers, then sends what arrived meanwhile as one message", async () => {
-  let wake = () => {};
-  let slept = 0;
-  let waiting = () => {};
-  const reachedWait = new Promise<void>((resolve) => (waiting = resolve));
-  const { t3, bridge, posted } = harness(undefined, {
-    // Only the first pause, the wait for the starting run, is held until the test lets it go.
-    sleep: () => {
-      slept += 1;
-      if (slept > 1) return Promise.resolve();
-      waiting();
-      return new Promise((resolve) => (wake = resolve));
-    },
-  });
+it("holds follow-ups while a run is starting, then sends what arrived meanwhile as one steer", async () => {
+  const h = harness();
+  const { t3, bridge, posted } = h;
   await bridge.receive(event("100.1"));
-  t3.setStatus("run-1", "starting");
-  // Both arrive while the run starts: neither may become a run of its own.
-  const second = bridge.receive(event("100.2", { kind: "follow_up", text: "run the tests" }));
-  await reachedWait;
-  const third = bridge.receive(
-    event("100.3", {
-      kind: "follow_up",
-      text: "and say which model you are",
-      author: { userId: "U1", userName: "ada", fullName: "Ada" },
-    }),
+  t3.setStatus("run-1", "preparing");
+  // Both arrive while the workspace is prepared: neither may become a run of its own.
+  assert.deepStrictEqual(
+    await bridge.receive(event("100.2", { kind: "follow_up", text: "run the tests" })),
+    { type: "pending" },
   );
+  assert.deepStrictEqual(
+    await bridge.receive(
+      event("100.3", {
+        kind: "follow_up",
+        text: "and say which model you are",
+        author: { userId: "U1", userName: "ada", fullName: "Ada" },
+      }),
+    ),
+    { type: "pending" },
+  );
+  // Minutes pass, far beyond the old thirty seconds; a restart in between changes nothing.
+  h.advance(4 * 60_000);
+  await bridge.resume();
+  bridge.stop();
+  const after = harness(h.db, { t3 });
+  after.setClock(7 * 60_000);
+  await after.bridge.resume();
   assert.strictEqual(t3.calls.filter((call) => call.tool === "t3_thread_send").length, 0);
+  assert.isDefined(after.store.inboxHead("slack:C1:100.1"));
+  // Checked every second at first, then every five.
+  assert.includeMembers(h.scheduled, [1_000]);
+  assert.includeMembers(after.scheduled, [5_000]);
+
   t3.setStatus("run-1", "running");
-  wake();
-  assert.deepStrictEqual(await second, {
-    type: "followed_up",
-    threadId: THREAD,
-    delivery: "steered",
-  });
-  await third;
+  after.setClock(7 * 60_000 + 5_000);
+  await after.bridge.resume();
   const sends = t3.calls.filter((call) => call.tool === "t3_thread_send");
   assert.strictEqual(sends.length, 1);
   const sent = String(sends[0]!.args.message);
   assert.include(sent, "run the tests");
   assert.include(sent, "Slack message 100.3 from Ada (<@U1>):\n\nand say which model you are");
+  assert.isUndefined(after.store.inboxHead("slack:C1:100.1"));
   t3.finish("run-1", "completed", "Tests pass; I'm Opus.");
-  await bridge.idle();
-  assert.deepStrictEqual(posted, [
+  await after.bridge.idle();
+  assert.deepStrictEqual(after.posted, [
     { chatThreadKey: "slack:C1:100.1", text: "Tests pass; I'm Opus." },
   ]);
+  assert.lengthOf(posted, 0);
+});
+
+it("sends a held follow-up anyway once its run has not started for ten minutes", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.t3.setStatus("run-1", "queued");
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "hello?" }));
+  h.advance(9 * 60_000);
+  await h.bridge.resume();
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    0,
+  );
+  h.advance(60_000);
+  await h.bridge.resume();
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    1,
+  );
+});
+
+it("holds one conversation's follow-up without holding another conversation, a command or a model switch", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.t3.setStatus("run-1", "preparing");
+  assert.deepStrictEqual(
+    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "one more thing" })),
+    { type: "pending" },
+  );
+  // Another conversation starts at once.
+  const other = await h.bridge.receive(event("200.1", { chatThreadKey: "slack:C1:200.1" }));
+  assert.strictEqual(other.type, "started");
+  // A command in the held conversation waits its turn behind the held message, in order,
+  // but is not itself held once it is first.
+  const quiet = harness();
+  await quiet.bridge.receive(event("100.1"));
+  quiet.t3.setStatus("run-1", "preparing");
+  const muted = await quiet.bridge.receive(event("100.2", { kind: "follow_up", text: "mute" }));
+  assert.notStrictEqual(muted.type, "pending");
+});
+
+it("starts over with a held follow-up when the run it waited for fails before starting", async () => {
+  const t3 = fakeT3();
+  const call = t3.tools.call.bind(t3.tools);
+  let launches = 0;
+  t3.tools.call = async <T>(tool: string, args: Record<string, unknown>, options?: never) => {
+    const result = await call<T>(tool, args, options);
+    if (tool !== "t3_thread_launch") return result;
+    launches += 1;
+    return launches === 1 ? result : ({ ...result, threadId: "thread-2" } as T);
+  };
+  const h = harness(undefined, { t3 });
+  await h.bridge.receive(event("100.1"));
+  t3.setStatus("run-1", "preparing");
+  assert.deepStrictEqual(
+    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "also check prod" })),
+    { type: "pending" },
+  );
+  // Workspace preparation fails: the run ends without starting and the thread is failed.
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [{ runId: "run-1", ordinal: 1, status: "failed" }];
+  t3.finish("run-1", "failed");
+  await h.bridge.idle();
+  h.advance(1_000);
+  await h.bridge.resume();
+  assert.lengthOf(
+    t3.calls.filter((each) => each.tool === "t3_thread_send"),
+    0,
+  );
+  assert.strictEqual(h.store.binding("slack:C1:100.1")!.threadId, "thread-2");
+  assert.isUndefined(h.store.inboxHead("slack:C1:100.1"));
 });
 
 it("delivers a message led by aside as a turn like any other", async () => {

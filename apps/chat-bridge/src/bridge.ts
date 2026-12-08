@@ -322,8 +322,16 @@ const MAX_DISPATCH_BACKOFF = 20;
 /** A follow-up waits at most this long for a starting run to take steers. */
 /** Slack's clock and this host's can differ; a replayed stop is far older than this. */
 const STOP_CLOCK_SKEW_MS = 10_000;
-const STEER_WAIT_MS = 30_000;
+/** How long a plain follow-up is held for its conversation's run to start, before it is sent anyway. */
+const STEER_WAIT_MS = 10 * 60_000;
+/** How often the run is looked at while a follow-up is held: every second at first, then less often. */
 const STEER_POLL_MS = 1_000;
+const STEER_SLOW_POLL_MS = 5_000;
+const STEER_FAST_POLLS_MS = 30_000;
+const ATTACH_STEER_WAIT_MS = 30_000;
+
+/** When a held follow-up was first held, so the ceiling counts across retries and restarts. */
+const steerHoldKey = (eventId: string): string => `steer_hold:${eventId}`;
 /** T3 queues a message sent while its run is in one of these, instead of steering it. */
 const NOT_YET_STEERABLE = new Set<RunStatus>(["idle", "preparing", "queued", "starting"]);
 /** Follow-ups combined into one message at most. */
@@ -841,7 +849,9 @@ export class Bridge {
       try {
         if (await this.isPlainFollowUp(event)) {
           // A run still starting can't take a steer yet; T3 would make the message its own run.
-          await this.untilSteerable(event.chatThreadKey);
+          const hold = await this.steerHold(event);
+          if (hold !== undefined)
+            throw new RetryAfter(hold, "Held until its conversation's run can take it.");
           // What arrived meanwhile, or alongside it, goes to the agent as one message.
           const waiting = await this.waitingFollowUps(event.chatThreadKey);
           if (waiting.length > 1) {
@@ -855,6 +865,7 @@ export class Bridge {
           // Cleared once the message reached a thread. Kept when it didn't (the bridge gave
           // up, or a retry ended as ignored): T3 may hold a thread whose answer was lost, and
           // a message saved again (`resend-slack`) must return to that machine.
+          this.store.clearMeta(steerHoldKey(eventId));
           if (outcome.type !== "ignored") {
             this.store.clearMeta(launchTargetKey(eventId));
             this.store.clearMeta(startsOverKey(eventId));
@@ -909,9 +920,46 @@ export class Bridge {
   }
 
   /**
-   * Waits while the conversation's run is still preparing or starting, so the
-   * next message steers it instead of becoming a run of its own. Gives up after
-   * `STEER_WAIT_MS`, and returns at once when nothing runs or the run is past starting.
+   * How long to hold a plain follow-up because its conversation's run is still preparing,
+   * queued or starting: T3 can't steer such a run and would make the message a run of its
+   * own, which waits behind the first and is never seen by it. Undefined when the message
+   * can go now: nothing runs, the run is past starting or over, or the hold has lasted
+   * `STEER_WAIT_MS`. The message stays in the inbox meanwhile, so the hold neither blocks
+   * other conversations nor is lost in a restart.
+   */
+  private async steerHold(event: InboundEvent): Promise<number | undefined> {
+    const key = steerHoldKey(event.eventId);
+    const binding = this.store.binding(event.chatThreadKey);
+    let runId: string | undefined;
+    for (const [watched, chat] of this.watchedRuns)
+      if (binding !== undefined && this.store.binding(chat)?.threadId === binding.threadId)
+        runId = watched.split("\n")[0];
+    const release = () => {
+      this.store.clearMeta(key);
+      return undefined;
+    };
+    if (binding === undefined || runId === undefined) return release();
+    // A zero timeout reads the run's status without waiting.
+    const run: { readonly runId: string; readonly status: RunStatus } | undefined =
+      await this.threads.waitForRun(binding.threadId, runId, 0).catch(() => undefined);
+    if (run === undefined || !NOT_YET_STEERABLE.has(run.status)) return release();
+    const since = Number(this.store.meta(key) ?? Number.NaN);
+    const heldSince = Number.isFinite(since) ? since : this.now();
+    if (!Number.isFinite(since)) this.store.setMeta(key, String(heldSince));
+    const held = this.now() - heldSince;
+    if (held >= STEER_WAIT_MS) {
+      this.log(
+        `${event.eventId}: its conversation's run has not started after ${Math.round(held / 60_000)} min; sending it anyway.`,
+      );
+      return release();
+    }
+    return held < STEER_FAST_POLLS_MS ? STEER_POLL_MS : STEER_SLOW_POLL_MS;
+  }
+
+  /**
+   * Waits, for at most `ATTACH_STEER_WAIT_MS`, while the conversation's run is still preparing
+   * or starting, for the note `attach` sends a thread it has just bound. Chat messages are
+   * held in the inbox instead; see `steerHold`.
    */
   private async untilSteerable(chatThreadKey: string): Promise<void> {
     const binding = this.store.binding(chatThreadKey);
@@ -920,8 +968,7 @@ export class Bridge {
       if (binding !== undefined && this.store.binding(key)?.threadId === binding.threadId)
         runId = watched.split("\n")[0];
     if (binding === undefined || runId === undefined) return;
-    for (let polls = 0; polls < STEER_WAIT_MS / STEER_POLL_MS && !this.stopped; polls += 1) {
-      // A zero timeout reads the run's status without waiting.
+    for (let polls = 0; polls < ATTACH_STEER_WAIT_MS / STEER_POLL_MS && !this.stopped; polls += 1) {
       const run: { readonly runId: string; readonly status: RunStatus } | undefined =
         await this.threads.waitForRun(binding.threadId, runId, 0).catch(() => undefined);
       if (run === undefined || !NOT_YET_STEERABLE.has(run.status)) return;

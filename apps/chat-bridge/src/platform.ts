@@ -8,8 +8,8 @@ import type { EarlierMessage, InboundEvent, SessionState, TurnOutcome } from "./
 
 export class RetryAfter extends Error {
   readonly retryAfterMs: number;
-  constructor(retryAfterMs: number) {
-    super("Conversation history is being compacted.");
+  constructor(retryAfterMs: number, why = "Conversation history is being compacted.") {
+    super(why);
     this.retryAfterMs = retryAfterMs;
   }
 }
