@@ -767,6 +767,19 @@ export class BridgeStore {
       .run(key, value);
   }
 
+  /**
+   * Lets go of a thread that will never run: its conversations are unbound, so their next
+   * message starts a new thread, and the answers still owed from it are no longer waited for.
+   */
+  abandonThread(threadId: string): void {
+    this.transaction(() => {
+      this.db.prepare("DELETE FROM binding WHERE thread_id = ?").run(threadId);
+      this.db
+        .prepare("UPDATE owed_reply SET posted_at = ? WHERE thread_id = ? AND posted_at IS NULL")
+        .run(this.now(), threadId);
+    });
+  }
+
   clearMeta(key: string): void {
     this.db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(key);
   }

@@ -16,6 +16,7 @@ import {
   type BlockMessage,
   type Reply,
   launchTargetKey,
+  NEVER_STARTED_TEXT,
   WORK_RUNNING_NOTE,
 } from "./bridge.ts";
 import type { PlanStep, RunStep } from "./activity.ts";
@@ -3924,6 +3925,17 @@ it("won't take a Slack thread another T3 thread answers when slack_start replies
       "already goes to thread other-thread",
     );
     assert.strictEqual(s.h.store.binding(key)?.threadId, "other-thread");
+    // Asked to, it moves the Slack thread to the calling thread.
+    assert.include(
+      await s.start({
+        channel: "C0CHAN1",
+        text: "Taking over.",
+        replyTo: "1794300407.000100",
+        replace: true,
+      }),
+      key,
+    );
+    assert.strictEqual(s.h.store.binding(key)?.threadId, "child-thread");
   } finally {
     await s.close();
   }
@@ -4172,4 +4184,62 @@ it("spreads new chats that arrive together over equal machines", async () => {
     bridge.receive(event("200.1", { chatThreadKey: "slack:C1:200.1" })),
   ]);
   assert.sameMembers(machines.went("t3_thread_launch"), ["env-a", "env-b"]);
+});
+
+it("starts a new thread for the next message when a conversation's thread never started", async () => {
+  // T3 names each launched thread; the stand-in names them all alike, so the second is renamed.
+  const t3 = fakeT3();
+  const call = t3.tools.call.bind(t3.tools);
+  let launches = 0;
+  t3.tools.call = async <T>(tool: string, args: Record<string, unknown>, options?: never) => {
+    const result = await call<T>(tool, args, options);
+    if (tool !== "t3_thread_launch") return result;
+    launches += 1;
+    return launches === 1 ? result : ({ ...result, threadId: "thread-2" } as T);
+  };
+  const { bridge, store, posted } = harness(undefined, { t3 });
+  await bridge.receive(event("100.1"));
+  // Workspace preparation fails: the first run ends before it starts and the thread is failed.
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [{ runId: "run-1", ordinal: 1, status: "failed" }];
+  t3.finish("run-1", "failed");
+  await bridge.idle();
+  assert.deepStrictEqual(
+    posted.map((each) => each.text),
+    [NEVER_STARTED_TEXT],
+  );
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, THREAD);
+
+  // The next message does not queue into the dead thread: it starts another, with the conversation so far.
+  const outcome = await bridge.receive(event("100.2", { kind: "follow_up", text: "continue" }));
+  assert.deepStrictEqual(outcome, { type: "started", threadId: "thread-2" });
+  assert.lengthOf(
+    t3.calls.filter((each) => each.tool === "t3_thread_send"),
+    0,
+  );
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, "thread-2");
+  assert.lengthOf(store.bindingsForThread(THREAD), 0);
+});
+
+it("keeps a conversation on its thread when a run fails after the thread started", async () => {
+  const { t3, bridge, store, posted } = harness();
+  await bridge.receive(event("100.1"));
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [
+    {
+      runId: "run-1",
+      ordinal: 1,
+      status: "failed",
+      startedAt: "2026-12-08T21:00:00.000Z",
+    } as never,
+  ];
+  t3.finish("run-1", "failed");
+  await bridge.idle();
+  assert.deepStrictEqual(
+    posted.map((each) => each.text),
+    ["The run failed. Open the thread in T3 Code for details."],
+  );
+  const outcome = await bridge.receive(event("100.2", { kind: "follow_up", text: "again" }));
+  assert.strictEqual(outcome.type, "followed_up");
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, THREAD);
 });

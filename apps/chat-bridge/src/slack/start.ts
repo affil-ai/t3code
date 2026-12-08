@@ -11,6 +11,11 @@ export async function startSlackThread(
     readonly isMemberChannel?: ((channelId: string) => Promise<boolean>) | undefined;
     readonly platform: ChatPlatform | undefined;
     readonly core: Pick<Bridge, "attachRefusal" | "attach">;
+    /**
+     * Records the linked machine a thread runs on, or throws when it may not or the thread
+     * isn't there. Without it `environmentId` is refused.
+     */
+    readonly locate?: ((threadId: string, environmentId: string) => Promise<void>) | undefined;
   },
   request: SlackStartRequest,
 ): Promise<string> {
@@ -23,13 +28,30 @@ export async function startSlackThread(
   if (destination !== undefined) throw new Error(destination);
   const startConversation = deps.platform?.startConversation;
   if (startConversation === undefined) throw new Error("Slack isn't connected.");
+  if (request.environmentId !== undefined) {
+    if (deps.locate === undefined)
+      throw new Error("This bridge has no linked machines, so slack_start takes no environmentId.");
+    await deps.locate(request.threadId, request.environmentId);
+  }
+  const replace = request.replace === true;
   // Same key shape as slack/host.ts, so a thread already bound elsewhere is refused before posting.
-  const refusal = await deps.core.attachRefusal({
-    threadId: request.threadId,
-    chatThreadKey:
-      request.replyTo === undefined ? undefined : `slack:${request.channel}:${request.replyTo}`,
-    replace: false,
-  });
+  let refusal: string | undefined;
+  try {
+    refusal = await deps.core.attachRefusal({
+      threadId: request.threadId,
+      chatThreadKey:
+        request.replyTo === undefined ? undefined : `slack:${request.channel}:${request.replyTo}`,
+      replace,
+    });
+  } catch (error) {
+    // A thread on a linked machine that the bridge did not start is unknown to it until told.
+    if (request.environmentId === undefined && /thread_not_found/.test(String(error)))
+      throw new Error(
+        `The bridge found no thread ${request.threadId} on its own T3 server. If the thread runs on a linked machine, pass environmentId (the environmentId that t3_environment_read returns there).`,
+        { cause: error },
+      );
+    throw error;
+  }
   if (refusal !== undefined) throw new Error(refusal);
   // The key replies arrive under: Slack's thread for the post, so a mention there follows up.
   const chatThreadKey = await startConversation(request.channel, request.text, request.replyTo);
@@ -37,7 +59,7 @@ export async function startSlackThread(
   const taken = await deps.core.attachRefusal({
     threadId: request.threadId,
     chatThreadKey,
-    replace: false,
+    replace,
   });
   if (taken !== undefined) throw new Error(`Posted, but didn't bind: ${taken}`);
   const channelId = chatThreadKey.split(":")[1] ?? request.channel;

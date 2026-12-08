@@ -490,6 +490,14 @@ async function start(): Promise<void> {
                     : slackHost.isMemberChannel,
                 platform: platforms.find((each) => each.id === "slack"),
                 core,
+                // Only machines the bridge is set up for; the thread must answer there.
+                locate: async (threadId, environmentId) => {
+                  if (config.machines[environmentId] === undefined)
+                    throw new Error(
+                      `${environmentId} isn't one of the bridge's machines, so slack_start can't bind a thread there.`,
+                    );
+                  await threads.locate(threadId, environmentId);
+                },
               },
               request,
             ),

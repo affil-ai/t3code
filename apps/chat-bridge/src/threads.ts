@@ -575,6 +575,47 @@ export class T3Threads {
     await this.call("t3_thread_interrupt", { threadId, reason });
   }
 
+  /**
+   * True for a thread T3 will never run: its workspace could not be prepared, so its first
+   * run failed before it started, the thread is marked failed, and T3 only queues what is
+   * sent to it afterwards.
+   */
+  async neverStarted(threadId: string): Promise<boolean> {
+    const read = await this.call<{
+      readonly thread: { readonly status?: string | null };
+      readonly recentRuns?: ReadonlyArray<{
+        readonly status: RunStatus;
+        readonly startedAt?: string | null;
+      }>;
+    }>("t3_thread_read", {
+      threadId,
+      view: "messages",
+      limit: 1,
+      runLimit: 10,
+      maxCharsPerItem: 1,
+    });
+    const runs = read.recentRuns ?? [];
+    return (
+      read.thread.status === "failed" &&
+      runs.some((run) => run.status === "failed") &&
+      runs.every((run) => run.startedAt === null || run.startedAt === undefined)
+    );
+  }
+
+  /**
+   * Records that a thread the bridge did not start runs on a linked machine, once the thread
+   * answers there. Without it every call for the thread goes to the T3 server itself.
+   */
+  async locate(threadId: string, environmentId: string): Promise<void> {
+    if (this.environmentOf(threadId) === environmentId) return;
+    await this.call(
+      "t3_thread_read",
+      { threadId, view: "messages", limit: 1, runLimit: 1, maxCharsPerItem: 1 },
+      { environmentId },
+    );
+    this.environments?.setThreadEnvironment(threadId, environmentId);
+  }
+
   /** The thread's project, parent and latest run. */
   async shape(threadId: string): Promise<ThreadShape> {
     const read = await this.call<{

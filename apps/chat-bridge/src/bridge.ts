@@ -247,6 +247,13 @@ export type SessionState = "processing" | "suspended" | "active";
 /** How a conversation's turn ended, sent with its `active` state. */
 export type TurnOutcome = "completed" | "failed" | "canceled";
 
+/** Posted in place of the failed notice when the thread itself never started; see `T3Threads.neverStarted`. */
+export const NEVER_STARTED_TEXT =
+  "The run failed before it started: its workspace couldn't be prepared. Send your message again and I'll start over in a new thread.";
+
+/** Marks a thread T3 will never run, so its conversation's next message starts a new one. */
+const deadThreadKey = (threadId: string): string => `dead_thread:${threadId}`;
+
 const TERMINAL_TEXT: Partial<Record<RunStatus, string>> = {
   failed: "The run failed. Open the thread in T3 Code for details.",
   cancelled: "The run was stopped.",
@@ -1348,7 +1355,7 @@ export class Bridge {
       if (prepared === undefined) return { type: "ignored", reason: "not_allowed" };
       event = prepared;
     }
-    const binding = this.store.binding(event.chatThreadKey);
+    let binding = this.store.binding(event.chatThreadKey);
     const seed = this.store.seed(event.chatThreadKey);
     // A bot the platform delivers is an aside in a bound conversation: it never starts one,
     // asks for an answer or answers a question.
@@ -1367,6 +1374,24 @@ export class Bridge {
       if (binding !== undefined) this.keep(binding, event);
       if (event.addressed) await this.refuse(event);
       return { type: "ignored", reason: "not_allowed" };
+    }
+    // The conversation's thread never started and never will (`answer` marked it): T3 would
+    // queue this message there for good, so the thread is let go and the message starts a new
+    // one, on the route the conversation has now, reading the conversation so far.
+    let startsOver = false;
+    if (
+      binding !== undefined &&
+      !fromBot &&
+      event.addressed &&
+      this.store.meta(deadThreadKey(binding.threadId)) !== undefined &&
+      this.store.bindingsForThread(binding.threadId).length === 1
+    ) {
+      this.log(
+        `${event.chatThreadKey}: thread ${binding.threadId} never started; ${event.eventId} starts a new one.`,
+      );
+      this.store.abandonThread(binding.threadId);
+      binding = undefined;
+      startsOver = true;
     }
     event = await this.withChatModel(event, binding, seed);
     if (!binding && !seed && platform.feedbackTarget) {
@@ -1498,7 +1523,12 @@ export class Bridge {
       });
       return { type: "followed_up", threadId: binding.threadId, delivery: sent.delivery };
     }
-    if (event.kind === "follow_up" && seed === undefined && !(await this.adopts(platform, event)))
+    if (
+      event.kind === "follow_up" &&
+      seed === undefined &&
+      !startsOver &&
+      !(await this.adopts(platform, event))
+    )
       return { type: "ignored", reason: "unbound_thread" };
     if (seed && event.forAnotherBot === true) return { type: "ignored", reason: "unbound_thread" };
 
@@ -2888,8 +2918,13 @@ export class Bridge {
       if (silent && status === "completed" && this.isChatRun(reply.runId))
         this.store.setMeta(`answer_run:${reply.chatThreadKey}`, finalRunId);
       if (silent && status === "completed") await this.settleIfAnswered(reply, finalRunId);
-      const text =
-        status !== "completed"
+      // A thread whose workspace was never prepared can't take the next message either.
+      const dead =
+        status === "failed" && (await this.threads.neverStarted(reply.threadId).catch(() => false));
+      if (dead) this.store.setMeta(deadThreadKey(reply.threadId), "1");
+      const text = dead
+        ? NEVER_STARTED_TEXT
+        : status !== "completed"
           ? TERMINAL_TEXT[status]
           : silent
             ? undefined

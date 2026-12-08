@@ -274,6 +274,25 @@ it("starts a Slack thread in a channel or a DM only with valid ids and an openin
     assert.isTrue((await callTool(slack, "slack_start", bad)).isError, JSON.stringify(bad));
   }
   assert.lengthOf(requests, 4);
+  // `replace` moves an existing Slack thread; `environmentId` names the thread's machine.
+  const moved = {
+    threadId: "mcp:launch:abc",
+    channel: "C0CHANNEL01",
+    text: "Picking this up.",
+    replyTo: "1794278854.319499",
+    replace: true,
+    environmentId: "010e34e6-fa07-42a6-b4dc-7ed6c9baabff",
+  };
+  assert.isUndefined((await callTool(slack, "slack_start", moved)).isError);
+  assert.deepStrictEqual(requests[4], moved);
+  for (const bad of [
+    { ...moved, replace: "yes" },
+    { threadId: "mcp:launch:abc", channel: "C0CHANNEL01", text: "hi", replace: true },
+    { ...moved, environmentId: "not an id" },
+  ]) {
+    assert.isTrue((await callTool(slack, "slack_start", bad)).isError, JSON.stringify(bad));
+  }
+  assert.lengthOf(requests, 5);
   assert.isTrue((await callTool(deps, "slack_start", requests[0] as never)).isError);
 });
 
@@ -327,6 +346,61 @@ it("lets slack_start post to a channel the bot is a member of, when the bridge s
   assert.deepStrictEqual(asked, ["C0MEMBER001", "C0OTHER0001"]);
 });
 
+it("tells slack_start where a thread on a linked machine runs, and says how when it isn't told", async () => {
+  const access = {
+    channelProjects: [{ channelId: "C0CHANNEL01" }],
+    allowedUserIds: [],
+    allowEveryone: false,
+  };
+  const located: Array<string> = [];
+  const refusals: Array<boolean> = [];
+  const start = (
+    request: { environmentId?: string; replace?: boolean; replyTo?: string },
+    known: boolean,
+    locate = true,
+  ) =>
+    startSlackThread(
+      {
+        access,
+        platform: { startConversation: async () => "slack:C0CHANNEL01:100.1" } as never,
+        core: {
+          attachRefusal: async (input) => {
+            if (!known && located.length === 0)
+              throw new Error('t3_thread_read: {"code":"thread_not_found"}');
+            refusals.push(input.replace);
+            return undefined;
+          },
+          attach: async () => {},
+        },
+        ...(locate
+          ? {
+              locate: async (threadId: string, environmentId: string) => {
+                if (environmentId !== "env-sprite")
+                  throw new Error("not one of the bridge's machines");
+                located.push(`${threadId} ${environmentId}`);
+              },
+            }
+          : {}),
+      },
+      { threadId: "mcp:launch:abc", channel: "C0CHANNEL01", text: "hi", ...request },
+    ).then(
+      (result) => result,
+      (error: Error) => error.message,
+    );
+  assert.match(await start({}, false), /pass environmentId/);
+  assert.match(
+    await start({ environmentId: "env-other" }, false),
+    /not one of the bridge's machines/,
+  );
+  assert.match(await start({ environmentId: "env-sprite" }, false, false), /no linked machines/);
+  assert.match(await start({ environmentId: "env-sprite" }, false), /Started a Slack thread/);
+  assert.deepStrictEqual(located, ["mcp:launch:abc env-sprite"]);
+  // `replace` reaches both checks: before the post and after it.
+  refusals.length = 0;
+  await start({ replace: true, replyTo: "100.1" }, true);
+  assert.deepStrictEqual(refusals, [true, true]);
+});
+
 it("sets a status only while the thread has a run in flight", async () => {
   const { deps } = harness();
   const set = await callTool(deps, "chat_status", { chatKey: "key-1", status: "is testing…" });
@@ -361,9 +435,15 @@ it("sends a chat's request to the orchestrator once", async () => {
   });
   assert.isUndefined(sent.isError);
   assert.deepStrictEqual(asked, [{ threadId: "t", text: "Merge PR 12?" }]);
-  const unknownKey = await callTool(withOrchestrator, "orchestrator_ask", { chatKey: "nope", text: "x" });
+  const unknownKey = await callTool(withOrchestrator, "orchestrator_ask", {
+    chatKey: "nope",
+    text: "x",
+  });
   assert.isTrue(unknownKey.isError);
-  const empty = await callTool(withOrchestrator, "orchestrator_ask", { chatKey: "key-1", text: " " });
+  const empty = await callTool(withOrchestrator, "orchestrator_ask", {
+    chatKey: "key-1",
+    text: " ",
+  });
   assert.isTrue(empty.isError);
   const noOrchestrator = await callTool(deps, "orchestrator_ask", { chatKey: "key-1", text: "x" });
   assert.isTrue(noOrchestrator.isError);

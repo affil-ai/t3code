@@ -110,10 +110,15 @@ export interface SlackStartRequest {
    * then continues the T3 thread instead of a new top-level message.
    */
   readonly replyTo?: string | undefined;
+  /** Move a Slack thread that already goes to another T3 thread to this one. */
+  readonly replace?: boolean | undefined;
+  /** The linked machine `threadId` runs on, for a thread there that the bridge did not start. */
+  readonly environmentId?: string | undefined;
 }
 
 const ISSUE_ID = /^[A-Za-z][A-Za-z0-9]{0,9}-\d{1,7}$/;
 const THREAD_ID = /^[\w.:%-]{1,300}$/;
+const ENVIRONMENT_ID = /^[\w-]{1,100}$/;
 const SLACK_ID = /^[CGDUW][A-Z0-9]{2,20}$/;
 const SLACK_TS = /^\d{9,12}\.\d{6}$/;
 const MAX_OPENING = 4_000;
@@ -188,6 +193,16 @@ const SLACK_START_TOOL = {
         type: "string",
         description:
           "Reply under this existing message instead of starting a new one: its ts, such as 1794278854.319499 (a permalink's p1794278854319499 with a dot before the last six digits). Use the thread's parent message, not a reply.",
+      },
+      replace: {
+        type: "boolean",
+        description:
+          "With replyTo: move a Slack thread that already goes to another T3 thread to this one. Without it such a thread is refused.",
+      },
+      environmentId: {
+        type: "string",
+        description:
+          "The environment id of the linked machine threadId runs on (environmentId from t3_environment_read there). Needed once for a thread on a linked machine that the bridge did not start; without it the bridge looks for the thread on its own T3 server.",
       },
     },
     required: ["threadId", "channel", "text"],
@@ -359,7 +374,24 @@ function slackStartRequest(args: Record<string, unknown>): SlackStartRequest {
       throw new ToolInputError("replyTo needs a channel id (C…, G…), not a DM or member id.");
     }
   }
-  return { threadId, channel, text, ...(replyTo === undefined ? {} : { replyTo }) };
+  if (args.replace !== undefined && typeof args.replace !== "boolean") {
+    throw new ToolInputError("replace must be true or false.");
+  }
+  if (args.replace === true && replyTo === undefined) {
+    throw new ToolInputError("replace moves an existing Slack thread, so it needs replyTo.");
+  }
+  const environmentId = stringArg(args, "environmentId")?.trim() || undefined;
+  if (environmentId !== undefined && !ENVIRONMENT_ID.test(environmentId)) {
+    throw new ToolInputError("environmentId must be a T3 environment id.");
+  }
+  return {
+    threadId,
+    channel,
+    text,
+    ...(replyTo === undefined ? {} : { replyTo }),
+    ...(args.replace === true ? { replace: true } : {}),
+    ...(environmentId === undefined ? {} : { environmentId }),
+  };
 }
 
 function linearStartRequest(args: Record<string, unknown>): LinearStartRequest {
