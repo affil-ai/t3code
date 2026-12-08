@@ -82,6 +82,16 @@ function requireEnv(name: string): string {
 
 async function start(): Promise<void> {
   const config = loadConfig(configFile);
+  // A routing change (channels, direct-message machines, pools, machine addresses) applies
+  // without a restart, which would interrupt hand-offs in flight. Polled, so an editor that
+  // replaces the file is seen too; `kill -HUP` reloads at once. Watched from here on, and read
+  // once more below, so an edit made while the bridge starts is not missed.
+  const reload = () => reloadRouting(configFile, config, log);
+  NodeFS.watchFile(configFile, { interval: 2000 }, (now, before) => {
+    if (now.mtimeMs !== before.mtimeMs || now.size !== before.size) reload();
+  });
+  process.on("SIGHUP", reload);
+  reload();
   const token = process.env.T3_TOKEN || savedToken(dir, config.t3Url);
   if (!token)
     throw new Error(`Not signed in to ${config.t3Url}. Run \`t3-chat-bridge login\` first.`);
@@ -332,18 +342,23 @@ async function start(): Promise<void> {
           platforms.push(channel.platform);
           return channel;
         })();
+  // The machines as they were at start: a reload changes `config.machines`, and a wake under
+  // way must still find the address of a machine that has since left the config.
+  const wakeMachines = { ...config.machines };
   const scheduleWakes = config.scheduleWakes
     ? new ScheduleWakes({
         store,
         t3,
-        environmentIds: Object.keys(config.machines),
-        hold: (environmentId, signal) => holdMachineAwake(config.machines[environmentId]!, signal),
+        environmentIds: Object.keys(wakeMachines),
+        hold: (environmentId, signal) => holdMachineAwake(wakeMachines[environmentId]!, signal),
         maxHoldMs: config.scheduleWakeMaxMinutes * 60_000,
         minHoldMs: config.scheduleWakeMinSeconds * 1000,
         log: (line) => log(`schedule wakes: ${line}`),
       })
     : undefined;
-  const pools = new MachinePools({ t3, store, log });
+  // Load reads go over their own session, so a machine slow to answer can't disturb the threads' calls.
+  const loadReads = new T3Client(new URL(config.t3Url), token, config.t3EnvironmentId);
+  const pools = new MachinePools({ t3: loadReads, log });
   bridge = new Bridge({
     store,
     threads,
@@ -592,15 +607,6 @@ async function start(): Promise<void> {
     );
   }
 
-  // A routing change (channels, direct-message machines, pools, machine addresses) applies
-  // without a restart, which would interrupt hand-offs in flight. Polled, so an editor that
-  // replaces the file is seen too; `kill -HUP` reloads at once.
-  const reload = () => reloadRouting(configFile, config, log);
-  NodeFS.watchFile(configFile, { interval: 2000 }, (now, before) => {
-    if (now.mtimeMs !== before.mtimeMs || now.size !== before.size) reload();
-  });
-  process.on("SIGHUP", reload);
-
   const shutdown = async () => {
     log("Shutting down.");
     NodeFS.unwatchFile(configFile);
@@ -614,6 +620,7 @@ async function start(): Promise<void> {
     linear?.started.stop();
     await running?.shutdown().catch(() => {});
     await t3.close();
+    await loadReads.close();
     store.setMeta(RUNNING_PID_KEY, "");
     db.close();
     process.exit(0);

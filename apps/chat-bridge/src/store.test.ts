@@ -125,3 +125,26 @@ it("gives each person a direct-message machine of their own and keeps it", () =>
   assert.strictEqual(store.dmMachine("U4", named)?.environmentId, "env-a");
   assert.strictEqual(store.dmMachine("U5", named), undefined);
 });
+
+it("follows a changed list of direct-message machines", () => {
+  const store = freshStore();
+  const a = { environmentId: "env-a", projectId: "p-a" };
+  const b = { environmentId: "env-b", projectId: "p-b" };
+  assert.deepStrictEqual(store.dmMachine("U1", [a, b]), a);
+  assert.deepStrictEqual(store.dmMachine("U2", [a, b]), b);
+  // U1's machine left the config: U1 no longer goes there, and has none until one is free.
+  assert.isUndefined(store.dmMachine("U1", [b]));
+  const c = { environmentId: "env-c", projectId: "p-c" };
+  assert.deepStrictEqual(store.dmMachine("U1", [b, c]), c);
+  // A machine someone holds is named for another person: it becomes theirs, and the first
+  // holder moves on to a free one.
+  const named = [{ ...b, userId: "U3" }, c, a];
+  assert.deepStrictEqual(store.dmMachine("U3", named), b);
+  assert.deepStrictEqual(store.dmMachine("U2", named), a);
+  assert.deepStrictEqual(store.dmMachine("U1", named), c);
+  // A named person whose entry is replaced moves with it.
+  const replaced = [{ environmentId: "env-b2", projectId: "p-b2", userId: "U3" }, c, a];
+  assert.strictEqual(store.dmMachine("U3", replaced)?.environmentId, "env-b2");
+  // Without their entry they fall back to the shared route.
+  assert.isUndefined(store.dmMachine("U3", [c, a]));
+});

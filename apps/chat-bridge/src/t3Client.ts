@@ -10,6 +10,7 @@ import {
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 
 export class T3ToolError extends Error {
   readonly tool: string;
@@ -36,6 +37,11 @@ export interface T3Tools {
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+/** This many calls in a row timing out, with none answered between, means the session itself is stuck. */
+const TIMEOUTS_BEFORE_RESET = 3;
+
+const timedOut = (error: unknown): boolean =>
+  error instanceof McpError && error.code === ErrorCode.RequestTimeout;
 
 export class T3Client implements T3Tools {
   private client: Promise<Client> | undefined;
@@ -43,11 +49,15 @@ export class T3Client implements T3Tools {
   private readonly origin: URL;
   private readonly token: string;
   private readonly environmentId: string | undefined;
+  private readonly open: (() => Promise<Client>) | undefined;
+  private timeouts = 0;
 
-  constructor(origin: URL, token: string, environmentId?: string) {
+  /** `open` replaces the HTTP connection in tests. */
+  constructor(origin: URL, token: string, environmentId?: string, open?: () => Promise<Client>) {
     this.origin = origin;
     this.token = token;
     this.environmentId = environmentId;
+    this.open = open;
   }
 
   async verifyEnvironment(): Promise<string> {
@@ -59,6 +69,7 @@ export class T3Client implements T3Tools {
 
   private connect(): Promise<Client> {
     this.client ??= (async () => {
+      if (this.open !== undefined) return this.open();
       const client = new Client({ name: "t3-chat-bridge", version: "0.1.0" });
       const transport = new StreamableHTTPClientTransport(new URL("/mcp", this.origin), {
         requestInit: { headers: { authorization: `Bearer ${this.token}` } },
@@ -101,7 +112,13 @@ export class T3Client implements T3Tools {
     let result;
     try {
       result = await attempt();
+      this.timeouts = 0;
     } catch (error) {
+      // One slow call (a machine under load, a long wait) says nothing about the session, and
+      // closing it would fail every other call in flight with "Connection closed". Only a run
+      // of timeouts with no answer between them opens a new one.
+      if (timedOut(error) && ++this.timeouts < TIMEOUTS_BEFORE_RESET) throw error;
+      this.timeouts = 0;
       await this.reset();
       // A restarted T3 answers an old session with 404 without running the call,
       // so a retry on a new session can't repeat it.

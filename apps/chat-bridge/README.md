@@ -348,12 +348,12 @@ starts on the least loaded machine that answers, and its thread stays there:
   `projectId` and `environmentId`. `dmPool` does the same for direct messages
   of people without a `dmMachines` entry, in place of `dmEnvironmentId`.
 - For a new chat the bridge asks T3 for each member's load
-  (`t3_environment_read`) and takes the one with the least pressure, then the
-  lower of CPU and memory use, counting its own starts of the last two minutes.
-  Equal machines take turns. A member that does not answer within eight seconds
-  is skipped; if none answers, the hand-off is retried like any other.
-- The choice is saved with the message, so a retried hand-off returns to the
-  same machine. It moves only when that machine stops answering.
+  (`t3_environment_read`, and how many threads have a run under way) and takes
+  the one with the least pressure, then the lowest load: the busier of CPU and
+  memory use, plus a share for each running thread and for each chat it started
+  there in the last two minutes. Equal machines take turns. A member that does
+  not answer within eight seconds is skipped; if none answers, the first is
+  tried and the hand-off is retried like any other.
 - Replies in an existing thread never move: the thread's machine is recorded
   when it starts.
 - Add every member to `machines` too, so `chat_post` can send files from it.
@@ -367,6 +367,12 @@ seconds, or at once on `kill -HUP`). It applies `channelProjects`, `pools`,
 what changed. A file that is not valid changes nothing: the routes already
 loaded stay, and the log says why. Any other setting still needs a restart;
 the log names it. Scheduled-task wakes keep the machine list read at start.
+
+A message whose hand-off to T3 is being retried keeps the machine it was first
+sent to, pooled or not, through route changes and restarts: T3 may have
+accepted the launch before its answer was lost, and only that machine can
+return the same thread. A person whose `dmMachines` entry is removed or
+replaced follows the config from their next direct message.
 
 ### 4. Decide who may use it
 
@@ -827,9 +833,9 @@ you don't use:
 | `runtimeMode`            | project default        | For new threads, such as `full-access`. Capped by the access approved at `login`.                                                                                                                                                                                                  |
 | `modelSelection`         | project default        | For new threads: `{ instanceId, model, options? }`.                                                                                                                                                                                                                                |
 | `startTools`             | `false`                | Serve `slack_start` and `linear_start`.                                                                                                                                                                                                                                            |
-| `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                                                      |
-| `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools). |
-| `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmEnvironmentId`. |
+| `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
+| `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
+| `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmEnvironmentId`.                                                                                                                                                                                                                        |
 | `dmProjectId`            | unset                  | Project for Slack DMs. Unset ignores DMs.                                                                                                                                                                                                                                          |
 | `dmWorktreeFrom`         | unset                  | Branch each Slack DM thread's new worktree starts from. Unset runs DMs in the project root.                                                                                                                                                                                        |
 | `allowedUserIds`         | required (may be `[]`) | Slack member ids allowed to use the bot.                                                                                                                                                                                                                                           |

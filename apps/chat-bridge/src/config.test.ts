@@ -271,6 +271,9 @@ it("applies a changed config's routing in place and keeps the old one when the f
   assert.isTrue(reloadRouting(file, running, (line) => lines.push(line)));
   assert.strictEqual(held.channelProjects[0]!.environmentId, "env-old");
   assert.match(lines[1]!, /Reloaded routing/);
-  assert.isFalse(reloadRouting(file, running, (line) => lines.push(line)), "nothing changed");
+  assert.isFalse(
+    reloadRouting(file, running, (line) => lines.push(line)),
+    "nothing changed",
+  );
   NodeFS.rmSync(dir, { recursive: true });
 });

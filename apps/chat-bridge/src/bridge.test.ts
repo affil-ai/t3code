@@ -15,6 +15,7 @@ import {
   threadTitle,
   type BlockMessage,
   type Reply,
+  launchTargetKey,
   WORK_RUNNING_NOTE,
 } from "./bridge.ts";
 import type { PlanStep, RunStep } from "./activity.ts";
@@ -3931,23 +3932,44 @@ it("won't take a Slack thread another T3 thread answers when slack_start replies
 /** Machines as `t3_environment_read` reports them; a machine without an entry does not answer. */
 function poolOf(loads: Record<string, MachineLoad>) {
   const reads: Array<string> = [];
-  const place = (store: BridgeStore) => {
-    const pools = new MachinePools({
-      store,
-      t3: {
-        upload: async () => {},
-        call: async <T>(_tool: string, args: Record<string, unknown>) => {
-          const environmentId = String(args.environmentId);
-          reads.push(environmentId);
-          const machine = loads[environmentId];
-          if (machine === undefined) throw new Error(`${environmentId} did not answer`);
-          return { environmentId, machine } as T;
-        },
+  const pools = new MachinePools({
+    t3: {
+      upload: async () => {},
+      call: async <T>(tool: string, args: Record<string, unknown>) => {
+        const environmentId = String(args.environmentId);
+        const machine = loads[environmentId];
+        if (machine === undefined) throw new Error(`${environmentId} did not answer`);
+        if (tool === "t3_thread_list") return { total: 0, threads: [] } as T;
+        reads.push(environmentId);
+        return { environmentId, machine } as T;
       },
-    });
-    return (route: ThreadRoute, eventId: string) => pools.place(route, eventId);
+    },
+  });
+  return { reads, place: (route: ThreadRoute, eventId: string) => pools.place(route, eventId) };
+}
+
+/** A T3 that also records the machine each call went to, and can lose a launch's answer. */
+function machineT3() {
+  const t3 = fakeT3();
+  const sent: Array<{ tool: string; environmentId: string | undefined }> = [];
+  const state = { loseLaunchAnswers: 0 };
+  const call = t3.tools.call.bind(t3.tools);
+  t3.tools.call = async <T>(
+    tool: string,
+    args: Record<string, unknown>,
+    options?: { timeoutMs?: number; environmentId?: string | undefined },
+  ) => {
+    sent.push({ tool, environmentId: options?.environmentId });
+    const result = await call<T>(tool, args, options);
+    if (tool === "t3_thread_launch" && state.loseLaunchAnswers > 0) {
+      state.loseLaunchAnswers -= 1;
+      throw new Error("MCP error -32001: Request timed out");
+    }
+    return result;
   };
-  return { reads, place };
+  const went = (tool: string) =>
+    sent.filter((each) => each.tool === tool).map((each) => each.environmentId);
+  return { t3, state, went };
 }
 
 const POOL = [
@@ -3964,15 +3986,25 @@ it("starts a pooled channel's new chat on the least loaded machine and keeps the
     "env-b": { cpuUsedPercent: 5, memoryAvailableGb: 30, memoryTotalGb: 32 },
   };
   const pool = poolOf(loads);
-  const { t3, bridge, store } = harness(undefined, { routes: POOLED, place: pool.place });
+  const machines = machineT3();
+  const { t3, bridge, store } = harness(undefined, {
+    routes: POOLED,
+    place: () => pool.place,
+    t3: machines.t3,
+  });
   assert.deepStrictEqual(await bridge.receive(event("100.1")), {
     type: "started",
     threadId: THREAD,
   });
   const launch = t3.calls.find((call) => call.tool === "t3_thread_launch")!;
   assert.strictEqual(launch.args.projectId, "project-b");
+  assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-b"]);
   assert.strictEqual(store.threadEnvironment(THREAD), "env-b");
   assert.strictEqual(store.binding("slack:C1:100.1")!.projectId, "project-b");
+  assert.isUndefined(
+    store.meta(launchTargetKey("slack:C1:100.1")),
+    "the saved target goes once the message is handed over",
+  );
 
   // The other machine is now the idle one; a reply in the thread still goes where it started.
   loads["env-b"] = { cpuUsedPercent: 95 };
@@ -3980,16 +4012,13 @@ it("starts a pooled channel's new chat on the least loaded machine and keeps the
   const reads = pool.reads.length;
   await bridge.receive(event("100.2", { kind: "follow_up", text: "and the tests" }));
   assert.strictEqual(pool.reads.length, reads, "a follow-up reads no machine load");
-  assert.strictEqual(store.threadEnvironment(THREAD), "env-b");
-  assert.lengthOf(
-    t3.calls.filter((call) => call.tool === "t3_thread_launch"),
-    1,
-  );
+  assert.deepStrictEqual(machines.went("t3_thread_send"), ["env-b"]);
+  assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-b"]);
 });
 
 it("skips a pool machine that does not answer or is under severe pressure", async () => {
   const unreachable = poolOf({ "env-b": { cpuUsedPercent: 90 } });
-  const first = harness(undefined, { routes: POOLED, place: unreachable.place });
+  const first = harness(undefined, { routes: POOLED, place: () => unreachable.place });
   await first.bridge.receive(event("100.1"));
   assert.strictEqual(first.store.threadEnvironment(THREAD), "env-b");
 
@@ -3997,39 +4026,82 @@ it("skips a pool machine that does not answer or is under severe pressure", asyn
     "env-a": { cpuUsedPercent: 1, pressure: { io: "severe", cpu: "none" } },
     "env-b": { cpuUsedPercent: 60, pressure: { io: "none" } },
   });
-  const second = harness(undefined, { routes: POOLED, place: pressed.place });
+  const second = harness(undefined, { routes: POOLED, place: () => pressed.place });
   await second.bridge.receive(event("100.1"));
   assert.strictEqual(second.store.threadEnvironment(THREAD), "env-b");
 });
 
-it("retries a pooled hand-off on the machine it chose first", async () => {
+it("retries a launch whose answer was lost on the same machine, across a restart and a route change", async () => {
   const loads: Record<string, MachineLoad> = {
     "env-a": { cpuUsedPercent: 50 },
     "env-b": { cpuUsedPercent: 10 },
   };
-  const pool = poolOf(loads);
-  const h = harness(undefined, { routes: POOLED, place: pool.place });
-  h.t3.fail("t3_thread_launch", 1);
-  assert.deepStrictEqual(await h.bridge.receive(event("100.1")), { type: "pending" });
-  // By the retry the first choice is the busier machine, and it is still the one.
-  loads["env-b"] = { cpuUsedPercent: 99 };
-  h.advance(60_000);
-  await h.bridge.resume();
-  const launches = h.t3.calls.filter((call) => call.tool === "t3_thread_launch");
+  const db = freshDatabase();
+  const machines = machineT3();
+  // T3 on env-b accepts the launch; the answer never reaches the bridge.
+  machines.state.loseLaunchAnswers = 1;
+  const before = harness(db, { routes: POOLED, place: () => poolOf(loads).place, t3: machines.t3 });
+  assert.deepStrictEqual(await before.bridge.receive(event("100.1")), { type: "pending" });
+  assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-b"]);
+  before.bridge.stop();
+
+  // The bridge restarts; env-b no longer answers a load read, and the channel was moved to a third machine.
+  delete loads["env-b"];
+  const moved: ReadonlyArray<ChannelRoute> = [
+    { channelId: "C1", projectId: "project-c", environmentId: "env-c" },
+  ];
+  const after = harness(db, { routes: moved, place: () => poolOf(loads).place, t3: machines.t3 });
+  after.setClock(60_000);
+  await after.bridge.resume();
   assert.deepStrictEqual(
-    launches.map((call) => call.args.projectId),
+    machines.went("t3_thread_launch"),
+    ["env-b", "env-b"],
+    "only the machine that may hold the thread is asked again",
+  );
+  assert.deepStrictEqual(
+    machines.t3.calls
+      .filter((call) => call.tool === "t3_thread_launch")
+      .map((call) => call.args.projectId),
     ["project-b", "project-b"],
   );
-  assert.strictEqual(h.store.threadEnvironment(THREAD), "env-b");
+  assert.strictEqual(after.store.threadEnvironment(THREAD), "env-b");
+  assert.strictEqual(after.store.binding("slack:C1:100.1")!.threadId, THREAD);
+
+  // The next new chat in the channel takes the new route.
+  await after.bridge.receive(event("200.1", { chatThreadKey: "slack:C1:200.1" }));
+  assert.strictEqual(machines.went("t3_thread_launch").at(-1), "env-c");
 });
 
-it("spreads a burst of new chats over equal machines", async () => {
+it("keeps an unpooled chat's hand-off on its first machine when the route changes before a retry", async () => {
+  const db = freshDatabase();
+  const machines = machineT3();
+  machines.state.loseLaunchAnswers = 1;
+  const before = harness(db, {
+    routes: [{ channelId: "C1", projectId: "project-a", environmentId: "env-a" }],
+    t3: machines.t3,
+  });
+  assert.deepStrictEqual(await before.bridge.receive(event("100.1")), { type: "pending" });
+  before.bridge.stop();
+  const after = harness(db, {
+    routes: [{ channelId: "C1", projectId: "project-b", environmentId: "env-b" }],
+    t3: machines.t3,
+  });
+  after.setClock(60_000);
+  await after.bridge.resume();
+  assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-a", "env-a"]);
+});
+
+it("spreads new chats that arrive together over equal machines", async () => {
   const pool = poolOf({ "env-a": { cpuUsedPercent: 0 }, "env-b": { cpuUsedPercent: 0 } });
-  const { t3, bridge } = harness(undefined, { routes: POOLED, place: pool.place });
-  await bridge.receive(event("100.1"));
-  await bridge.receive(event("200.1", { chatThreadKey: "slack:C1:200.1" }));
-  assert.deepStrictEqual(
-    t3.calls.filter((call) => call.tool === "t3_thread_launch").map((call) => call.args.projectId),
-    ["project-a", "project-b"],
-  );
+  const machines = machineT3();
+  const { bridge } = harness(undefined, {
+    routes: POOLED,
+    place: () => pool.place,
+    t3: machines.t3,
+  });
+  await Promise.all([
+    bridge.receive(event("100.1")),
+    bridge.receive(event("200.1", { chatThreadKey: "slack:C1:200.1" })),
+  ]);
+  assert.sameMembers(machines.went("t3_thread_launch"), ["env-a", "env-b"]);
 });

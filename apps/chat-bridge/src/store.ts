@@ -725,6 +725,8 @@ export class BridgeStore {
   finish(eventId: string): void {
     this.transaction(() => {
       this.db.prepare("DELETE FROM inbox WHERE event_id = ?").run(eventId);
+      // Where its thread launched mattered only while the hand-off could be retried.
+      this.db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(`launch_target:${eventId}`);
       this.markHandled(eventId);
     });
   }
@@ -1060,8 +1062,9 @@ export class BridgeStore {
 
   /**
    * The machine a person's direct messages run on. One named for them in `machines` is theirs,
-   * even if they held another before. Otherwise they keep the one they have, or take the first
-   * that nobody has and that is named for nobody; undefined when none is left.
+   * even if they or someone else held it before. Otherwise they keep the one they have while
+   * `machines` still lists it unnamed, or take the first that nobody has and that is named
+   * for nobody; undefined when none is left. `machines` can change while the bridge runs.
    */
   dmMachine(
     userId: string,
@@ -1073,6 +1076,10 @@ export class BridgeStore {
   ): { environmentId: string; projectId: string } | undefined {
     return this.transaction(() => {
       const assign = (machine: { readonly environmentId: string; readonly projectId: string }) => {
+        // A machine has one person: whoever held it before loses it.
+        this.db
+          .prepare("DELETE FROM dm_machine WHERE environment_id = ? AND user_id <> ?")
+          .run(machine.environmentId, userId);
         this.db
           .prepare(
             `INSERT INTO dm_machine (user_id, environment_id, project_id) VALUES (?, ?, ?)
@@ -1088,7 +1095,14 @@ export class BridgeStore {
         .prepare("SELECT environment_id, project_id FROM dm_machine WHERE user_id = ?")
         .get(userId);
       if (mine) {
-        return { environmentId: String(mine.environment_id), projectId: String(mine.project_id) };
+        const still = machines.find(
+          (machine) =>
+            machine.environmentId === String(mine.environment_id) && machine.userId === undefined,
+        );
+        if (still !== undefined)
+          return { environmentId: still.environmentId, projectId: still.projectId };
+        // Their machine left the config or was named for someone else.
+        this.db.prepare("DELETE FROM dm_machine WHERE user_id = ?").run(userId);
       }
       const taken = new Set(
         this.db

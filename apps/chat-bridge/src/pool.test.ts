@@ -48,19 +48,23 @@ it("counts recent starts until the machine's own load shows them, and takes turn
   assert.isAbove(loadScore({ cpuUsedPercent: 10 }, 2), loadScore({ cpuUsedPercent: 30 }, 0));
 });
 
-it("remembers a placement per event and forgets starts after two minutes", async () => {
-  const meta = new Map<string, string>();
+it("places on what the machines report, counting running threads, and forgets starts after two minutes", async () => {
   const answering: Record<string, MachineLoad | undefined> = { "env-a": {}, "env-b": {} };
+  const running: Record<string, number> = {};
   let clock = 0;
   const lines: Array<string> = [];
   const pools = new MachinePools({
-    store: { meta: (key) => meta.get(key), setMeta: (key, value) => void meta.set(key, value) },
     t3: {
       upload: async () => {},
       call: async <T>(tool: string, args: Record<string, unknown>) => {
-        assert.strictEqual(tool, "t3_environment_read");
-        const machine = answering[String(args.environmentId)];
+        const environmentId = String(args.environmentId);
+        const machine = answering[environmentId];
         if (machine === undefined) throw new Error("no answer");
+        if (tool === "t3_thread_list") {
+          assert.deepInclude(args, { allProjects: true, includeSubagents: true, limit: 1 });
+          return { total: running[environmentId] ?? 0, threads: [] } as T;
+        }
+        assert.strictEqual(tool, "t3_environment_read");
         return { machine } as T;
       },
     },
@@ -74,24 +78,29 @@ it("remembers a placement per event and forgets starts after two minutes", async
     worktreeFrom: "dev",
   });
   clock = 1000;
-  assert.strictEqual((await pools.place(route, "e2")).environmentId, "env-b");
-  assert.strictEqual((await pools.place(route, "e1")).environmentId, "env-a", "the same event again");
-  // The machine an event was placed on stops answering: the retry moves.
-  answering["env-a"] = undefined;
-  assert.strictEqual((await pools.place(route, "e1")).environmentId, "env-b");
-  assert.match(lines.at(-1)!, /moved from env-a/);
-  // Nothing answers: the saved choice stands, and the launch's own retries apply.
-  answering["env-b"] = undefined;
-  assert.strictEqual((await pools.place(route, "e1")).environmentId, "env-b");
-  assert.strictEqual((await pools.place(route, "e9")).environmentId, "env-a");
-  assert.match(lines.at(-1)!, /no machine in its pool answered/);
-  // Old starts no longer count: with both idle again the list's first machine is first again.
-  answering["env-a"] = {};
-  answering["env-b"] = {};
+  assert.strictEqual((await pools.place(route, "e2")).environmentId, "env-b", "they take turns");
+  // Chats that arrive together don't all land on the machine that looked idle to each.
   clock = 500_000;
-  assert.strictEqual((await pools.place(route, "e3")).environmentId, "env-a");
+  const together = await Promise.all([pools.place(route, "e3"), pools.place(route, "e4")]);
+  assert.sameMembers(
+    together.map((each) => each.environmentId),
+    ["env-a", "env-b"],
+  );
+  // Running threads count even when the CPU is quiet.
+  clock = 1_000_000;
+  running["env-a"] = 3;
+  assert.strictEqual((await pools.place(route, "e5")).environmentId, "env-b");
+  assert.match(lines.at(-1)!, /env-a cpu 0%, 3 running/);
+  running["env-a"] = 0;
+  // A machine that does not answer is skipped; with none answering the first is tried.
+  clock = 1_500_000;
+  answering["env-a"] = undefined;
+  assert.strictEqual((await pools.place(route, "e6")).environmentId, "env-b");
+  answering["env-b"] = undefined;
+  assert.strictEqual((await pools.place(route, "e7")).environmentId, "env-a");
+  assert.match(lines.at(-1)!, /no machine in its pool answered/);
   // A route without a pool, or with one machine, reads nothing.
   const plain = { projectId: "p", environmentId: "env-z" };
-  assert.strictEqual(await pools.place(plain, "e4"), plain);
-  assert.strictEqual((await pools.place({ ...route, pool: [B] }, "e5")).projectId, "p-b");
+  assert.strictEqual(await pools.place(plain, "e8"), plain);
+  assert.strictEqual((await pools.place({ ...route, pool: [B] }, "e9")).projectId, "p-b");
 });

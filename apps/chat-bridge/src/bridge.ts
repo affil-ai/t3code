@@ -206,6 +206,9 @@ export function routeFor(
   );
 }
 
+/** Where the store keeps the machine a message's new thread launches on; see `Bridge.launchRoute`. */
+export const launchTargetKey = (eventId: string): string => `launch_target:${eventId}`;
+
 interface DmMachineEntry {
   readonly environmentId: string;
   readonly projectId: string;
@@ -589,7 +592,9 @@ export class Bridge {
   /** Threads with no record here, by whether the bot had posted in them; in memory only. */
   private readonly ownThreads = new Map<string, boolean>();
   private readonly dmMachines: () => ReadonlyArray<DmMachineEntry>;
-  private readonly place: ((route: ThreadRoute, eventId: string) => Promise<ThreadRoute>) | undefined;
+  private readonly place:
+    | ((route: ThreadRoute, eventId: string) => Promise<ThreadRoute>)
+    | undefined;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly seedHistory: ((seed: ConversationSeed) => Promise<string>) | undefined;
@@ -655,6 +660,35 @@ export class Bridge {
     if (this.ownThreads.size > 5000) this.ownThreads.clear();
     this.ownThreads.set(event.chatThreadKey, own);
     return own;
+  }
+
+  /**
+   * Where the chat this message starts runs: the machine and project saved with the message,
+   * or the resolved route (a pooled one placed on its least loaded machine), saved before
+   * anything is launched. A hand-off can be retried after T3 accepted a launch whose answer
+   * was lost; T3's retry key returns that thread only on the machine that has it, so every
+   * retry goes back there even if the routes or the machines' load changed meanwhile.
+   */
+  private async launchRoute(resolved: ThreadRoute, eventId: string): Promise<ThreadRoute> {
+    const key = launchTargetKey(eventId);
+    const { pool, ...plain } = resolved;
+    const saved = this.store.meta(key);
+    if (saved !== undefined) {
+      const target = JSON.parse(saved) as { projectId: string; environmentId?: string };
+      const { environmentId: _environmentId, ...rest } = plain;
+      return {
+        ...rest,
+        projectId: target.projectId,
+        ...(target.environmentId === undefined ? {} : { environmentId: target.environmentId }),
+      };
+    }
+    const route =
+      pool === undefined || this.place === undefined ? plain : await this.place(resolved, eventId);
+    this.store.setMeta(
+      key,
+      JSON.stringify({ projectId: route.projectId, environmentId: route.environmentId }),
+    );
+    return route;
   }
 
   /** A person's own machine for Slack direct messages when one is ready, else the shared route. */
@@ -1476,11 +1510,7 @@ export class Bridge {
         ? routeFor(routes, event.channelId, event.text)
         : await platform.memberRoute?.(event.channelId);
     if (resolved === undefined) return { type: "ignored", reason: "unmapped_channel" };
-    // A pooled route starts this chat on its least loaded machine; the thread then stays there.
-    const route =
-      resolved.pool === undefined || this.place === undefined
-        ? resolved
-        : await this.place(resolved, event.eventId);
+    const route = await this.launchRoute(resolved, event.eventId);
     const projectId = route.projectId;
     let modelSelection = event.modelSelection;
     if (switched.command !== undefined) {

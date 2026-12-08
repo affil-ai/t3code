@@ -406,7 +406,8 @@ export function parseConfig(raw: unknown): BridgeConfig {
     fail("dmProjectId must be a project id.");
   }
   const dmWorktreeFrom = optionalText(raw, "dmWorktreeFrom");
-  const dmPool = raw.dmPool === undefined ? undefined : poolOf({ pool: raw.dmPool }, pools, "dmPool");
+  const dmPool =
+    raw.dmPool === undefined ? undefined : poolOf({ pool: raw.dmPool }, pools, "dmPool");
   if (dmPool !== undefined && raw.dmEnvironmentId !== undefined)
     fail("dmPool replaces dmEnvironmentId; keep one.");
   if (dmWorktreeFrom !== undefined && raw.dmProjectId === undefined && dmPool === undefined) {
@@ -595,7 +596,10 @@ export function applyRouting(
   const { memberChannels: nextMember, ...nextSlack } = next.slack;
   if (!same(currentMember, nextMember)) {
     changed.push("slack.memberChannels");
-    target.slack = { ...currentSlack, ...(nextMember === undefined ? {} : { memberChannels: nextMember }) };
+    target.slack = {
+      ...currentSlack,
+      ...(nextMember === undefined ? {} : { memberChannels: nextMember }),
+    };
   }
   if (!same(currentSlack, nextSlack)) needsRestart.push("slack");
   for (const field of new Set([...Object.keys(current), ...Object.keys(next)])) {
