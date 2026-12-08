@@ -51,7 +51,7 @@ import {
   saveTail,
   tailText,
 } from "./move.ts";
-import { holdMachineAwake, readMachineFile } from "./machineFiles.ts";
+import { holdMachineAwake, MachineFileError, readMachineFile } from "./machineFiles.ts";
 import { ScheduleWakes } from "./scheduleWakes.ts";
 import { startToolServer } from "./toolServer.ts";
 import { startWebhookServer, type WebhookRoute } from "./webhookServer.ts";
@@ -436,10 +436,17 @@ async function start(): Promise<void> {
       workspaceRoots: (threadId) => threads.workspaceRoots(threadId),
       machineFile: (threadId) => {
         const environmentId = threads.environmentOf(threadId);
-        const machine = environmentId === undefined ? undefined : config.machines[environmentId];
-        return machine === undefined
-          ? undefined
-          : (roots, file, maxBytes) => readMachineFile(machine, roots, file, maxBytes);
+        if (environmentId === undefined) return undefined;
+        const machine = config.machines[environmentId];
+        // A thread on another machine never falls back to this machine's disk: the same path
+        // here would be a different file.
+        if (machine === undefined)
+          return async () => {
+            throw new MachineFileError(
+              `This thread runs on a machine (${environmentId}) the bridge has no file address for, so it can't send its files. Ask whoever runs the bridge to add it to "machines".`,
+            );
+          };
+        return (roots, file, maxBytes) => readMachineFile(machine, roots, file, maxBytes);
       },
       post: (message) => core.postFromAgent(message),
       react: (reaction) => reactOn(platforms, reaction),

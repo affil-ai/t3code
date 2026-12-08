@@ -725,8 +725,6 @@ export class BridgeStore {
   finish(eventId: string): void {
     this.transaction(() => {
       this.db.prepare("DELETE FROM inbox WHERE event_id = ?").run(eventId);
-      // Where its thread launched mattered only while the hand-off could be retried.
-      this.db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(`launch_target:${eventId}`);
       this.markHandled(eventId);
     });
   }
@@ -767,6 +765,10 @@ export class BridgeStore {
           ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
       )
       .run(key, value);
+  }
+
+  clearMeta(key: string): void {
+    this.db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(key);
   }
 
   /** True once every chat owed the run's reply has had it, or given it up as quiet. */

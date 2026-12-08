@@ -663,31 +663,27 @@ export class Bridge {
   }
 
   /**
-   * Where the chat this message starts runs: the machine and project saved with the message,
-   * or the resolved route (a pooled one placed on its least loaded machine), saved before
-   * anything is launched. A hand-off can be retried after T3 accepted a launch whose answer
-   * was lost; T3's retry key returns that thread only on the machine that has it, so every
-   * retry goes back there even if the routes or the machines' load changed meanwhile.
+   * The route saved with a message whose new thread may already have been launched; see
+   * `launchRoute`. It replaces the live routing for that message, so a retry reaches the same
+   * machine even after its channel's route changed or was removed.
+   */
+  private savedLaunchRoute(eventId: string): ThreadRoute | undefined {
+    const saved = this.store.meta(launchTargetKey(eventId));
+    return saved === undefined ? undefined : (JSON.parse(saved) as ThreadRoute);
+  }
+
+  /**
+   * Where the chat this message starts runs: the resolved route, a pooled one placed on its
+   * least loaded machine, saved with the message before anything is launched. A hand-off can
+   * be retried after T3 accepted a launch whose answer was lost; T3's retry key returns that
+   * thread only on the machine that has it, so every retry reads the saved route
+   * (`savedLaunchRoute`) whatever the routes or the machines' load are by then.
    */
   private async launchRoute(resolved: ThreadRoute, eventId: string): Promise<ThreadRoute> {
-    const key = launchTargetKey(eventId);
     const { pool, ...plain } = resolved;
-    const saved = this.store.meta(key);
-    if (saved !== undefined) {
-      const target = JSON.parse(saved) as { projectId: string; environmentId?: string };
-      const { environmentId: _environmentId, ...rest } = plain;
-      return {
-        ...rest,
-        projectId: target.projectId,
-        ...(target.environmentId === undefined ? {} : { environmentId: target.environmentId }),
-      };
-    }
     const route =
       pool === undefined || this.place === undefined ? plain : await this.place(resolved, eventId);
-    this.store.setMeta(
-      key,
-      JSON.stringify({ projectId: route.projectId, environmentId: route.environmentId }),
-    );
+    this.store.setMeta(launchTargetKey(eventId), JSON.stringify(route));
     return route;
   }
 
@@ -832,6 +828,9 @@ export class Bridge {
         const outcome = await this.handle(event);
         for (const eventId of together) {
           this.store.finish(eventId);
+          // Kept when the bridge gives up instead: T3 may hold a thread whose answer was lost,
+          // and a message saved again (`resend-slack`) must return to that machine.
+          this.store.clearMeta(launchTargetKey(eventId));
           outcomes.set(eventId, outcome);
         }
         this.log(`${together.join(" + ")}: ${describeOutcome(outcome)}`);
@@ -1504,14 +1503,16 @@ export class Bridge {
 
     const routes = platform.channelRoutes ?? [];
     // A channel with its own routes keeps them; `memberRoute` only serves the rest.
-    const resolved: ThreadRoute | undefined = event.direct
-      ? this.directRoute(platform, event.author.userId)
-      : routes.some((entry) => entry.channelId === event.channelId)
-        ? routeFor(routes, event.channelId, event.text)
-        : await platform.memberRoute?.(event.channelId);
+    // A retry of a launch that may have reached T3 goes where the first try went.
+    const pinned = this.savedLaunchRoute(event.eventId);
+    const resolved: ThreadRoute | undefined =
+      pinned ??
+      (event.direct
+        ? this.directRoute(platform, event.author.userId)
+        : routes.some((entry) => entry.channelId === event.channelId)
+          ? routeFor(routes, event.channelId, event.text)
+          : await platform.memberRoute?.(event.channelId));
     if (resolved === undefined) return { type: "ignored", reason: "unmapped_channel" };
-    const route = await this.launchRoute(resolved, event.eventId);
-    const projectId = route.projectId;
     let modelSelection = event.modelSelection;
     if (switched.command !== undefined) {
       const resolved = resolveModelCommand(
@@ -1562,6 +1563,9 @@ export class Bridge {
     const chatKey = this.store.meta(launchKey) ?? NodeCrypto.randomBytes(16).toString("hex");
     this.store.setMeta(launchKey, chatKey);
     earlier ??= event.historyNote ? [] : await this.loadEarlier(event);
+    // Chosen and saved only now, once the message is known to start a thread.
+    const route = pinned ?? (await this.launchRoute(resolved, event.eventId));
+    const projectId = route.projectId;
     // The mention's own files come first, so they are the ones kept when there are too many.
     const imported = await this.threads.importFiles(
       [...this.inboundFiles(platform, event.files), ...earlier.flatMap((message) => message.files)],
