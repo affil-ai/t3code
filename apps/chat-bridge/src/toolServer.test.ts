@@ -353,6 +353,7 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
     allowEveryone: false,
   };
   const located: Array<string> = [];
+  const kept: Array<boolean> = [];
   const refusals: Array<boolean> = [];
   const start = (
     request: { environmentId?: string; replace?: boolean; replyTo?: string },
@@ -378,6 +379,7 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
                 if (environmentId !== "env-sprite")
                   throw new Error("not one of the bridge's machines");
                 located.push(`${threadId} ${environmentId}`);
+                return (keep: boolean) => void kept.push(keep);
               },
             }
           : {}),
@@ -395,6 +397,7 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
   assert.match(await start({ environmentId: "env-sprite" }, false, false), /no linked machines/);
   assert.match(await start({ environmentId: "env-sprite" }, false), /Started a Slack thread/);
   assert.deepStrictEqual(located, ["mcp:launch:abc env-sprite"]);
+  assert.deepStrictEqual(kept, [true], "the machine is remembered once the thread is bound");
   // `replace` reaches both checks: before the post and after it.
   refusals.length = 0;
   await start({ replace: true, replyTo: "100.1" }, true);

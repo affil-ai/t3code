@@ -15,7 +15,9 @@ export async function startSlackThread(
      * Records the linked machine a thread runs on, or throws when it may not or the thread
      * isn't there. Without it `environmentId` is refused.
      */
-    readonly locate?: ((threadId: string, environmentId: string) => Promise<void>) | undefined;
+    readonly locate?:
+      | ((threadId: string, environmentId: string) => Promise<(keep: boolean) => void>)
+      | undefined;
   },
   request: SlackStartRequest,
 ): Promise<string> {
@@ -31,8 +33,25 @@ export async function startSlackThread(
   if (request.environmentId !== undefined) {
     if (deps.locate === undefined)
       throw new Error("This bridge has no linked machines, so slack_start takes no environmentId.");
-    await deps.locate(request.threadId, request.environmentId);
+    const settle = await deps.locate(request.threadId, request.environmentId);
+    // The machine is remembered only if the thread ends up bound.
+    try {
+      const result = await startOn(deps, request, startConversation);
+      settle(true);
+      return result;
+    } catch (error) {
+      settle(false);
+      throw error;
+    }
   }
+  return startOn(deps, request, startConversation);
+}
+
+async function startOn(
+  deps: Parameters<typeof startSlackThread>[0],
+  request: SlackStartRequest,
+  startConversation: NonNullable<ChatPlatform["startConversation"]>,
+): Promise<string> {
   const replace = request.replace === true;
   // Same key shape as slack/host.ts, so a thread already bound elsewhere is refused before posting.
   let refusal: string | undefined;

@@ -496,7 +496,11 @@ async function start(): Promise<void> {
                     throw new Error(
                       `${environmentId} isn't one of the bridge's machines, so slack_start can't bind a thread there.`,
                     );
-                  await threads.locate(threadId, environmentId);
+                  return threads.locate(
+                    threadId,
+                    environmentId,
+                    store.bindingByThreadId(threadId) !== undefined,
+                  );
                 },
               },
               request,

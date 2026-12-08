@@ -4243,3 +4243,37 @@ it("keeps a conversation on its thread when a run fails after the thread started
   assert.strictEqual(outcome.type, "followed_up");
   assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, THREAD);
 });
+
+it("recovers a conversation stuck on a thread that failed before this bridge marked such threads", async () => {
+  const t3 = fakeT3();
+  const call = t3.tools.call.bind(t3.tools);
+  let launches = 0;
+  t3.tools.call = async <T>(tool: string, args: Record<string, unknown>, options?: never) => {
+    const result = await call<T>(tool, args, options);
+    if (tool !== "t3_thread_launch") return result;
+    launches += 1;
+    return launches === 1 ? result : ({ ...result, threadId: "thread-2" } as T);
+  };
+  const { bridge, store, posted } = harness(undefined, { t3 });
+  await bridge.receive(event("100.1"));
+  assert.isTrue(bridge.hasRunInFlight("slack:C1:100.1"));
+  // No run ever started and the thread is failed, but nothing marked it: its answer is still owed.
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [{ runId: "run-1", ordinal: 1, status: "queued" }];
+  // A plain reply, with no mention, is enough to start over.
+  const outcome = await bridge.receive(
+    event("100.3", { kind: "follow_up", addressed: false, text: "still there?" }),
+  );
+  assert.deepStrictEqual(outcome, { type: "started", threadId: "thread-2" });
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, "thread-2");
+  assert.isFalse(store.owesThread(THREAD), "nothing is waited for from the dead thread");
+  // The dead thread's watcher lets go at its next look and posts nothing.
+  t3.finish("run-1", "failed");
+  t3.finish("run-2", "completed", "done");
+  await bridge.idle();
+  assert.deepStrictEqual(
+    posted.map((each) => each.text),
+    ["done"],
+  );
+  assert.isFalse(bridge.hasRunInFlight("slack:C1:100.1"));
+});

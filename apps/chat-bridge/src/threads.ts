@@ -166,8 +166,11 @@ export class T3Threads {
 
   /** The linked machine a thread runs on, or nothing for one on the T3 server itself. */
   environmentOf(threadId: string): string | undefined {
-    return this.environments?.threadEnvironment(threadId);
+    return this.environments?.threadEnvironment(threadId) ?? this.tentative.get(threadId);
   }
+
+  /** Threads being bound by `locate`, until their binding succeeds or fails. */
+  private readonly tentative = new Map<string, string>();
 
   /** Calls a tool on the machine its thread runs on. */
   private call<T>(
@@ -576,44 +579,55 @@ export class T3Threads {
   }
 
   /**
-   * True for a thread T3 will never run: its workspace could not be prepared, so its first
-   * run failed before it started, the thread is marked failed, and T3 only queues what is
-   * sent to it afterwards.
+   * True for a thread T3 will never run: its workspace could not be prepared, so the thread
+   * is marked failed with no run ever started, and T3 only queues what is sent to it.
    */
   async neverStarted(threadId: string): Promise<boolean> {
     const read = await this.call<{
       readonly thread: { readonly status?: string | null };
-      readonly recentRuns?: ReadonlyArray<{
-        readonly status: RunStatus;
-        readonly startedAt?: string | null;
-      }>;
+      readonly recentRuns?: ReadonlyArray<{ readonly startedAt?: string | null }>;
     }>("t3_thread_read", {
       threadId,
       view: "messages",
       limit: 1,
-      runLimit: 10,
+      runLimit: 50,
       maxCharsPerItem: 1,
     });
     const runs = read.recentRuns ?? [];
     return (
       read.thread.status === "failed" &&
-      runs.some((run) => run.status === "failed") &&
+      runs.length > 0 &&
       runs.every((run) => run.startedAt === null || run.startedAt === undefined)
     );
   }
 
   /**
-   * Records that a thread the bridge did not start runs on a linked machine, once the thread
-   * answers there. Without it every call for the thread goes to the T3 server itself.
+   * Checks that a thread the bridge did not start answers on a linked machine, and routes its
+   * calls there for now. Call the result with true to keep the route once the thread is
+   * bound, or false to drop it. Refuses a thread the bridge already knows somewhere else, so
+   * a mistaken or refused request can't redirect a conversation in progress.
    */
-  async locate(threadId: string, environmentId: string): Promise<void> {
-    if (this.environmentOf(threadId) === environmentId) return;
+  async locate(
+    threadId: string,
+    environmentId: string,
+    knownHere: boolean,
+  ): Promise<(keep: boolean) => void> {
+    const known = this.environments?.threadEnvironment(threadId);
+    if (known === environmentId) return () => {};
+    if (known !== undefined || knownHere)
+      throw new Error(
+        `The bridge already knows thread ${threadId} on ${known ?? "its own T3 server"}, not on ${environmentId}.`,
+      );
     await this.call(
       "t3_thread_read",
       { threadId, view: "messages", limit: 1, runLimit: 1, maxCharsPerItem: 1 },
       { environmentId },
     );
-    this.environments?.setThreadEnvironment(threadId, environmentId);
+    this.tentative.set(threadId, environmentId);
+    return (keep) => {
+      this.tentative.delete(threadId);
+      if (keep) this.environments?.setThreadEnvironment(threadId, environmentId);
+    };
   }
 
   /** The thread's project, parent and latest run. */

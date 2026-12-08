@@ -89,8 +89,9 @@ it("runs a thread's calls on the linked machine it was started on", async () => 
   };
   const machines = new Map<string, string>();
   const threads = new T3Threads(t3, {}, () => {}, {
-    threadEnvironment: (threadId) => machines.get(threadId),
-    setThreadEnvironment: (threadId, environmentId) => void machines.set(threadId, environmentId),
+    threadEnvironment: (threadId: string) => machines.get(threadId),
+    setThreadEnvironment: (threadId: string, environmentId: string) =>
+      void machines.set(threadId, environmentId),
     threadEnvironments: () => [...new Set(machines.values())],
   });
 
@@ -113,4 +114,54 @@ it("runs a thread's calls on the linked machine it was started on", async () => 
   ]);
   assert.deepStrictEqual(imported.attachments, []);
   assert.strictEqual(imported.skipped.length, 1);
+});
+
+it("locates a thread on a linked machine only when it is not known elsewhere, and keeps the route only when told", async () => {
+  const environments = new Map<string, string>([["known", "env-a"]]);
+  const asked: Array<string | undefined> = [];
+  const threads = new T3Threads(
+    {
+      upload: async () => {},
+      call: async <T>(
+        _tool: string,
+        _args: Record<string, unknown>,
+        options?: { environmentId?: string | undefined },
+      ) => {
+        asked.push(options?.environmentId);
+        if (options?.environmentId === "env-missing") throw new Error("thread_not_found");
+        return { thread: { projectId: "p" }, items: [] } as T;
+      },
+    },
+    {},
+    undefined,
+    {
+      threadEnvironment: (threadId: string) => environments.get(threadId),
+      setThreadEnvironment: (threadId: string, environmentId: string) =>
+        void environments.set(threadId, environmentId),
+      threadEnvironments: () => [...new Set(environments.values())],
+    } as never,
+  );
+  const refused = (promise: Promise<unknown>) =>
+    promise.then(
+      () => "",
+      (error: Error) => error.message,
+    );
+  // A thread already routed to one machine, or known on the T3 server itself, can't be pointed at another.
+  assert.match(
+    await refused(threads.locate("known", "env-b", false)),
+    /already knows thread known on env-a/,
+  );
+  assert.match(await refused(threads.locate("local", "env-b", true)), /its own T3 server/);
+  assert.match(await refused(threads.locate("new", "env-missing", false)), /thread_not_found/);
+  assert.strictEqual(environments.get("known"), "env-a");
+  // Found: its calls go there at once, and the route is saved or dropped with the binding.
+  const dropped = await threads.locate("new", "env-b", false);
+  assert.strictEqual(threads.environmentOf("new"), "env-b");
+  dropped(false);
+  assert.isUndefined(threads.environmentOf("new"));
+  (await threads.locate("new", "env-b", false))(true);
+  assert.strictEqual(environments.get("new"), "env-b");
+  (await threads.locate("new", "env-b", false))(false);
+  assert.strictEqual(environments.get("new"), "env-b", "a known route is never dropped");
+  assert.deepStrictEqual(asked, ["env-missing", "env-b", "env-b"]);
 });

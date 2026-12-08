@@ -780,6 +780,15 @@ export class BridgeStore {
     });
   }
 
+  /** Stops waiting for the answers one conversation is still owed from a thread. */
+  retireReplies(threadId: string, chatThreadKey: string): void {
+    this.db
+      .prepare(
+        "UPDATE owed_reply SET posted_at = ? WHERE thread_id = ? AND chat_thread_key = ? AND posted_at IS NULL",
+      )
+      .run(this.now(), threadId, chatThreadKey);
+  }
+
   clearMeta(key: string): void {
     this.db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(key);
   }

@@ -254,6 +254,9 @@ export const NEVER_STARTED_TEXT =
 /** Marks a thread T3 will never run, so its conversation's next message starts a new one. */
 const deadThreadKey = (threadId: string): string => `dead_thread:${threadId}`;
 
+const retiredKey = (threadId: string, chatThreadKey: string): string =>
+  `${threadId}\n${chatThreadKey}`;
+
 const TERMINAL_TEXT: Partial<Record<RunStatus, string>> = {
   failed: "The run failed. Open the thread in T3 Code for details.",
   cancelled: "The run was stopped.",
@@ -580,6 +583,8 @@ export class Bridge {
   private readonly renameFailures = new Map<string, number>();
   /** When each refused person was last told, by platform and user id. */
   private readonly refusedAt = new Map<string, number>();
+  /** Conversations that left a thread (it never started, or `replace` moved them); their watchers end. */
+  private readonly retired = new Set<string>();
   /** Each chat thread's inbox is worked through by one drain at a time, chained here. */
   private readonly draining = new Map<string, Promise<Map<string, InboundOutcome>>>();
   /** When each chat thread's next retry is scheduled, in epoch ms. */
@@ -1375,23 +1380,34 @@ export class Bridge {
       if (event.addressed) await this.refuse(event);
       return { type: "ignored", reason: "not_allowed" };
     }
-    // The conversation's thread never started and never will (`answer` marked it): T3 would
-    // queue this message there for good, so the thread is let go and the message starts a new
-    // one, on the route the conversation has now, reading the conversation so far.
+    // The conversation's thread never started and never will: T3 would queue this message
+    // there for good. `answer` marks such a thread; one that failed under an older bridge, or
+    // that already holds a queued message, is recognised by an answer still owed. It is read
+    // again here, so a thread someone got running keeps its conversation. The thread is let
+    // go and the message starts a new one, on the route the conversation has now.
     let startsOver = false;
     if (
       binding !== undefined &&
       !fromBot &&
-      event.addressed &&
-      this.store.meta(deadThreadKey(binding.threadId)) !== undefined &&
+      event.forAnotherBot !== true &&
       this.store.bindingsForThread(binding.threadId).length === 1
     ) {
-      this.log(
-        `${event.chatThreadKey}: thread ${binding.threadId} never started; ${event.eventId} starts a new one.`,
-      );
-      this.store.abandonThread(binding.threadId);
-      binding = undefined;
-      startsOver = true;
+      const marked = this.store.meta(deadThreadKey(binding.threadId)) !== undefined;
+      if (marked || this.store.owesThread(binding.threadId)) {
+        const dead = await this.threads.neverStarted(binding.threadId).catch(() => false);
+        if (!dead && marked) this.store.clearMeta(deadThreadKey(binding.threadId));
+        if (dead) {
+          this.log(
+            `${event.chatThreadKey}: thread ${binding.threadId} never started; ${event.eventId} starts a new one.`,
+          );
+          this.retired.add(retiredKey(binding.threadId, binding.chatThreadKey));
+          this.store.abandonThread(binding.threadId);
+          binding = undefined;
+          startsOver = true;
+          // A plain reply in the thread is the retry the notice asked for.
+          event = { ...event, addressed: true };
+        }
+      }
     }
     event = await this.withChatModel(event, binding, seed);
     if (!binding && !seed && platform.feedbackTarget) {
@@ -2607,6 +2623,12 @@ export class Bridge {
       seed === undefined
         ? [input.chatThreadKey]
         : this.store.seeds(seed.chatId).map((each) => each.chatThreadKey);
+    // A conversation moved from another thread stops waiting for that thread's answers.
+    const previous = this.store.binding(input.chatThreadKey);
+    if (previous !== undefined && previous.threadId !== input.threadId) {
+      this.retired.add(retiredKey(previous.threadId, input.chatThreadKey));
+      this.store.retireReplies(previous.threadId, input.chatThreadKey);
+    }
     if (seed === undefined) {
       this.store.replaceBinding(binding);
     } else {
@@ -2852,11 +2874,15 @@ export class Bridge {
     const feed = new RunFeed(this.threads, reply.threadId, reply.runId);
     let postFailures = 0;
     let runId = reply.runId;
+    const retired = () => this.retired.has(retiredKey(reply.threadId, reply.chatThreadKey));
     while (!this.stopped) {
       let waited: Awaited<ReturnType<T3Threads["waitForRun"]>>;
       try {
         waited = await this.threads.waitForRun(reply.threadId, runId, TICK_MS);
+        // The conversation left this thread; its status and answer order are released on return.
+        if (retired()) return;
       } catch (error) {
+        if (retired()) return;
         this.log(`Waiting for ${reply.runId} failed; retrying: ${String(error)}`);
         await this.sleep(RETRY_DELAY_MS);
         continue;
@@ -2922,13 +2948,15 @@ export class Bridge {
       const dead =
         status === "failed" && (await this.threads.neverStarted(reply.threadId).catch(() => false));
       if (dead) this.store.setMeta(deadThreadKey(reply.threadId), "1");
-      const text = dead
-        ? NEVER_STARTED_TEXT
-        : status !== "completed"
-          ? TERMINAL_TEXT[status]
-          : silent
-            ? undefined
-            : await this.threads.finalAnswer(reply.threadId, finalRunId);
+      // Only a thread with one conversation can start over, so only that one is told to resend.
+      const text =
+        dead && this.store.bindingsForThread(reply.threadId).length === 1
+          ? NEVER_STARTED_TEXT
+          : status !== "completed"
+            ? TERMINAL_TEXT[status]
+            : silent
+              ? undefined
+              : await this.threads.finalAnswer(reply.threadId, finalRunId);
       if (text !== undefined && !isQuietReply(text)) {
         await this.post(
           reply.chatThreadKey,
