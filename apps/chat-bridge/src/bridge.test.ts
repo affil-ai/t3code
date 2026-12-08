@@ -4522,13 +4522,37 @@ it("cleans a final message before posting it for the agent, as a fallback or as 
 it("holds the fallback while a new message is on its way to a run", async () => {
   const h = harness(undefined, SILENT);
   await h.bridge.receive(event("100.1"));
-  // The next message can't be handed over yet; it waits in the inbox as the first run ends.
-  h.t3.fail("t3_thread_send", 1);
-  assert.deepStrictEqual(
-    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "and the tests?" })),
-    { type: "pending" },
-  );
+  // The next message is being handed to T3 as the first run ends.
+  const arrived = h.t3.hang("t3_thread_send");
+  void h.bridge.receive(event("100.2", { kind: "follow_up", text: "and the tests?" }));
+  await arrived;
   h.t3.finish("run-1", "completed", "First answer, written before the second message.");
   await h.bridge.idle();
   assert.lengthOf(h.posted, 0, "nothing stale is posted beside the message being handed over");
+});
+
+it("still answers the earlier request when the next message's hand-off is failing", async () => {
+  const h = harness(undefined, SILENT);
+  await h.bridge.receive(event("100.1"));
+  h.t3.fail("t3_thread_send", 100);
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "and the tests?" }));
+  h.t3.finish("run-1", "completed", "First answer.");
+  await h.bridge.idle();
+  assert.deepStrictEqual(
+    h.posted.map((reply) => reply.text),
+    ["First answer."],
+  );
+});
+
+it("does not repeat a post that differs from the final message only by a local link", async () => {
+  const h = harness(undefined, SILENT);
+  await h.bridge.receive(event("100.1"));
+  await agentPost(h, "run-1", "answer", "See report");
+  work(h.t3, "run-1", 5);
+  h.t3.finish("run-1", "completed", "See [report](/tmp/r.pdf)");
+  await h.bridge.idle();
+  assert.deepStrictEqual(
+    h.posted.map((reply) => reply.text),
+    ["See report"],
+  );
 });

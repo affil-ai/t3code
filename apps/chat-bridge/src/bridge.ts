@@ -601,6 +601,8 @@ export class Bridge {
    * same thread for the same conversation is a new key.
    */
   private readonly retired = new Set<string>();
+  /** Threads whose fallback waited for a message in the inbox; see `answerIfSilent`. */
+  private readonly deferredFallbacks = new Set<string>();
   /** Each chat thread's inbox is worked through by one drain at a time, chained here. */
   private readonly draining = new Map<string, Promise<Map<string, InboundOutcome>>>();
   /** When each chat thread's next retry is scheduled, in epoch ms. */
@@ -830,6 +832,21 @@ export class Bridge {
     this.draining.set(groupKey, next);
     void next.then(() => {
       if (this.draining.get(groupKey) === next) this.draining.delete(groupKey);
+      // A fallback that waited for this inbox is looked at again once nothing is left in it.
+      const threadId = this.store.binding(chatThreadKey)?.threadId;
+      if (
+        threadId !== undefined &&
+        this.deferredFallbacks.has(threadId) &&
+        !this.stopped &&
+        !this.handingOver(chatThreadKey)
+      ) {
+        this.deferredFallbacks.delete(threadId);
+        void this.answerIfSilent(threadId).catch((error: unknown) => {
+          this.log(
+            `Looking again at ${chatThreadKey}'s unanswered request failed: ${String(error)}`,
+          );
+        });
+      }
     });
     return next;
   }
@@ -1337,8 +1354,12 @@ export class Bridge {
     for (const { chatThreadKey } of this.store.bindingsForThread(threadId)) {
       const platform = this.platform(chatThreadKey);
       if (platform.silentByDefault !== true) continue;
-      // A message on its way to a run will be answered by that run; the fallback waits for it.
-      if (this.handingOver(chatThreadKey)) continue;
+      // A message on its way to a run will be answered by that run; the fallback waits for
+      // the inbox, and looks again when it empties (`drain`) in case no run came of it.
+      if (this.handingOver(chatThreadKey)) {
+        this.deferredFallbacks.add(threadId);
+        continue;
+      }
       // The request is over; a later post doesn't make its answer owed here.
       const record = this.agentPosts(chatThreadKey);
       this.store.deleteMeta(`answer_linked:${chatThreadKey}`);
@@ -1358,7 +1379,9 @@ export class Bridge {
       // agent's own post stands as the answer.
       if (
         record?.request === id &&
-        record.posts.some((each) => each.run !== runId && !this.isChatRun(each.run))
+        record.posts.some(
+          (each) => each.run !== NO_RUN && each.run !== runId && !this.isChatRun(each.run),
+        )
       ) {
         this.log(
           `${chatThreadKey} went idle; the agent posted there after ${runId}, so its final message is not posted.`,
@@ -1374,10 +1397,27 @@ export class Bridge {
         }
         // A message arrived during the read: its run answers, and this text would be stale beside it.
         if (this.handingOver(chatThreadKey) || this.store.owesThread(threadId)) {
-          this.log(`${chatThreadKey} got a new message; ${runId}'s final message is not posted.`);
+          // Still owed: put back, and looked at again when the inbox empties or the run ends.
+          this.store.transaction(() => {
+            this.store.deleteMeta(`answer_fired:${id}`);
+            if (this.store.meta(`answer_wanted:${chatThreadKey}`) === undefined)
+              this.store.setMeta(`answer_wanted:${chatThreadKey}`, id);
+          });
+          this.deferredFallbacks.add(threadId);
+          this.log(`${chatThreadKey} got a new message; ${runId}'s final message waits.`);
           continue;
         }
-        if (record?.seen.includes(digest(text)) === true) {
+        const safe = this.safe(chatThreadKey, text);
+        if (safe.trim() === "") {
+          this.log(
+            `${chatThreadKey} went idle unanswered, but ${runId} has nothing a chat can show.`,
+          );
+          continue;
+        }
+        if (
+          record?.seen.includes(digest(text)) === true ||
+          record?.seen.includes(digest(safe)) === true
+        ) {
           this.log(
             `${chatThreadKey} went idle; ${runId}'s final message is a post it already has.`,
           );
@@ -1385,7 +1425,7 @@ export class Bridge {
         }
         await platform.post({
           chatThreadKey,
-          text: this.safe(chatThreadKey, text),
+          text: safe,
           kind: "answer",
           eventId: `fallback:${id}`,
         });
@@ -1397,9 +1437,16 @@ export class Bridge {
     }
   }
 
-  /** True while a message of the conversation, or of one linked to it, waits in the inbox. */
+  /**
+   * True while a message of the conversation, or of one linked to it, is on its way to a run:
+   * in the inbox and not yet failed. One whose hand-off is failing may never reach a run, so
+   * it does not keep an earlier request's answer waiting.
+   */
   private handingOver(chatThreadKey: string): boolean {
-    return this.conversationKeys(chatThreadKey).some((key) => this.store.inbox(key, 1).length > 0);
+    return this.conversationKeys(chatThreadKey).some((key) => {
+      const head = this.store.inbox(key, 1)[0];
+      return head !== undefined && head.attempts === 0;
+    });
   }
 
   /**
@@ -3117,11 +3164,12 @@ export class Bridge {
             ? TERMINAL_TEXT[status]
             : silent
               ? undefined
-              : await this.threads
-                  .finalAnswer(reply.threadId, finalRunId)
-                  .then((final) =>
-                    final === undefined ? undefined : this.safe(reply.chatThreadKey, final),
-                  );
+              : await this.threads.finalAnswer(reply.threadId, finalRunId).then((final) => {
+                  if (final === undefined || isQuietReply(final)) return final;
+                  // Nothing a chat can show is left: stay quiet, as for an empty answer.
+                  const safe = this.safe(reply.chatThreadKey, final);
+                  return safe.trim() === "" ? undefined : safe;
+                });
       if (text !== undefined && !isQuietReply(text)) {
         await this.post(
           reply.chatThreadKey,

@@ -29,13 +29,35 @@ it("cleans links already in Slack's form, bare paths and bare thread links", () 
   );
   assert.strictEqual(chatSafe("![](/tmp/a/chart.png)"), "chart.png");
   assert.strictEqual(chatSafe("<file:///home/t3/x/report.pdf>"), "report.pdf");
-  // Nothing to clean: the text is untouched, URLs with paths included.
-  const plain =
-    "Merged #4779. See https://github.com/affil-ai/nextcard/blob/dev/apps/affil/src/a.ts and `pnpm test`.";
-  assert.strictEqual(chatSafe(plain), plain);
   assert.strictEqual(
-    chatSafe("Ratio is 3/4 and and/or either/or."),
-    "Ratio is 3/4 and and/or either/or.",
+    chatSafe("Saved to C:\\Users\\Alice\\secret.png today."),
+    "Saved to secret.png today.",
+  );
+});
+
+it("reads link targets in angle brackets, with parentheses, and labels with brackets", () => {
+  assert.strictEqual(chatSafe("[screenshot](</home/t3/My Project/a.png>) done"), "screenshot done");
+  assert.strictEqual(chatSafe("[shots [today]](/home/t3/x/a.png)"), "shots [today]");
+  assert.strictEqual(chatSafe("[shot (today)](/home/t3/a(1).png)."), "shot (today).");
+  assert.strictEqual(chatSafe('[doc](/home/t3/a.md "the title") end'), "doc end");
+});
+
+it("leaves ordinary text and all code exactly as written", () => {
+  for (const plain of [
+    "Merged #4779. See https://github.com/affil-ai/nextcard/blob/dev/apps/affil/src/a.ts and `pnpm test`.",
+    "Ratio is 3/4 and and/or either/or, due 12/08/2026; mail a@b.co; edit apps/affil/src/a.ts.",
+    "Call `publish()` then  wait ( ) for <@U123>, <#C123|general>, <!here> and </main>.",
+    "See https://example.com/a() and [docs](https://example.com/x_(y)).",
+    "```python\nif ready():\n    publish()\n    open('/home/sprite/x.txt')\n```\nDone.",
+    "Run `cat /home/sprite/work/nextcard/.env.example` or `[a](/tmp/b)`.",
+    "Spacing  kept ,  as written .\n\n\n\nFour newlines kept.",
+  ]) {
+    assert.strictEqual(chatSafe(plain), plain);
+  }
+  // Code is kept while the prose around it is cleaned.
+  assert.strictEqual(
+    chatSafe("Open [a.ts](/home/sprite/a.ts) and run `ls /home/sprite`."),
+    "Open a.ts and run `ls /home/sprite`.",
   );
 });
 
@@ -46,4 +68,5 @@ it("keeps thread links for a chat that can open them, and still drops files", ()
     }),
     "[thread](t3-thread://v2/a/b) and file",
   );
+  assert.strictEqual(chatSafe("t3-thread://v2/a/b"), "");
 });
