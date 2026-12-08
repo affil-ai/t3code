@@ -25,7 +25,7 @@ it("cleans links already in Slack's form, bare paths and bare thread links", () 
     chatSafe(
       "See </home/sprite/.t3/worktrees/nextcard/t3-c86a/.scratch/shot.png|the screenshot> and <t3-thread://v2/x/y|the delegate>; log at /home/sprite/work/nextcard/.scratch/run.log, also ~/notes/plan.md (t3-thread://v2/a/b). <https://example.com|docs> stays.",
     ),
-    "See the screenshot and the delegate; log at run.log, also plan.md. <https://example.com|docs> stays.",
+    "See the screenshot and the delegate; log at /home/sprite/work/nextcard/.scratch/run.log, also ~/notes/plan.md. <https://example.com|docs> stays.",
   );
   assert.strictEqual(chatSafe("![](/tmp/a/chart.png)"), "chart.png");
   assert.strictEqual(chatSafe("<file:///home/t3/x/report.pdf>"), "report.pdf");
@@ -88,19 +88,17 @@ it("keeps code by its own delimiters, web addresses whole, and reads titles and 
   assert.isBelow(performance.now() - started, 2_000);
 });
 
-it("leaves commands alone: quoted and indented lines, and paths outside a home folder", () => {
+it("leaves commands and bare paths alone", () => {
   for (const plain of [
     "> Run this:\n> cp /home/sprite/app.log /tmp/debug.log",
     "Steps:\n\n    cp /home/sprite/app.log /tmp/debug.log\n\ndone",
+    "To use the project config, run:\ncp ~/project/config.json /tmp/config.json",
+    '    echo "[guide](/docs/setup)" >> README.md',
+    '> echo "[guide](/docs/setup)" >> README.md',
     "Then cp /var/log/app.log /tmp/debug.log and check C:\\Users\\Alice\\out.csv.",
     '[guide](https://site.test/docs "Files in /tmp/build")',
+    "Wrote /home/sprite/.t3/worktrees/nextcard/t3-c86a/.scratch/out.csv.",
   ]) {
     assert.strictEqual(chatSafe(plain), plain);
   }
-  assert.strictEqual(
-    chatSafe(
-      "Wrote /home/sprite/.t3/worktrees/nextcard/t3-c86a/.scratch/out.csv and /root/x/y.log.",
-    ),
-    "Wrote out.csv and y.log.",
-  );
 });

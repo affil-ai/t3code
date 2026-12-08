@@ -6,8 +6,10 @@
  * agent writes with `chat_post` is its own business; this is only for text the bridge posts
  * for it (a run's final answer, and the fallback for a request nothing answered).
  *
- * Only link targets and bare paths change. Code spans and fenced code are left exactly as
- * written, and so is every character that is not part of a removed link.
+ * Only links change: one whose target is a local file or a thread loses the target and keeps
+ * its label. Code spans, fenced code, quoted lines and indented lines are left exactly as
+ * written, and so is a path that merely appears in the text: rewriting it could change a
+ * command someone copies, which is worse than showing where a file was.
  */
 
 const T3_TARGET = /^(?:t3-thread|t3):\/\//;
@@ -20,14 +22,8 @@ const LOCAL_ANGLE = new RegExp(
   `^(?:file://|t3-thread://|t3://|~/|/(?:${ROOTS})/|[A-Za-z]:[\\\\/])`,
 );
 const BARE_T3 = / ?\(?\bt3(?:-thread)?:\/\/[^\s)>|\]]+?\)?(?=[.,;:!?]*(?:[\s)>|\]]|$))/g;
-/**
- * A path under someone's home folder, standing alone in prose. Other absolute paths
- * (`/tmp`, `/var`, a drive letter) are left alone: they are as likely part of a command the
- * reader may copy, and say nothing about where the agent's checkout is.
- */
-const BARE_PATH = /(^|[\s("'])((?:\/(?:home|Users)\/[^\s/)"'<>|]+|\/root|~)\/[^\s)"'<>|]+)/g;
-/** A line of quoted or indented text, which may be a command: bare paths in it stay. */
-const VERBATIM_LINE = /^(?:[ \t]*>|(?: {4}|\t))/;
+/** A whole line of quoted or indented text, which may be a command someone copies: kept verbatim. */
+const VERBATIM_LINE = /^(?:[ \t]*>|(?: {4}|\t))[^\n]*$/gm;
 /**
  * Code, kept verbatim: a fence closed by one of at least its own length, or a span closed by
  * a run of backticks of exactly its own length.
@@ -125,7 +121,7 @@ export function chatSafe(text: string, options: ChatSafeOptions = {}): string {
   const kept: Array<string> = [];
   const aside = (match: string): string => `\u0000${kept.push(match) - 1}\u0000`;
   const keep = (target: string) => options.keepThreadLinks === true && T3_TARGET.test(target);
-  let out = text.replaceAll("\u0000", "").replace(CODE, aside);
+  let out = text.replaceAll("\u0000", "").replace(CODE, aside).replace(VERBATIM_LINE, aside);
   out = markdownLinks(out, (target) => !keep(target) && LOCAL_TARGET.test(target));
   // Links already in Slack's form.
   out = out.replace(/<([^<>|\n]+)\|([^<>\n]*)>/g, (whole, target: string, label: string) =>
@@ -140,18 +136,6 @@ export function chatSafe(text: string, options: ChatSafeOptions = {}): string {
   );
   out = out.replace(URL_TOKEN, aside);
   if (options.keepThreadLinks !== true) out = out.replace(BARE_T3, "");
-  // A home path left in the prose keeps only its file name.
-  out = out
-    .split("\n")
-    .map((line) =>
-      VERBATIM_LINE.test(line)
-        ? line
-        : line.replace(
-            BARE_PATH,
-            (_whole, before: string, path: string) => before + fileName(path),
-          ),
-    )
-    .join("\n");
   // Placeholders can sit inside one another (a web address inside a kept label); undo in turn.
   for (let pass = 0; pass < 3 && out.includes("\u0000"); pass += 1)
     out = out.replace(/\u0000(\d+)\u0000/g, (_whole, index: string) => kept[Number(index)] ?? "");
