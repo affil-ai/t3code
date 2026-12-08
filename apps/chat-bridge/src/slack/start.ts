@@ -10,7 +10,8 @@ export async function startSlackThread(
     /** Set when the bridge serves every channel the bot is a member of (`slack.memberChannels`). */
     readonly isMemberChannel?: ((channelId: string) => Promise<boolean>) | undefined;
     readonly platform: ChatPlatform | undefined;
-    readonly core: Pick<Bridge, "attachRefusal" | "attach">;
+    readonly core: Pick<Bridge, "attachRefusal" | "attach"> &
+      Partial<Pick<Bridge, "slackDmThread">>;
     /**
      * Records the linked machine a thread runs on, or throws when it may not or the thread
      * isn't there. Without it `environmentId` is refused.
@@ -58,12 +59,15 @@ async function startOn(
   try {
     refusal = await deps.core.attachRefusal({
       threadId: request.threadId,
-      // A person's DM thread is keyed by its D… channel, known only once Slack has posted;
-      // the check after the post covers it.
+      // A person's DM thread is keyed by its D… channel, which the member id does not give;
+      // one the bridge already has bound is found by its ts, so a conflict is refused before
+      // anything is posted, as in a channel.
       chatThreadKey:
-        request.replyTo === undefined || isPersonId(request.channel)
+        request.replyTo === undefined
           ? undefined
-          : `slack:${request.channel}:${request.replyTo}`,
+          : isPersonId(request.channel)
+            ? deps.core.slackDmThread?.(request.replyTo)
+            : `slack:${request.channel}:${request.replyTo}`,
       replace,
     });
   } catch (error) {

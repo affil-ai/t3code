@@ -537,6 +537,19 @@ export class BridgeStore {
       : [chatThreadKey];
   }
 
+  /**
+   * The bound Slack direct-message thread that starts at `ts`, by its conversation key. A
+   * DM's channel id is not known from the person's member id, and a ts is one thread's.
+   */
+  slackDmThread(ts: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT chat_thread_key FROM binding WHERE chat_thread_key LIKE ? ESCAPE '!' LIMIT 1",
+      )
+      .get(`slack:D%:${ts.replace(/[!%_]/g, "!$&")}`);
+    return row === undefined ? undefined : String(row.chat_thread_key);
+  }
+
   /** Binds the conversation to another thread, replacing its binding if it has one. */
   replaceBinding(binding: Binding): void {
     this.db.exec("BEGIN");

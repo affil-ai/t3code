@@ -148,3 +148,21 @@ it("follows a changed list of direct-message machines", () => {
   // Without their entry they fall back to the shared route.
   assert.isUndefined(store.dmMachine("U3", [c, a]));
 });
+
+it("finds a bound Slack DM thread by its ts", () => {
+  const store = freshStore();
+  const bind = (chatThreadKey: string) =>
+    store.insertBinding({
+      chatThreadKey,
+      channelId: chatThreadKey.split(":")[1]!,
+      projectId: "p",
+      threadId: `thread-${chatThreadKey}`,
+      chatKey: `key-${chatThreadKey}`,
+      createdByUserId: "U1",
+    });
+  bind("slack:D0DM000001:100.1");
+  bind("slack:C0CHAN0001:200.1");
+  assert.strictEqual(store.slackDmThread("100.1"), "slack:D0DM000001:100.1");
+  assert.isUndefined(store.slackDmThread("200.1"), "a channel thread is not a DM");
+  assert.isUndefined(store.slackDmThread("100.%"));
+});

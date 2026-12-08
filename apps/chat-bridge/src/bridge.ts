@@ -2762,6 +2762,11 @@ export class Bridge {
     return this.running.has(chatThreadKey);
   }
 
+  /** The key of the bound Slack DM thread that starts at `ts`, if the bridge has one. */
+  slackDmThread(ts: string): string | undefined {
+    return this.store.slackDmThread(ts);
+  }
+
   /**
    * Why `threadId` can't take over `chatThreadKey`, or nothing when it can: a
    * thread answers one conversation, and a bound conversation moves only when

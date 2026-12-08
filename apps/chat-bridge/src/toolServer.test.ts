@@ -413,29 +413,45 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
   refusals.length = 0;
   await start({ replace: true, replyTo: "100.1" }, true);
   assert.deepStrictEqual(refusals, [true, true]);
-  // In a person's DM the thread's key is known only after the post, so only the second check names it.
+  // In a person's DM the thread is found by its ts among the bound ones, so a thread that
+  // already goes elsewhere is refused before anything is posted.
   const keys: Array<string | undefined> = [];
-  await startSlackThread(
-    {
-      access: { ...access, allowedUserIds: ["U0123ABCD"] },
-      platform: { startConversation: async () => "slack:D0DM000001:100.1" } as never,
-      core: {
-        attachRefusal: async (input) => {
-          keys.push(input.chatThreadKey);
-          return undefined;
+  let posts = 0;
+  const inDm = (bound: boolean, refuse: boolean) =>
+    startSlackThread(
+      {
+        access: { ...access, allowedUserIds: ["U0123ABCD"] },
+        platform: {
+          startConversation: async () => {
+            posts += 1;
+            return "slack:D0DM000001:100.1";
+          },
+        } as never,
+        core: {
+          slackDmThread: (ts) => (bound && ts === "100.1" ? "slack:D0DM000001:100.1" : undefined),
+          attachRefusal: async (input) => {
+            keys.push(input.chatThreadKey);
+            return refuse ? "slack:D0DM000001:100.1 already goes to thread other." : undefined;
+          },
+          attach: async () => {},
         },
-        attach: async () => {},
       },
-    },
-    {
-      threadId: "mcp:launch:abc",
-      channel: "U0123ABCD",
-      text: "hi",
-      replyTo: "100.1",
-      replace: true,
-    },
-  );
-  assert.deepStrictEqual(keys, [undefined, "slack:D0DM000001:100.1"]);
+      { threadId: "mcp:launch:abc", channel: "U0123ABCD", text: "hi", replyTo: "100.1" },
+    ).then(
+      () => "started",
+      (error: Error) => error.message,
+    );
+  assert.match(await inDm(true, true), /already goes to thread other/);
+  assert.strictEqual(posts, 0, "a conflict posts nothing");
+  assert.strictEqual(await inDm(true, false), "started");
+  assert.strictEqual(await inDm(false, false), "started");
+  assert.deepStrictEqual(keys, [
+    "slack:D0DM000001:100.1",
+    "slack:D0DM000001:100.1",
+    "slack:D0DM000001:100.1",
+    undefined,
+    "slack:D0DM000001:100.1",
+  ]);
 });
 
 it("sets a status only while the thread has a run in flight", async () => {
