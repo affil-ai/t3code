@@ -192,7 +192,7 @@ const SLACK_START_TOOL = {
       replyTo: {
         type: "string",
         description:
-          "Reply under this existing message instead of starting a new one: its ts, such as 1794278854.319499 (a permalink's p1794278854319499 with a dot before the last six digits). Use the thread's parent message, not a reply.",
+          "Reply under this existing message instead of starting a new one: its ts, such as 1794278854.319499 (a permalink's p1794278854319499 with a dot before the last six digits). Use the thread's parent message, not a reply. With a person's member id as channel, it replies in that thread of their DM with the bot; if that DM thread already goes to another T3 thread, pass replace: true.",
       },
       replace: {
         type: "boolean",
@@ -370,8 +370,10 @@ function slackStartRequest(args: Record<string, unknown>): SlackStartRequest {
     if (!SLACK_TS.test(replyTo)) {
       throw new ToolInputError("replyTo must be a Slack message ts, such as 1794278854.319499.");
     }
-    if (!/^[CG]/.test(channel)) {
-      throw new ToolInputError("replyTo needs a channel id (C…, G…), not a DM or member id.");
+    if (!/^[CGUW]/.test(channel)) {
+      throw new ToolInputError(
+        "replyTo needs a channel id (C…, G…) or, for a thread in a person's DM with the bot, their member id (U…); not a DM channel id (D…).",
+      );
     }
   }
   if (args.replace !== undefined && typeof args.replace !== "boolean") {

@@ -265,7 +265,7 @@ it("starts a Slack thread in a channel or a DM only with valid ids and an openin
       text: "hi",
       replyTo: "p1794278854319499",
     },
-    { threadId: "mcp:launch:abc", channel: "U0123ABCD", text: "hi", replyTo: "1794278854.319499" },
+    { threadId: "mcp:launch:abc", channel: "D0123ABCD", text: "hi", replyTo: "1794278854.319499" },
     { threadId: "mcp:launch:abc", channel: "#general", text: "hi" },
     { threadId: "mcp:launch:abc", channel: "C0CHANNEL01", text: "  " },
     { threadId: "mcp:launch:abc", channel: "C0CHANNEL01", text: "x".repeat(4_001) },
@@ -285,6 +285,17 @@ it("starts a Slack thread in a channel or a DM only with valid ids and an openin
   };
   assert.isUndefined((await callTool(slack, "slack_start", moved)).isError);
   assert.deepStrictEqual(requests[4], moved);
+  // A thread in a person's DM with the bot is named by their member id.
+  const dm = {
+    threadId: "mcp:launch:abc",
+    channel: "U0123ABCD",
+    text: "Picking this up here.",
+    replyTo: "1794278854.319499",
+    replace: true,
+  };
+  assert.isUndefined((await callTool(slack, "slack_start", dm)).isError);
+  assert.deepStrictEqual(requests.at(-1), dm);
+  requests.pop();
   for (const bad of [
     { ...moved, replace: "yes" },
     { threadId: "mcp:launch:abc", channel: "C0CHANNEL01", text: "hi", replace: true },
@@ -402,6 +413,29 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
   refusals.length = 0;
   await start({ replace: true, replyTo: "100.1" }, true);
   assert.deepStrictEqual(refusals, [true, true]);
+  // In a person's DM the thread's key is known only after the post, so only the second check names it.
+  const keys: Array<string | undefined> = [];
+  await startSlackThread(
+    {
+      access: { ...access, allowedUserIds: ["U0123ABCD"] },
+      platform: { startConversation: async () => "slack:D0DM000001:100.1" } as never,
+      core: {
+        attachRefusal: async (input) => {
+          keys.push(input.chatThreadKey);
+          return undefined;
+        },
+        attach: async () => {},
+      },
+    },
+    {
+      threadId: "mcp:launch:abc",
+      channel: "U0123ABCD",
+      text: "hi",
+      replyTo: "100.1",
+      replace: true,
+    },
+  );
+  assert.deepStrictEqual(keys, [undefined, "slack:D0DM000001:100.1"]);
 });
 
 it("sets a status only while the thread has a run in flight", async () => {

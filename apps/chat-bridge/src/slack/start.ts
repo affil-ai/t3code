@@ -58,8 +58,12 @@ async function startOn(
   try {
     refusal = await deps.core.attachRefusal({
       threadId: request.threadId,
+      // A person's DM thread is keyed by its D… channel, known only once Slack has posted;
+      // the check after the post covers it.
       chatThreadKey:
-        request.replyTo === undefined ? undefined : `slack:${request.channel}:${request.replyTo}`,
+        request.replyTo === undefined || isPersonId(request.channel)
+          ? undefined
+          : `slack:${request.channel}:${request.replyTo}`,
       replace,
     });
   } catch (error) {
