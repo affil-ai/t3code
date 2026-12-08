@@ -4458,3 +4458,36 @@ it("does not start the ten minutes again when the send after the hold fails", as
   );
   assert.isUndefined(h.store.inboxHead("slack:C1:100.1"));
 });
+
+it("keeps the hold when a stop comes from someone who may not use the bot, and a failed send's wait when a stop arrives", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.t3.setStatus("run-1", "preparing");
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "use staging" }));
+  // Someone not allowed types stop: refused, and the held message stays held.
+  await h.bridge.receive(
+    event("100.3", {
+      kind: "follow_up",
+      text: "stop",
+      author: { userId: "U9", userName: "eve", fullName: "Eve" },
+    }),
+  );
+  assert.strictEqual(h.store.inboxHead("slack:C1:100.1")?.eventId, "slack:C1:100.2");
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    0,
+  );
+
+  // A message waiting to retry a failed send is not hurried by a stop behind it.
+  const failed = harness();
+  await failed.bridge.receive(event("100.1"));
+  failed.t3.fail("t3_thread_send", 1);
+  await failed.bridge.receive(event("100.2", { kind: "follow_up", text: "use staging" }));
+  assert.strictEqual(failed.store.inboxHead("slack:C1:100.1")?.attempts, 1);
+  await failed.bridge.receive(event("100.3", { kind: "follow_up", text: "stop" }));
+  assert.strictEqual(failed.store.inboxHead("slack:C1:100.1")?.attempts, 1);
+  assert.lengthOf(
+    failed.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    1,
+  );
+});

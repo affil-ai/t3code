@@ -92,6 +92,8 @@ export interface InboxEntry {
   readonly attempts: number;
   /** Not tried again before this time, in epoch ms. */
   readonly retryAt: number;
+  /** Why it was last put off: a failed hand-off's error, or the reason it is held. */
+  readonly lastError?: string | undefined;
 }
 
 export function openDatabase(filename: string): NodeSqlite.DatabaseSync {
@@ -1306,5 +1308,6 @@ function inboxFromRow(row: Record<string, unknown>): InboxEntry {
     event: String(row.event),
     attempts: Number(row.attempts),
     retryAt: Number(row.retry_at),
+    ...(typeof row.last_error === "string" ? { lastError: row.last_error } : {}),
   };
 }

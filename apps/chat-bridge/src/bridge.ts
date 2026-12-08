@@ -329,6 +329,8 @@ const STEER_POLL_MS = 1_000;
 const STEER_SLOW_POLL_MS = 5_000;
 const STEER_FAST_POLLS_MS = 30_000;
 const ATTACH_STEER_WAIT_MS = 30_000;
+/** Saved as a held message's retry reason, which tells a hold from a failed send. */
+const STEER_HOLD_REASON = "Held until its conversation's run can take it.";
 
 /** When a held follow-up was first held, so the ceiling counts across retries and restarts. */
 const steerHoldKey = (eventId: string): string => `steer_hold:${eventId}`;
@@ -841,12 +843,10 @@ export class Bridge {
       if (entry === undefined) break;
       const wait = entry.retryAt - this.now();
       // A typed stop behind a message held for its run ends the hold: the stop must not wait.
+      // Only a hold: a message waiting to retry a failed send keeps its time.
       if (
         wait > 0 &&
-        !(
-          this.store.meta(steerHoldKey(entry.eventId)) !== undefined &&
-          this.stopWaits(chatThreadKey)
-        )
+        !(entry.lastError === STEER_HOLD_REASON && (await this.stopWaits(chatThreadKey)))
       ) {
         this.retryIn(chatThreadKey, wait);
         break;
@@ -857,8 +857,7 @@ export class Bridge {
         if (await this.isPlainFollowUp(event)) {
           // A run still starting can't take a steer yet; T3 would make the message its own run.
           const hold = await this.steerHold(event);
-          if (hold !== undefined)
-            throw new RetryAfter(hold, "Held until its conversation's run can take it.");
+          if (hold !== undefined) throw new RetryAfter(hold, STEER_HOLD_REASON);
           // What arrived meanwhile, or alongside it, goes to the agent as one message.
           const waiting = await this.waitingFollowUps(event.chatThreadKey);
           if (waiting.length > 1) {
@@ -938,35 +937,27 @@ export class Bridge {
   private async steerHold(event: InboundEvent): Promise<number | undefined> {
     const key = steerHoldKey(event.eventId);
     const binding = this.store.binding(event.chatThreadKey);
-    if (binding === undefined || this.stopWaits(event.chatThreadKey)) return undefined;
+    if (binding === undefined || (await this.stopWaits(event.chatThreadKey))) return undefined;
     const runIds: Array<string> = [];
     for (const [watched, chat] of this.watchedRuns)
       if (this.store.binding(chat)?.threadId === binding.threadId)
         runIds.push(watched.split("\n")[0]!);
-    let waiting: boolean;
-    if (runIds.length === 0) {
-      // No run the bridge follows; one a person started in T3 may still be preparing.
-      const latest = await this.threads
-        .shape(binding.threadId)
-        .then((shape) => shape.latestRun)
-        .catch(() => undefined);
-      waiting = latest !== undefined && NOT_YET_STEERABLE.has(latest.status);
-    } else {
-      // A zero timeout reads a run's status without waiting. One run that can take a steer
-      // is enough: a queued run behind it must not hold the message back.
-      const statuses = await Promise.all(
-        [...new Set(runIds)].map((runId) =>
-          this.threads
-            .waitForRun(binding.threadId, runId, 0)
-            .then((run) => run.status)
-            .catch(() => undefined),
-        ),
-      );
-      const live = statuses.filter(
-        (status): status is RunStatus => status !== undefined && !TERMINAL_STATUSES.has(status),
-      );
-      waiting = live.length > 0 && live.every((status) => NOT_YET_STEERABLE.has(status));
-    }
+    // No run the bridge follows: the message goes now, as it always has.
+    if (runIds.length === 0) return undefined;
+    // A zero timeout reads a run's status without waiting. One run that can take a steer
+    // is enough: a queued run behind it must not hold the message back.
+    const statuses = await Promise.all(
+      [...new Set(runIds)].map((runId) =>
+        this.threads
+          .waitForRun(binding.threadId, runId, 0)
+          .then((run) => run.status)
+          .catch(() => undefined),
+      ),
+    );
+    const live = statuses.filter(
+      (status): status is RunStatus => status !== undefined && !TERMINAL_STATUSES.has(status),
+    );
+    const waiting = live.length > 0 && live.every((status) => NOT_YET_STEERABLE.has(status));
     if (!waiting) return undefined;
     // Kept until the message is handed over, so a failed send does not start the wait again.
     const since = Number(this.store.meta(key) ?? Number.NaN);
@@ -982,12 +973,21 @@ export class Bridge {
     return held < STEER_FAST_POLLS_MS ? STEER_POLL_MS : STEER_SLOW_POLL_MS;
   }
 
-  /** True when a typed stop is waiting in the conversation's inbox. */
-  private stopWaits(chatThreadKey: string): boolean {
-    return this.store.inbox(chatThreadKey, MAX_COMBINED).some((entry) => {
-      const event = JSON.parse(entry.event) as InboundEvent;
-      return event.addressed && controlCommand(event.text) === "stop";
-    });
+  /**
+   * True when a stop the bridge would act on is waiting anywhere in the conversation's inbox,
+   * linked chats included: typed as a command, addressed to the bot, by someone allowed.
+   */
+  private async stopWaits(chatThreadKey: string): Promise<boolean> {
+    for (const key of this.conversationKeys(chatThreadKey)) {
+      for (const entry of this.store.inbox(key, 1000)) {
+        const event = JSON.parse(entry.event) as InboundEvent;
+        if (!event.addressed || event.contextOnly === true || event.author.isBot === true) continue;
+        if (controlCommand(event.text) !== "stop") continue;
+        if (await this.isAllowed(this.platform(key), event.author.userId).catch(() => false))
+          return true;
+      }
+    }
+    return false;
   }
 
   /**
