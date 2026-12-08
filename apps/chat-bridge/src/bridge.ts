@@ -1401,14 +1401,19 @@ export class Bridge {
     // again here, so a thread someone got running keeps its conversation. The conversation is
     // unbound and the message starts a new thread, on the route the conversation has now.
     // Saved with the message first, so a launch that fails is retried as a new chat too.
-    let startsOver =
-      binding === undefined && this.store.meta(startsOverKey(event.eventId)) !== undefined;
+    const savedStartOver =
+      binding === undefined ? this.store.meta(startsOverKey(event.eventId)) : undefined;
+    let startsOver = savedStartOver !== undefined;
+    // The conversation's mute carries over to the thread that replaces a dead one.
+    let staysMuted = savedStartOver === "muted";
     if (
       binding !== undefined &&
       !fromBot &&
       event.forAnotherBot !== true &&
       // Only a message the thread would have been sent anyway.
       (event.addressed || !binding.muted) &&
+      // A command such as mute acts on the binding as it is.
+      !(event.addressed && controlCommand(event.text) !== undefined) &&
       this.store.bindingsForThread(binding.threadId).length === 1
     ) {
       const marked = this.store.meta(deadThreadKey(binding.threadId)) !== undefined;
@@ -1427,7 +1432,8 @@ export class Bridge {
             .pendingReplies()
             .filter((reply) => reply.threadId === binding!.threadId)
             .map(replyKey);
-          this.store.setMeta(startsOverKey(event.eventId), "1");
+          staysMuted = binding.muted === true;
+          this.store.setMeta(startsOverKey(event.eventId), staysMuted ? "muted" : "1");
           // Another conversation may have joined the thread during the read; then nothing changes.
           if (this.store.abandonBinding(binding.chatThreadKey, binding.threadId)) {
             for (const key of pending) this.retired.add(key);
@@ -1700,6 +1706,7 @@ export class Bridge {
     this.store.transaction(() => {
       if (seed) this.store.consumeSeed(seed, created);
       else this.store.insertBinding(created);
+      if (staysMuted) this.store.setMuted(event.chatThreadKey, true);
       // Every run a notification starts in a thread the chat started is the chat's.
       this.store.startNotificationCursor(started.threadId, -1);
       // The thread starts on the chat's own model, or on a `!model` switch from it.

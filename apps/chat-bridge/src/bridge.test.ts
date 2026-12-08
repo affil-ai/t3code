@@ -4321,3 +4321,27 @@ it("keeps an aside in a muted conversation as context even when its thread never
     1,
   );
 });
+
+it("keeps a conversation muted when a mention starts it over, and lets a command act on the old binding", async () => {
+  const t3 = fakeT3();
+  const call = t3.tools.call.bind(t3.tools);
+  let launches = 0;
+  t3.tools.call = async <T>(tool: string, args: Record<string, unknown>, options?: never) => {
+    const result = await call<T>(tool, args, options);
+    if (tool !== "t3_thread_launch") return result;
+    launches += 1;
+    return launches === 1 ? result : ({ ...result, threadId: "thread-2" } as T);
+  };
+  const { bridge, store } = harness(undefined, { t3 });
+  await bridge.receive(event("100.1"));
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [{ runId: "run-1", ordinal: 1, status: "queued" }];
+  // A command is handled on the binding as it is, dead thread or not.
+  await bridge.receive(event("100.2", { kind: "follow_up", text: "mute" }));
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, THREAD);
+  assert.isTrue(store.binding("slack:C1:100.1")!.muted);
+  // A mention starts over; the new binding is still muted.
+  const outcome = await bridge.receive(event("100.3", { kind: "follow_up", text: "try again" }));
+  assert.deepStrictEqual(outcome, { type: "started", threadId: "thread-2" });
+  assert.isTrue(store.binding("slack:C1:100.1")!.muted);
+});
