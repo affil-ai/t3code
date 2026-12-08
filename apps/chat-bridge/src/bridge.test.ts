@@ -2704,6 +2704,7 @@ it("posts neither the chat run's older final message nor another thread's run on
   // The other thread's work posts its result to the chat too. By the time the thread is idle
   // that post is the newest thing the conversation has: the chat run's final message was
   // written before it and may contradict it, so the bridge adds nothing after it.
+  h.advance(60_000);
   await agentPost(h, "run-3", "done", "Audit posted.");
   h.t3.finish("run-3", "completed", "Audit done; reported to the orchestrator.");
   await h.bridge.idle();

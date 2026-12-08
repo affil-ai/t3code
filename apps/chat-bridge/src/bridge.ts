@@ -510,6 +510,8 @@ interface AgentPosts {
     readonly run: string;
     readonly kind: PostKind;
     readonly digest: string;
+    /** When it was posted, in epoch ms; absent on records saved before this was kept. */
+    readonly at?: number | undefined;
   }>;
   /** Every post's digest since the thread was last idle, across requests. */
   readonly seen: ReadonlyArray<string>;
@@ -601,8 +603,6 @@ export class Bridge {
    * same thread for the same conversation is a new key.
    */
   private readonly retired = new Set<string>();
-  /** Threads whose fallback waited for a message in the inbox; see `answerIfSilent`. */
-  private readonly deferredFallbacks = new Set<string>();
   /** Each chat thread's inbox is worked through by one drain at a time, chained here. */
   private readonly draining = new Map<string, Promise<Map<string, InboundOutcome>>>();
   /** When each chat thread's next retry is scheduled, in epoch ms. */
@@ -832,21 +832,6 @@ export class Bridge {
     this.draining.set(groupKey, next);
     void next.then(() => {
       if (this.draining.get(groupKey) === next) this.draining.delete(groupKey);
-      // A fallback that waited for this inbox is looked at again once nothing is left in it.
-      const threadId = this.store.binding(chatThreadKey)?.threadId;
-      if (
-        threadId !== undefined &&
-        this.deferredFallbacks.has(threadId) &&
-        !this.stopped &&
-        !this.handingOver(chatThreadKey)
-      ) {
-        this.deferredFallbacks.delete(threadId);
-        void this.answerIfSilent(threadId).catch((error: unknown) => {
-          this.log(
-            `Looking again at ${chatThreadKey}'s unanswered request failed: ${String(error)}`,
-          );
-        });
-      }
     });
     return next;
   }
@@ -1253,7 +1238,7 @@ export class Bridge {
             request,
             posts: [
               ...(earlier?.request === request ? earlier.posts : []),
-              { run: agent.run, kind: agent.kind, digest: posted },
+              { run: agent.run, kind: agent.kind, digest: posted, at: this.now() },
             ],
             seen: [...(earlier?.seen ?? []), posted],
           };
@@ -1354,12 +1339,9 @@ export class Bridge {
     for (const { chatThreadKey } of this.store.bindingsForThread(threadId)) {
       const platform = this.platform(chatThreadKey);
       if (platform.silentByDefault !== true) continue;
-      // A message on its way to a run will be answered by that run; the fallback waits for
-      // the inbox, and looks again when it empties (`drain`) in case no run came of it.
-      if (this.handingOver(chatThreadKey)) {
-        this.deferredFallbacks.add(threadId);
-        continue;
-      }
+      // A request on its way to a run will be answered by that run, which looks here again
+      // when it ends; an older final message posted beside it would be stale.
+      if (this.handingOver(chatThreadKey)) continue;
       // The request is over; a later post doesn't make its answer owed here.
       const record = this.agentPosts(chatThreadKey);
       this.store.deleteMeta(`answer_linked:${chatThreadKey}`);
@@ -1380,7 +1362,13 @@ export class Bridge {
       if (
         record?.request === id &&
         record.posts.some(
-          (each) => each.run !== NO_RUN && each.run !== runId && !this.isChatRun(each.run),
+          (each) =>
+            each.run !== NO_RUN &&
+            each.run !== runId &&
+            !this.isChatRun(each.run) &&
+            // Posted after the chat run's final message was written, not before or during it.
+            each.at !== undefined &&
+            each.at > Number(this.store.meta(`answer_run_at:${chatThreadKey}`) ?? Infinity),
         )
       ) {
         this.log(
@@ -1396,15 +1384,9 @@ export class Bridge {
           continue;
         }
         // A message arrived during the read: its run answers, and this text would be stale beside it.
+        // A request arrived during the read: its run answers it.
         if (this.handingOver(chatThreadKey) || this.store.owesThread(threadId)) {
-          // Still owed: put back, and looked at again when the inbox empties or the run ends.
-          this.store.transaction(() => {
-            this.store.deleteMeta(`answer_fired:${id}`);
-            if (this.store.meta(`answer_wanted:${chatThreadKey}`) === undefined)
-              this.store.setMeta(`answer_wanted:${chatThreadKey}`, id);
-          });
-          this.deferredFallbacks.add(threadId);
-          this.log(`${chatThreadKey} got a new message; ${runId}'s final message waits.`);
+          this.log(`${chatThreadKey} got a new request; ${runId}'s final message is not posted.`);
           continue;
         }
         const safe = this.safe(chatThreadKey, text);
@@ -1438,14 +1420,16 @@ export class Bridge {
   }
 
   /**
-   * True while a message of the conversation, or of one linked to it, is on its way to a run:
-   * in the inbox and not yet failed. One whose hand-off is failing may never reach a run, so
-   * it does not keep an earlier request's answer waiting.
+   * True while a request of the conversation, or of one linked to it, is on its way to a run:
+   * first in the inbox, asking for an answer, and not yet failed. An aside starts no run, and
+   * a hand-off that is failing may never reach one, so neither keeps an earlier answer back.
    */
   private handingOver(chatThreadKey: string): boolean {
     return this.conversationKeys(chatThreadKey).some((key) => {
       const head = this.store.inbox(key, 1)[0];
-      return head !== undefined && head.attempts === 0;
+      if (head === undefined || head.attempts !== 0) return false;
+      const event = JSON.parse(head.event) as InboundEvent;
+      return event.contextOnly !== true && this.asksForAnswer(event);
     });
   }
 
@@ -3150,7 +3134,10 @@ export class Bridge {
       // The fallback posts the final message of the latest run a chat message started, joined
       // or continued, if the thread goes idle unanswered; never one another thread started.
       if (silent && status === "completed" && this.isChatRun(reply.runId))
-        this.store.setMeta(`answer_run:${reply.chatThreadKey}`, finalRunId);
+        this.store.transaction(() => {
+          this.store.setMeta(`answer_run:${reply.chatThreadKey}`, finalRunId);
+          this.store.setMeta(`answer_run_at:${reply.chatThreadKey}`, String(this.now()));
+        });
       if (silent && status === "completed") await this.settleIfAnswered(reply, finalRunId);
       // A thread whose workspace was never prepared can't take the next message either.
       const dead =

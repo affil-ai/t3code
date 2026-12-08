@@ -70,3 +70,25 @@ it("keeps thread links for a chat that can open them, and still drops files", ()
   );
   assert.strictEqual(chatSafe("t3-thread://v2/a/b"), "");
 });
+
+it("keeps code by its own delimiters, web addresses whole, and reads titles and code labels", () => {
+  for (const plain of [
+    "Run ``cat /tmp/foo/bar `x` `` now.",
+    "````md\n```sh\ncat /home/sprite/a\n```\n[a](/tmp/b)\n````\nafter",
+    "[docs](//docs.example.com/api) and https://example.org/?dest=t3-thread://v2/a/b and https://x.io/home/sprite/a.",
+    "Unclosed:\n```\ncat /home/sprite/x",
+  ]) {
+    assert.strictEqual(chatSafe(plain), plain);
+  }
+  assert.strictEqual(chatSafe('[shot](</tmp/chart.png> "Trend (weekly)") ok'), "shot ok");
+  assert.strictEqual(
+    chatSafe("[`config.ts`](/home/t3/app/config.ts) changed"),
+    "`config.ts` changed",
+  );
+  assert.strictEqual(chatSafe("Saved D:\\work\\out\\report.csv here"), "Saved report.csv here");
+  // A long line of broken links is read once, not once per link.
+  const broken = "[a](/home/x ".repeat(20_000);
+  const started = performance.now();
+  assert.strictEqual(chatSafe(broken).length > 0, true);
+  assert.isBelow(performance.now() - started, 2_000);
+});
