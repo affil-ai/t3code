@@ -4277,3 +4277,47 @@ it("recovers a conversation stuck on a thread that failed before this bridge mar
   );
   assert.isFalse(bridge.hasRunInFlight("slack:C1:100.1"));
 });
+
+it("retries a start-over whose launch failed", async () => {
+  const t3 = fakeT3();
+  const call = t3.tools.call.bind(t3.tools);
+  let launches = 0;
+  t3.tools.call = async <T>(tool: string, args: Record<string, unknown>, options?: never) => {
+    const result = await call<T>(tool, args, options);
+    if (tool !== "t3_thread_launch") return result;
+    launches += 1;
+    return launches === 1 ? result : ({ ...result, threadId: "thread-2" } as T);
+  };
+  const h = harness(undefined, { t3 });
+  await h.bridge.receive(event("100.1"));
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [{ runId: "run-1", ordinal: 1, status: "queued" }];
+  // T3 is out of reach when the replacement is launched: the reply waits and is tried again.
+  t3.fail("t3_thread_launch", 1);
+  assert.deepStrictEqual(
+    await h.bridge.receive(event("100.2", { kind: "follow_up", addressed: false, text: "hello?" })),
+    { type: "pending" },
+  );
+  assert.isUndefined(h.store.binding("slack:C1:100.1"));
+  h.advance(60_000);
+  await h.bridge.resume();
+  assert.strictEqual(h.store.binding("slack:C1:100.1")!.threadId, "thread-2");
+  assert.isUndefined(h.store.inboxHead("slack:C1:100.1"));
+});
+
+it("keeps an aside in a muted conversation as context even when its thread never started", async () => {
+  const { t3, bridge, store } = harness();
+  await bridge.receive(event("100.1"));
+  store.setMuted("slack:C1:100.1", true);
+  Object.assign(t3.thread, { status: "failed" });
+  t3.options.recentRuns = [{ runId: "run-1", ordinal: 1, status: "queued" }];
+  const outcome = await bridge.receive(
+    event("100.2", { kind: "follow_up", addressed: false, text: "lunch?" }),
+  );
+  assert.deepStrictEqual(outcome, { type: "noted", threadId: THREAD });
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, THREAD);
+  assert.lengthOf(
+    t3.calls.filter((each) => each.tool === "t3_thread_launch"),
+    1,
+  );
+});

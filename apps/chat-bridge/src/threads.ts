@@ -585,7 +585,10 @@ export class T3Threads {
   async neverStarted(threadId: string): Promise<boolean> {
     const read = await this.call<{
       readonly thread: { readonly status?: string | null };
-      readonly recentRuns?: ReadonlyArray<{ readonly startedAt?: string | null }>;
+      readonly recentRuns?: ReadonlyArray<{
+        readonly ordinal?: number;
+        readonly startedAt?: string | null;
+      }>;
     }>("t3_thread_read", {
       threadId,
       view: "messages",
@@ -594,9 +597,10 @@ export class T3Threads {
       maxCharsPerItem: 1,
     });
     const runs = read.recentRuns ?? [];
+    // T3 returns the newest runs; without the first one in view an earlier start can't be ruled out.
     return (
       read.thread.status === "failed" &&
-      runs.length > 0 &&
+      runs.some((run) => run.ordinal === 1) &&
       runs.every((run) => run.startedAt === null || run.startedAt === undefined)
     );
   }
