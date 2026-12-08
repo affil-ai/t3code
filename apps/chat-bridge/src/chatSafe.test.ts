@@ -29,10 +29,6 @@ it("cleans links already in Slack's form, bare paths and bare thread links", () 
   );
   assert.strictEqual(chatSafe("![](/tmp/a/chart.png)"), "chart.png");
   assert.strictEqual(chatSafe("<file:///home/t3/x/report.pdf>"), "report.pdf");
-  assert.strictEqual(
-    chatSafe("Saved to C:\\Users\\Alice\\secret.png today."),
-    "Saved to secret.png today.",
-  );
 });
 
 it("reads link targets in angle brackets, with parentheses, and labels with brackets", () => {
@@ -85,10 +81,26 @@ it("keeps code by its own delimiters, web addresses whole, and reads titles and 
     chatSafe("[`config.ts`](/home/t3/app/config.ts) changed"),
     "`config.ts` changed",
   );
-  assert.strictEqual(chatSafe("Saved D:\\work\\out\\report.csv here"), "Saved report.csv here");
   // A long line of broken links is read once, not once per link.
   const broken = "[a](/home/x ".repeat(20_000);
   const started = performance.now();
   assert.strictEqual(chatSafe(broken).length > 0, true);
   assert.isBelow(performance.now() - started, 2_000);
+});
+
+it("leaves commands alone: quoted and indented lines, and paths outside a home folder", () => {
+  for (const plain of [
+    "> Run this:\n> cp /home/sprite/app.log /tmp/debug.log",
+    "Steps:\n\n    cp /home/sprite/app.log /tmp/debug.log\n\ndone",
+    "Then cp /var/log/app.log /tmp/debug.log and check C:\\Users\\Alice\\out.csv.",
+    '[guide](https://site.test/docs "Files in /tmp/build")',
+  ]) {
+    assert.strictEqual(chatSafe(plain), plain);
+  }
+  assert.strictEqual(
+    chatSafe(
+      "Wrote /home/sprite/.t3/worktrees/nextcard/t3-c86a/.scratch/out.csv and /root/x/y.log.",
+    ),
+    "Wrote out.csv and y.log.",
+  );
 });

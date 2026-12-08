@@ -11,7 +11,7 @@
  */
 
 const T3_TARGET = /^(?:t3-thread|t3):\/\//;
-/** Folders an absolute path on the thread's machine starts in. */
+/** Folders a link target on the thread's machine starts in. */
 const ROOTS = "home|Users|root|tmp|var|private|opt|mnt|workspace";
 /** A Markdown link target only the thread's own machine or T3 Code can open. `//host` is a web address. */
 const LOCAL_TARGET = /^(?:file:\/\/|t3-thread:\/\/|t3:\/\/|\/(?!\/)|~\/|\.\.?\/|[A-Za-z]:[\\/])/;
@@ -20,10 +20,14 @@ const LOCAL_ANGLE = new RegExp(
   `^(?:file://|t3-thread://|t3://|~/|/(?:${ROOTS})/|[A-Za-z]:[\\\\/])`,
 );
 const BARE_T3 = / ?\(?\bt3(?:-thread)?:\/\/[^\s)>|\]]+?\)?(?=[.,;:!?]*(?:[\s)>|\]]|$))/g;
-const BARE_PATH = new RegExp(
-  `(^|[\\s("'])((?:/(?:${ROOTS})|~)/[^\\s)"'<>|]+|[A-Za-z]:\\\\[^\\s)"'<>|\\\\]+\\\\[^\\s)"'<>|]+)`,
-  "g",
-);
+/**
+ * A path under someone's home folder, standing alone in prose. Other absolute paths
+ * (`/tmp`, `/var`, a drive letter) are left alone: they are as likely part of a command the
+ * reader may copy, and say nothing about where the agent's checkout is.
+ */
+const BARE_PATH = /(^|[\s("'])((?:\/(?:home|Users)\/[^\s/)"'<>|]+|\/root|~)\/[^\s)"'<>|]+)/g;
+/** A line of quoted or indented text, which may be a command: bare paths in it stay. */
+const VERBATIM_LINE = /^(?:[ \t]*>|(?: {4}|\t))/;
 /**
  * Code, kept verbatim: a fence closed by one of at least its own length, or a span closed by
  * a run of backticks of exactly its own length.
@@ -136,8 +140,18 @@ export function chatSafe(text: string, options: ChatSafeOptions = {}): string {
   );
   out = out.replace(URL_TOKEN, aside);
   if (options.keepThreadLinks !== true) out = out.replace(BARE_T3, "");
-  // A path left in the prose keeps only its file name.
-  out = out.replace(BARE_PATH, (_whole, before: string, path: string) => before + fileName(path));
+  // A home path left in the prose keeps only its file name.
+  out = out
+    .split("\n")
+    .map((line) =>
+      VERBATIM_LINE.test(line)
+        ? line
+        : line.replace(
+            BARE_PATH,
+            (_whole, before: string, path: string) => before + fileName(path),
+          ),
+    )
+    .join("\n");
   // Placeholders can sit inside one another (a web address inside a kept label); undo in turn.
   for (let pass = 0; pass < 3 && out.includes("\u0000"); pass += 1)
     out = out.replace(/\u0000(\d+)\u0000/g, (_whole, index: string) => kept[Number(index)] ?? "");
