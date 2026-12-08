@@ -9,7 +9,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import type { ChannelRoute, ThreadRoute } from "./platform.ts";
+import type { ChannelRoute, PoolMachine, ThreadRoute } from "./platform.ts";
 
 export interface BridgeConfig {
   /** The T3 server's origin, such as `http://127.0.0.1:3773`. */
@@ -26,6 +26,13 @@ export interface BridgeConfig {
   readonly dmProjectId?: string | undefined;
   /** The linked machine `dmProjectId` is on. Omit for the T3 server itself. */
   readonly dmEnvironmentId?: string | undefined;
+  /**
+   * Named lists of linked machines. A route that names one with `pool` starts each new chat
+   * on its least loaded machine that answers; a thread stays where it started.
+   */
+  readonly pools: Readonly<Record<string, ReadonlyArray<PoolMachine>>>;
+  /** The pool direct messages without a `dmMachines` entry start on, in place of `dmEnvironmentId`. */
+  readonly dmPool?: ReadonlyArray<PoolMachine> | undefined;
   /**
    * A file holding the thread id of the orchestrator on the bridge's T3 server. With it, chat
    * threads get `orchestrator_ask`. Read on each call, so a new orchestrator needs no restart.
@@ -184,21 +191,76 @@ const optionalText = (entry: Record<string, unknown>, field: string): string | u
     : fail(`${field} must be non-empty text.`);
 };
 
-function parseRoute(entry: unknown): ChannelRoute {
+type Pools = Readonly<Record<string, ReadonlyArray<PoolMachine>>>;
+
+function parsePools(raw: unknown): Pools {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return fail("pools must be an object of machine lists, keyed by name.");
+  const pools: Record<string, ReadonlyArray<PoolMachine>> = {};
+  for (const [name, list] of Object.entries(raw)) {
+    if (!Array.isArray(list) || list.length === 0)
+      return fail(`pools.${name} must be a list with at least one machine.`);
+    pools[name] = list.map((entry: unknown) => {
+      if (
+        !isRecord(entry) ||
+        typeof entry.environmentId !== "string" ||
+        entry.environmentId === "" ||
+        typeof entry.projectId !== "string" ||
+        entry.projectId === ""
+      )
+        return fail(`Each pools.${name} entry needs an environmentId and a projectId.`);
+      return { environmentId: entry.environmentId, projectId: entry.projectId };
+    });
+    if (new Set(pools[name]!.map((each) => each.environmentId)).size !== pools[name]!.length)
+      return fail(`pools.${name} names a machine twice.`);
+  }
+  return pools;
+}
+
+/** The pool a route names, or nothing. A pooled route takes its machine and project from the pool. */
+function poolOf(
+  entry: Record<string, unknown>,
+  pools: Pools,
+  field: string,
+): ReadonlyArray<PoolMachine> | undefined {
+  const name = entry.pool;
+  if (name === undefined) return undefined;
+  if (typeof name !== "string" || pools[name] === undefined)
+    return fail(`${field}.pool must name an entry of pools.`);
+  if (entry.environmentId !== undefined)
+    return fail(`${field} has both pool and environmentId; keep one.`);
+  return pools[name];
+}
+
+/** `projectId`, `environmentId` and `pool` of a route; a pool's first member stands in until one is chosen. */
+function routeTarget(
+  entry: Record<string, unknown>,
+  pools: Pools,
+  field: string,
+): Pick<ThreadRoute, "projectId" | "environmentId" | "pool"> {
+  const pool = poolOf(entry, pools, field);
+  if (pool !== undefined)
+    return { projectId: pool[0]!.projectId, environmentId: pool[0]!.environmentId, pool };
+  const environmentId = optionalText(entry, "environmentId");
+  return {
+    projectId: entry.projectId as string,
+    ...(environmentId === undefined ? {} : { environmentId }),
+  };
+}
+
+function parseRoute(entry: unknown, pools: Pools = {}): ChannelRoute {
   if (
     !isRecord(entry) ||
     typeof entry.channelId !== "string" ||
-    typeof entry.projectId !== "string"
+    (typeof entry.projectId !== "string" && entry.pool === undefined)
   )
-    return fail("Each channelProjects entry needs channelId and projectId.");
+    return fail("Each channelProjects entry needs channelId and projectId (or pool).");
   const match = optionalText(entry, "match");
   const worktreeFrom = optionalText(entry, "worktreeFrom");
   const note = optionalText(entry, "note");
-  const environmentId = optionalText(entry, "environmentId");
   return {
     channelId: entry.channelId,
-    projectId: entry.projectId,
-    ...(environmentId === undefined ? {} : { environmentId }),
+    ...routeTarget(entry, pools, `channelProjects ${entry.channelId}`),
     ...(match === undefined ? {} : { match }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(note === undefined ? {} : { note }),
@@ -250,15 +312,17 @@ function parseImessage(raw: unknown): ImessageConfig | undefined {
   };
 }
 
-function parseThreadRoute(raw: Record<string, unknown>, field: string): ThreadRoute {
-  if (typeof raw.projectId !== "string" || raw.projectId === "")
+function parseThreadRoute(
+  raw: Record<string, unknown>,
+  field: string,
+  pools: Pools = {},
+): ThreadRoute {
+  if (raw.pool === undefined && (typeof raw.projectId !== "string" || raw.projectId === ""))
     fail(`${field}.projectId is required.`);
   const worktreeFrom = optionalText(raw, "worktreeFrom");
   const note = optionalText(raw, "note");
-  const environmentId = optionalText(raw, "environmentId");
   return {
-    projectId: raw.projectId as string,
-    ...(environmentId === undefined ? {} : { environmentId }),
+    ...routeTarget(raw, pools, field),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(note === undefined ? {} : { note }),
   };
@@ -298,7 +362,7 @@ function parseLinear(raw: unknown): LinearConfig | undefined {
   };
 }
 
-function parseSlack(raw: unknown): SlackConfig {
+function parseSlack(raw: unknown, pools: Pools = {}): SlackConfig {
   if (raw === undefined) return { transport: "socket", deliverBots: [], adoptOwnThreads: false };
   if (!isRecord(raw)) return fail("slack must be an object.");
   const transport = raw.transport ?? "socket";
@@ -313,7 +377,7 @@ function parseSlack(raw: unknown): SlackConfig {
       ? {}
       : {
           memberChannels: isRecord(raw.memberChannels)
-            ? parseThreadRoute(raw.memberChannels, "slack.memberChannels")
+            ? parseThreadRoute(raw.memberChannels, "slack.memberChannels", pools)
             : fail("slack.memberChannels must be an object."),
         }),
   };
@@ -323,8 +387,9 @@ export function parseConfig(raw: unknown): BridgeConfig {
   if (!isRecord(raw)) return fail("The config must be a JSON object.");
   const t3Url = typeof raw.t3Url === "string" ? raw.t3Url : fail("t3Url is required.");
   if (!URL.canParse(t3Url)) fail(`t3Url is not a URL: ${t3Url}`);
+  const pools = parsePools(raw.pools);
   const channelProjects = Array.isArray(raw.channelProjects)
-    ? raw.channelProjects.map(parseRoute)
+    ? raw.channelProjects.map((entry) => parseRoute(entry, pools))
     : fail("channelProjects must be a list.");
   // Follow-ups always steer the run in flight; the old setting is accepted only as "steer".
   if (raw.followUpMode !== undefined && raw.followUpMode !== "steer") {
@@ -341,7 +406,10 @@ export function parseConfig(raw: unknown): BridgeConfig {
     fail("dmProjectId must be a project id.");
   }
   const dmWorktreeFrom = optionalText(raw, "dmWorktreeFrom");
-  if (dmWorktreeFrom !== undefined && raw.dmProjectId === undefined) {
+  const dmPool = raw.dmPool === undefined ? undefined : poolOf({ pool: raw.dmPool }, pools, "dmPool");
+  if (dmPool !== undefined && raw.dmEnvironmentId !== undefined)
+    fail("dmPool replaces dmEnvironmentId; keep one.");
+  if (dmWorktreeFrom !== undefined && raw.dmProjectId === undefined && dmPool === undefined) {
     fail("dmWorktreeFrom needs dmProjectId.");
   }
   if (raw.allowEveryone !== undefined && typeof raw.allowEveryone !== "boolean") {
@@ -393,9 +461,11 @@ export function parseConfig(raw: unknown): BridgeConfig {
     t3Url,
     t3EnvironmentId: optionalText(raw, "t3EnvironmentId"),
     channelProjects,
-    dmProjectId: raw.dmProjectId as string | undefined,
+    dmProjectId: (raw.dmProjectId as string | undefined) ?? dmPool?.[0]!.projectId,
     dmWorktreeFrom,
-    dmEnvironmentId: optionalText(raw, "dmEnvironmentId"),
+    dmEnvironmentId: optionalText(raw, "dmEnvironmentId") ?? dmPool?.[0]!.environmentId,
+    pools,
+    ...(dmPool === undefined ? {} : { dmPool }),
     orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
     dmMachines: parseDmMachines(raw.dmMachines),
     machines,
@@ -412,7 +482,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     formerModelSelections: raw.formerModelSelections as ReadonlyArray<ModelSelection> | undefined,
     imessage: parseImessage(raw.imessage),
     linear: parseLinear(raw.linear),
-    slack: parseSlack(raw.slack),
+    slack: parseSlack(raw.slack, pools),
   };
 }
 
@@ -468,6 +538,7 @@ export const dmRoute = (config: BridgeConfig): ThreadRoute | undefined =>
     : {
         projectId: config.dmProjectId,
         ...(config.dmEnvironmentId === undefined ? {} : { environmentId: config.dmEnvironmentId }),
+        ...(config.dmPool === undefined ? {} : { pool: config.dmPool }),
         ...(config.dmWorktreeFrom === undefined ? {} : { worktreeFrom: config.dmWorktreeFrom }),
       };
 
@@ -484,4 +555,81 @@ export function loadConfig(file: string): BridgeConfig {
     if (error instanceof ConfigError) throw new ConfigError(`${file}: ${error.message}`);
     return fail(`${file} is not valid JSON.`);
   }
+}
+
+/** The settings a running bridge takes from a changed config file. Everything else is read at start. */
+const ROUTING_FIELDS = [
+  "channelProjects",
+  "dmProjectId",
+  "dmEnvironmentId",
+  "dmWorktreeFrom",
+  "dmMachines",
+  "dmPool",
+  "pools",
+  "machines",
+] as const satisfies ReadonlyArray<keyof BridgeConfig>;
+
+const same = (left: unknown, right: unknown): boolean =>
+  JSON.stringify(left) === JSON.stringify(right);
+
+/**
+ * Copies `next`'s routing into `current`, in place, so everything that holds the running
+ * config sees it: channel routes, the direct-message route and machines, pools, machine
+ * file addresses and `slack.memberChannels`. Returns what changed, and which other
+ * settings differ and still need a restart.
+ */
+export function applyRouting(
+  current: BridgeConfig,
+  next: BridgeConfig,
+): { readonly changed: ReadonlyArray<string>; readonly needsRestart: ReadonlyArray<string> } {
+  const target = current as { -readonly [K in keyof BridgeConfig]: BridgeConfig[K] };
+  const changed: Array<string> = [];
+  const needsRestart: Array<string> = [];
+  const routing = new Set<string>(ROUTING_FIELDS);
+  for (const field of ROUTING_FIELDS) {
+    if (same(current[field], next[field])) continue;
+    changed.push(field);
+    (target as Record<string, unknown>)[field] = next[field];
+  }
+  const { memberChannels: currentMember, ...currentSlack } = current.slack;
+  const { memberChannels: nextMember, ...nextSlack } = next.slack;
+  if (!same(currentMember, nextMember)) {
+    changed.push("slack.memberChannels");
+    target.slack = { ...currentSlack, ...(nextMember === undefined ? {} : { memberChannels: nextMember }) };
+  }
+  if (!same(currentSlack, nextSlack)) needsRestart.push("slack");
+  for (const field of new Set([...Object.keys(current), ...Object.keys(next)])) {
+    if (routing.has(field) || field === "slack") continue;
+    if (!same(current[field as keyof BridgeConfig], next[field as keyof BridgeConfig]))
+      needsRestart.push(field);
+  }
+  return { changed, needsRestart };
+}
+
+/**
+ * Reads the config file again and applies its routing to the running config. A file that
+ * can't be read or is invalid changes nothing: the bridge keeps the routes it has.
+ */
+export function reloadRouting(
+  file: string,
+  current: BridgeConfig,
+  log: (line: string) => void,
+): boolean {
+  let next: BridgeConfig;
+  try {
+    next = loadConfig(file);
+  } catch (error) {
+    log(
+      `The config changed but can't be used; keeping the routes already loaded. ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+  const { changed, needsRestart } = applyRouting(current, next);
+  if (changed.length > 0)
+    log(
+      `Reloaded routing from the config (${changed.join(", ")}): ${current.channelProjects.length} channel route(s), ${current.dmMachines.length} direct-message machine(s), ${Object.keys(current.pools).length} pool(s). New chats use it from now; threads stay on their machines.`,
+    );
+  if (needsRestart.length > 0)
+    log(`The config also changed ${needsRestart.join(", ")}; that needs a restart to apply.`);
+  return changed.length > 0;
 }

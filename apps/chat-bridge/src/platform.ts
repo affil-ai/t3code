@@ -15,13 +15,25 @@ export class RetryAfter extends Error {
 }
 
 /** Where a new thread goes: a T3 project, and optionally a new worktree. */
+/** One machine of a pool: a linked machine and the project on it. */
+export interface PoolMachine {
+  readonly environmentId: string;
+  readonly projectId: string;
+}
+
 export interface ThreadRoute {
+  /** With a `pool`, its first member's project, until a member is chosen for a new chat. */
   readonly projectId: string;
   /**
    * The linked machine the project is on, as the T3 server's `t3_environment_links` names it.
    * Without it, the T3 server itself, or `t3EnvironmentId` when that is set.
    */
   readonly environmentId?: string | undefined;
+  /**
+   * Machines a new chat may start on; the least loaded one that answers takes it (`pool.ts`).
+   * Without it, `environmentId`.
+   */
+  readonly pool?: ReadonlyArray<PoolMachine> | undefined;
   /** Start each thread in a new worktree from this branch on origin, such as "dev". Without it, the project's checkout. */
   readonly worktreeFrom?: string | undefined;
   /** Added to the thread's first turn, such as limits on what the agent may run. */

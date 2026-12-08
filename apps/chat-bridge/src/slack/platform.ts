@@ -59,15 +59,19 @@ export function slackWorkNote(chatThreadKey: string, chatKey: string): string {
  * Slack for the bridge core. `host` is read on each call, so the core can be
  * built before Slack connects; a call before then throws.
  */
+const live = <T>(value: T | (() => T)): T =>
+  typeof value === "function" ? (value as () => T)() : value;
+
 export function slackPlatform(options: {
   readonly host: () => SlackChatHost | undefined;
   readonly access: Access;
-  readonly channelRoutes: ReadonlyArray<ChannelRoute>;
-  readonly directRoute?: ThreadRoute | undefined;
+  /** Routes may be given as functions, read on every message, so a reloaded config applies without a restart. */
+  readonly channelRoutes: ReadonlyArray<ChannelRoute> | (() => ReadonlyArray<ChannelRoute>);
+  readonly directRoute?: ThreadRoute | (() => ThreadRoute | undefined) | undefined;
   /** Continue threads the bot posted in that the bridge has no record of; see `slack.adoptOwnThreads`. */
   readonly adoptOwnThreads?: boolean | undefined;
   /** Where a mention in an unlisted channel the bot is a member of starts; see `slack.memberChannels`. */
-  readonly memberRoute?: ThreadRoute | undefined;
+  readonly memberRoute?: ThreadRoute | (() => ThreadRoute | undefined) | undefined;
   /**
    * Who `allowEveryone` admits. `workspace` (Socket Mode): full members only. `person`
    * (Office relay): Office already accepted the event, so any person who can reach the
@@ -89,14 +93,22 @@ export function slackPlatform(options: {
       options.eligibility === "person"
         ? connected().isPerson(userId)
         : connected().isWorkspaceMember(userId),
-    channelRoutes: options.channelRoutes,
+    get channelRoutes() {
+      return live(options.channelRoutes);
+    },
     ...(options.memberRoute === undefined
       ? {}
       : {
-          memberRoute: async (channelId: string) =>
-            (await connected().isMemberChannel(channelId)) ? options.memberRoute : undefined,
+          memberRoute: async (channelId: string) => {
+            const route = live(options.memberRoute);
+            return route !== undefined && (await connected().isMemberChannel(channelId))
+              ? route
+              : undefined;
+          },
         }),
-    directRoute: options.directRoute,
+    get directRoute() {
+      return live(options.directRoute);
+    },
     person: (userId, name) => `${name} (<@${userId}>)`,
     firstTurnNote: slackFirstTurnNote,
     refusal: (userId) =>

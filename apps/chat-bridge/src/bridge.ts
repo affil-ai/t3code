@@ -206,6 +206,12 @@ export function routeFor(
   );
 }
 
+interface DmMachineEntry {
+  readonly environmentId: string;
+  readonly projectId: string;
+  readonly userId?: string | undefined;
+}
+
 export interface BridgeSettings {
   /** The model new threads start with; a `!model` switch starts from it. */
   readonly modelSelection?: ModelSelection | undefined;
@@ -582,11 +588,8 @@ export class Bridge {
   private readonly log: (line: string) => void;
   /** Threads with no record here, by whether the bot had posted in them; in memory only. */
   private readonly ownThreads = new Map<string, boolean>();
-  private readonly dmMachines: ReadonlyArray<{
-    readonly environmentId: string;
-    readonly projectId: string;
-    readonly userId?: string | undefined;
-  }>;
+  private readonly dmMachines: () => ReadonlyArray<DmMachineEntry>;
+  private readonly place: ((route: ThreadRoute, eventId: string) => Promise<ThreadRoute>) | undefined;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly seedHistory: ((seed: ConversationSeed) => Promise<string>) | undefined;
@@ -606,12 +609,13 @@ export class Bridge {
     readonly sleep?: (ms: number) => Promise<void>;
     readonly now?: () => number;
     readonly seedHistory?: (seed: ConversationSeed) => Promise<string>;
-    /** Machines kept ready for Slack direct messages, one person each. */
-    readonly dmMachines?: ReadonlyArray<{
-      readonly environmentId: string;
-      readonly projectId: string;
-      readonly userId?: string | undefined;
-    }>;
+    /**
+     * Machines kept ready for Slack direct messages, one person each. A function is read on
+     * every direct message, so a reloaded config applies without a restart.
+     */
+    readonly dmMachines?: ReadonlyArray<DmMachineEntry> | (() => ReadonlyArray<DmMachineEntry>);
+    /** Chooses the machine a pooled route's new chat starts on; see `MachinePools.place`. */
+    readonly place?: (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
     /**
      * The model of the Office chat a conversation imported from the old server
      * continues, for platforms whose events carry no model of their own (Slack).
@@ -631,7 +635,9 @@ export class Bridge {
     this.seedHistory = options.seedHistory;
     this.chatModel = options.chatModel;
     this.onFollowedRunEnd = options.onFollowedRunEnd;
-    this.dmMachines = options.dmMachines ?? [];
+    const dmMachines = options.dmMachines ?? [];
+    this.dmMachines = typeof dmMachines === "function" ? dmMachines : () => dmMachines;
+    this.place = options.place;
   }
 
   /** Whether a reply in a thread with no record here continues a conversation the bot was in. */
@@ -654,15 +660,17 @@ export class Bridge {
   /** A person's own machine for Slack direct messages when one is ready, else the shared route. */
   private directRoute(platform: ChatPlatform, userId: string): ThreadRoute | undefined {
     const shared = platform.directRoute;
-    if (shared === undefined || platform.id !== "slack" || this.dmMachines.length === 0) {
+    if (shared === undefined || platform.id !== "slack" || this.dmMachines().length === 0) {
       return shared;
     }
-    const machine = this.store.dmMachine(userId, this.dmMachines);
+    const machine = this.store.dmMachine(userId, this.dmMachines());
     if (machine === undefined) {
       this.log(`No free machine for ${userId}'s direct messages; using the shared one.`);
       return shared;
     }
-    return { ...shared, ...machine };
+    // A person's own machine is theirs alone; the shared route's pool does not apply.
+    const { pool: _pool, ...own } = shared;
+    return { ...own, ...machine };
   }
 
   /**
@@ -1462,12 +1470,17 @@ export class Bridge {
 
     const routes = platform.channelRoutes ?? [];
     // A channel with its own routes keeps them; `memberRoute` only serves the rest.
-    const route: ThreadRoute | undefined = event.direct
+    const resolved: ThreadRoute | undefined = event.direct
       ? this.directRoute(platform, event.author.userId)
       : routes.some((entry) => entry.channelId === event.channelId)
         ? routeFor(routes, event.channelId, event.text)
         : await platform.memberRoute?.(event.channelId);
-    if (route === undefined) return { type: "ignored", reason: "unmapped_channel" };
+    if (resolved === undefined) return { type: "ignored", reason: "unmapped_channel" };
+    // A pooled route starts this chat on its least loaded machine; the thread then stays there.
+    const route =
+      resolved.pool === undefined || this.place === undefined
+        ? resolved
+        : await this.place(resolved, event.eventId);
     const projectId = route.projectId;
     let modelSelection = event.modelSelection;
     if (switched.command !== undefined) {

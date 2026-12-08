@@ -1,6 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
 import { assert, it } from "vite-plus/test";
 
-import { DEFAULT_TOOLS_PORT, dmRoute, parseConfig } from "./config.ts";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { applyRouting, DEFAULT_TOOLS_PORT, dmRoute, parseConfig, reloadRouting } from "./config.ts";
 
 it("fills defaults and rejects a bad config", () => {
   const config = parseConfig({
@@ -164,4 +169,108 @@ it("reads slack.memberChannels as a route, and serves only listed channels witho
   );
   assert.throws(() => parseConfig({ ...base, slack: { memberChannels: {} } }), /memberChannels/);
   assert.throws(() => parseConfig({ ...base, slack: { memberChannels: true } }), /memberChannels/);
+});
+
+it("routes may name a pool of machines", () => {
+  const pools = {
+    shared: [
+      { environmentId: "env-a", projectId: "p-a" },
+      { environmentId: "env-b", projectId: "p-b" },
+    ],
+  };
+  const base = { t3Url: "http://x", allowedUserIds: [], pools };
+  const config = parseConfig({
+    ...base,
+    channelProjects: [
+      { channelId: "C1", pool: "shared", worktreeFrom: "dev" },
+      { channelId: "C2", projectId: "p", environmentId: "env-c" },
+    ],
+    dmPool: "shared",
+    dmWorktreeFrom: "dev",
+    slack: { memberChannels: { pool: "shared" } },
+  });
+  // The first member stands in until a chat is placed.
+  assert.deepStrictEqual(config.channelProjects[0], {
+    channelId: "C1",
+    projectId: "p-a",
+    environmentId: "env-a",
+    pool: pools.shared,
+    worktreeFrom: "dev",
+  });
+  assert.isUndefined(config.channelProjects[1]!.pool);
+  assert.deepStrictEqual(dmRoute(config), {
+    projectId: "p-a",
+    environmentId: "env-a",
+    pool: pools.shared,
+    worktreeFrom: "dev",
+  });
+  assert.deepStrictEqual(config.slack.memberChannels?.pool, pools.shared);
+  // A config without pools reads as before.
+  const plain = parseConfig({
+    t3Url: "http://x",
+    allowedUserIds: [],
+    channelProjects: [{ channelId: "C1", projectId: "p" }],
+  });
+  assert.deepStrictEqual(plain.pools, {});
+  assert.deepStrictEqual(plain.channelProjects, [{ channelId: "C1", projectId: "p" }]);
+
+  const bad = (extra: Record<string, unknown>, message: RegExp) =>
+    assert.throws(() => parseConfig({ ...base, channelProjects: [], ...extra }), message);
+  bad({ channelProjects: [{ channelId: "C1", pool: "missing" }] }, /pool must name/);
+  bad(
+    { channelProjects: [{ channelId: "C1", pool: "shared", environmentId: "env-a" }] },
+    /both pool and environmentId/,
+  );
+  bad({ pools: { empty: [] } }, /at least one machine/);
+  bad({ pools: { one: [{ environmentId: "env-a" }] } }, /environmentId and a projectId/);
+  bad({ pools: { twice: [pools.shared[0], pools.shared[0]] } }, /twice/);
+  bad({ dmPool: "shared", dmEnvironmentId: "env-a" }, /dmPool replaces/);
+  bad({ channelProjects: [{ channelId: "C1" }] }, /channelId and projectId/);
+});
+
+it("applies a changed config's routing in place and keeps the old one when the file is bad", () => {
+  const raw = {
+    t3Url: "http://x",
+    allowedUserIds: ["U1"],
+    channelProjects: [{ channelId: "C1", projectId: "p", environmentId: "env-old" }],
+    dmMachines: [{ environmentId: "env-old", projectId: "p", userId: "U1" }],
+    slack: { memberChannels: { projectId: "p", environmentId: "env-old" } },
+  };
+  const running = parseConfig(raw);
+  const held = running;
+  const result = applyRouting(
+    running,
+    parseConfig({
+      ...raw,
+      channelProjects: [{ channelId: "C1", pool: "shared" }],
+      pools: { shared: [{ environmentId: "env-new", projectId: "p-new" }] },
+      dmMachines: [{ environmentId: "env-new", projectId: "p-new", userId: "U1" }],
+      slack: { memberChannels: { projectId: "p-new", environmentId: "env-new" } },
+      toolsPort: 4000,
+    }),
+  );
+  assert.sameMembers(
+    [...result.changed],
+    ["channelProjects", "pools", "dmMachines", "slack.memberChannels"],
+  );
+  assert.deepStrictEqual(result.needsRestart, ["toolsPort"]);
+  // The same object, so everything holding the running config sees the new routes.
+  assert.strictEqual(held.channelProjects[0]!.environmentId, "env-new");
+  assert.strictEqual(held.dmMachines[0]!.environmentId, "env-new");
+  assert.strictEqual(held.slack.memberChannels?.environmentId, "env-new");
+  assert.notStrictEqual(held.toolsPort, 4000, "other settings wait for a restart");
+
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "bridge-config-"));
+  const file = NodePath.join(dir, "config.json");
+  const lines: Array<string> = [];
+  NodeFS.writeFileSync(file, '{ "t3Url": "http://x", "channelProjects": [');
+  assert.isFalse(reloadRouting(file, running, (line) => lines.push(line)));
+  assert.match(lines[0]!, /keeping the routes already loaded/);
+  assert.strictEqual(held.channelProjects[0]!.environmentId, "env-new");
+  NodeFS.writeFileSync(file, JSON.stringify({ ...raw, toolsPort: 4000, pools: {} }));
+  assert.isTrue(reloadRouting(file, running, (line) => lines.push(line)));
+  assert.strictEqual(held.channelProjects[0]!.environmentId, "env-old");
+  assert.match(lines[1]!, /Reloaded routing/);
+  assert.isFalse(reloadRouting(file, running, (line) => lines.push(line)), "nothing changed");
+  NodeFS.rmSync(dir, { recursive: true });
 });

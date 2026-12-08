@@ -15,7 +15,8 @@ import type { Chat } from "chat";
 import { Bridge, type InboundEvent } from "./bridge.ts";
 import { startChatHost } from "./chatHost.ts";
 import { createChatState } from "./chatState.ts";
-import { dataDir, dmRoute, loadConfig } from "./config.ts";
+import { dataDir, dmRoute, loadConfig, reloadRouting } from "./config.ts";
+import { MachinePools } from "./pool.ts";
 import { login, savedToken } from "./login.ts";
 import { createImessageAdapter } from "./imessage/adapter.ts";
 import { type LinearApi, issueKeyOf, linearPlatform, sessionIdOf } from "./linear/platform.ts";
@@ -145,9 +146,10 @@ async function start(): Promise<void> {
           slackPlatform({
             host: () => slackHost,
             access: { allowedUserIds: config.allowedUserIds, allowEveryone: config.allowEveryone },
-            channelRoutes: config.channelProjects,
-            memberRoute: config.slack.memberChannels,
-            directRoute: dmRoute(config),
+            // Read on every message: `reloadRouting` changes `config` in place.
+            channelRoutes: () => config.channelProjects,
+            memberRoute: () => config.slack.memberChannels,
+            directRoute: () => dmRoute(config),
             adoptOwnThreads: config.slack.adoptOwnThreads,
             eligibility: slackEligibility(slackTransport),
           }),
@@ -341,6 +343,7 @@ async function start(): Promise<void> {
         log: (line) => log(`schedule wakes: ${line}`),
       })
     : undefined;
+  const pools = new MachinePools({ t3, store, log });
   bridge = new Bridge({
     store,
     threads,
@@ -355,7 +358,8 @@ async function start(): Promise<void> {
       formerModelSelections: config.formerModelSelections,
     },
     platforms,
-    dmMachines: config.dmMachines,
+    dmMachines: () => config.dmMachines,
+    place: (route, eventId) => pools.place(route, eventId),
     // A conversation moved from another server has no Office chat to ask; its own note is saved here.
     seedHistory: async (seed) => {
       if (isMovedSeed(seed)) return movedHistoryNote(db, seed);
@@ -588,8 +592,18 @@ async function start(): Promise<void> {
     );
   }
 
+  // A routing change (channels, direct-message machines, pools, machine addresses) applies
+  // without a restart, which would interrupt hand-offs in flight. Polled, so an editor that
+  // replaces the file is seen too; `kill -HUP` reloads at once.
+  const reload = () => reloadRouting(configFile, config, log);
+  NodeFS.watchFile(configFile, { interval: 2000 }, (now, before) => {
+    if (now.mtimeMs !== before.mtimeMs || now.size !== before.size) reload();
+  });
+  process.on("SIGHUP", reload);
+
   const shutdown = async () => {
     log("Shutting down.");
+    NodeFS.unwatchFile(configFile);
     core.stop();
     scheduleWakes?.stop();
     threadChannels?.stop();
