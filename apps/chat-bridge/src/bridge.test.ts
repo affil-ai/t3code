@@ -4419,3 +4419,42 @@ it("keeps a conversation muted when a mention starts it over, and lets a command
   assert.deepStrictEqual(outcome, { type: "started", threadId: "thread-2" });
   assert.isTrue(store.binding("slack:C1:100.1")!.muted);
 });
+
+it("lets a typed stop through at once when it arrives behind a held follow-up", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.t3.setStatus("run-1", "preparing");
+  assert.deepStrictEqual(
+    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "actually use staging" })),
+    { type: "pending" },
+  );
+  const stopped = await h.bridge.receive(event("100.3", { kind: "follow_up", text: "stop" }));
+  assert.notStrictEqual(stopped.type, "pending");
+  assert.isUndefined(h.store.inboxHead("slack:C1:100.1"), "neither waits any longer");
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_interrupt"),
+    1,
+  );
+});
+
+it("does not start the ten minutes again when the send after the hold fails", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.t3.setStatus("run-1", "queued");
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "hello?" }));
+  h.advance(10 * 60_000);
+  h.t3.fail("t3_thread_send", 1);
+  await h.bridge.resume();
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    1,
+  );
+  // The retry of the failed send goes out when it is due, not ten minutes later.
+  h.advance(60_000);
+  await h.bridge.resume();
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    2,
+  );
+  assert.isUndefined(h.store.inboxHead("slack:C1:100.1"));
+});

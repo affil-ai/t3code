@@ -840,7 +840,14 @@ export class Bridge {
       const entry = this.store.inboxGroupHead(this.conversationKeys(chatThreadKey));
       if (entry === undefined) break;
       const wait = entry.retryAt - this.now();
-      if (wait > 0) {
+      // A typed stop behind a message held for its run ends the hold: the stop must not wait.
+      if (
+        wait > 0 &&
+        !(
+          this.store.meta(steerHoldKey(entry.eventId)) !== undefined &&
+          this.stopWaits(chatThreadKey)
+        )
+      ) {
         this.retryIn(chatThreadKey, wait);
         break;
       }
@@ -886,6 +893,7 @@ export class Bridge {
         if (attempts >= MAX_HANDOFF_ATTEMPTS) {
           this.log(`Giving up on ${event.eventId} after ${attempts} tries: ${String(error)}`);
           this.store.finish(event.eventId);
+          this.store.clearMeta(steerHoldKey(event.eventId));
           await this.notify(event, GIVE_UP_TEXT);
           continue;
         }
@@ -930,19 +938,37 @@ export class Bridge {
   private async steerHold(event: InboundEvent): Promise<number | undefined> {
     const key = steerHoldKey(event.eventId);
     const binding = this.store.binding(event.chatThreadKey);
-    let runId: string | undefined;
+    if (binding === undefined || this.stopWaits(event.chatThreadKey)) return undefined;
+    const runIds: Array<string> = [];
     for (const [watched, chat] of this.watchedRuns)
-      if (binding !== undefined && this.store.binding(chat)?.threadId === binding.threadId)
-        runId = watched.split("\n")[0];
-    const release = () => {
-      this.store.clearMeta(key);
-      return undefined;
-    };
-    if (binding === undefined || runId === undefined) return release();
-    // A zero timeout reads the run's status without waiting.
-    const run: { readonly runId: string; readonly status: RunStatus } | undefined =
-      await this.threads.waitForRun(binding.threadId, runId, 0).catch(() => undefined);
-    if (run === undefined || !NOT_YET_STEERABLE.has(run.status)) return release();
+      if (this.store.binding(chat)?.threadId === binding.threadId)
+        runIds.push(watched.split("\n")[0]!);
+    let waiting: boolean;
+    if (runIds.length === 0) {
+      // No run the bridge follows; one a person started in T3 may still be preparing.
+      const latest = await this.threads
+        .shape(binding.threadId)
+        .then((shape) => shape.latestRun)
+        .catch(() => undefined);
+      waiting = latest !== undefined && NOT_YET_STEERABLE.has(latest.status);
+    } else {
+      // A zero timeout reads a run's status without waiting. One run that can take a steer
+      // is enough: a queued run behind it must not hold the message back.
+      const statuses = await Promise.all(
+        [...new Set(runIds)].map((runId) =>
+          this.threads
+            .waitForRun(binding.threadId, runId, 0)
+            .then((run) => run.status)
+            .catch(() => undefined),
+        ),
+      );
+      const live = statuses.filter(
+        (status): status is RunStatus => status !== undefined && !TERMINAL_STATUSES.has(status),
+      );
+      waiting = live.length > 0 && live.every((status) => NOT_YET_STEERABLE.has(status));
+    }
+    if (!waiting) return undefined;
+    // Kept until the message is handed over, so a failed send does not start the wait again.
     const since = Number(this.store.meta(key) ?? Number.NaN);
     const heldSince = Number.isFinite(since) ? since : this.now();
     if (!Number.isFinite(since)) this.store.setMeta(key, String(heldSince));
@@ -951,9 +977,17 @@ export class Bridge {
       this.log(
         `${event.eventId}: its conversation's run has not started after ${Math.round(held / 60_000)} min; sending it anyway.`,
       );
-      return release();
+      return undefined;
     }
     return held < STEER_FAST_POLLS_MS ? STEER_POLL_MS : STEER_SLOW_POLL_MS;
+  }
+
+  /** True when a typed stop is waiting in the conversation's inbox. */
+  private stopWaits(chatThreadKey: string): boolean {
+    return this.store.inbox(chatThreadKey, MAX_COMBINED).some((entry) => {
+      const event = JSON.parse(entry.event) as InboundEvent;
+      return event.addressed && controlCommand(event.text) === "stop";
+    });
   }
 
   /**
