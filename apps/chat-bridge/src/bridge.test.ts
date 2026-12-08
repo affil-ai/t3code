@@ -2680,7 +2680,7 @@ it("posts nothing after an early question or blocker until someone replies", asy
   }
 });
 
-it("posts the person's answer after an early post, never the run another thread started", async () => {
+it("posts neither the chat run's older final message nor another thread's run once the agent has posted later", async () => {
   // The person's run acknowledges, works on and starts a subagent. Before the thread goes
   // idle, another thread's send starts a run here, and its subagent reports in a run of its own.
   const h = harness(undefined, SILENT);
@@ -2701,13 +2701,15 @@ it("posts the person's answer after an early post, never the run another thread 
   h.t3.options.delegatedPending = false;
   await h.t3.tick();
   h.t3.finish("run-2", "completed", "Started the audit for the orchestrator.");
-  // The other thread's work posts its result to the chat too; that settles nothing for the person.
+  // The other thread's work posts its result to the chat too. By the time the thread is idle
+  // that post is the newest thing the conversation has: the chat run's final message was
+  // written before it and may contradict it, so the bridge adds nothing after it.
   await agentPost(h, "run-3", "done", "Audit posted.");
   h.t3.finish("run-3", "completed", "Audit done; reported to the orchestrator.");
   await h.bridge.idle();
   assert.deepStrictEqual(
     h.posted.map((reply) => reply.text),
-    ["On it.", "Audit posted.", "Here is the answer."],
+    ["On it.", "Audit posted."],
   );
 });
 
@@ -4490,4 +4492,43 @@ it("keeps the hold when a stop comes from someone who may not use the bot, and a
     failed.t3.calls.filter((call) => call.tool === "t3_thread_send"),
     1,
   );
+});
+
+it("cleans a final message before posting it for the agent, as a fallback or as the answer", async () => {
+  const final =
+    "Autosave is live. ![staff suggestions](/home/sprite/.t3/worktrees/nextcard/t3-c86a/.scratch/auto-apply.png) Checked in [E2E check](t3-thread://v2/52b7/thread:abc); PR [#4779](https://github.com/affil-ai/nextcard/pull/4779).";
+  const clean =
+    "Autosave is live. staff suggestions Checked in E2E check; PR [#4779](https://github.com/affil-ai/nextcard/pull/4779).";
+  // Slack, where the agent posts for itself and the bridge only when nothing answered.
+  const silent = harness(undefined, SILENT);
+  await silent.bridge.receive(event("100.1"));
+  silent.t3.finish("run-1", "completed", final);
+  await silent.bridge.idle();
+  assert.deepStrictEqual(
+    silent.posted.map((reply) => reply.text),
+    [clean],
+  );
+  // A platform where the bridge posts every final message.
+  const loud = harness();
+  await loud.bridge.receive(event("100.1"));
+  loud.t3.finish("run-1", "completed", final);
+  await loud.bridge.idle();
+  assert.deepStrictEqual(
+    loud.posted.map((reply) => reply.text),
+    [clean],
+  );
+});
+
+it("holds the fallback while a new message is on its way to a run", async () => {
+  const h = harness(undefined, SILENT);
+  await h.bridge.receive(event("100.1"));
+  // The next message can't be handed over yet; it waits in the inbox as the first run ends.
+  h.t3.fail("t3_thread_send", 1);
+  assert.deepStrictEqual(
+    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "and the tests?" })),
+    { type: "pending" },
+  );
+  h.t3.finish("run-1", "completed", "First answer, written before the second message.");
+  await h.bridge.idle();
+  assert.lengthOf(h.posted, 0, "nothing stale is posted beside the message being handed over");
 });

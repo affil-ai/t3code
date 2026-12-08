@@ -6,6 +6,8 @@
  */
 import * as NodeCrypto from "node:crypto";
 
+import { chatSafe } from "./chatSafe.ts";
+
 import { type ActivityItem, answeredByPost, THINKING } from "./activity.ts";
 import {
   applyClick,
@@ -1335,6 +1337,8 @@ export class Bridge {
     for (const { chatThreadKey } of this.store.bindingsForThread(threadId)) {
       const platform = this.platform(chatThreadKey);
       if (platform.silentByDefault !== true) continue;
+      // A message on its way to a run will be answered by that run; the fallback waits for it.
+      if (this.handingOver(chatThreadKey)) continue;
       // The request is over; a later post doesn't make its answer owed here.
       const record = this.agentPosts(chatThreadKey);
       this.store.deleteMeta(`answer_linked:${chatThreadKey}`);
@@ -1347,11 +1351,30 @@ export class Bridge {
         this.store.setMeta(`answer_fired:${id}`, "1");
         this.store.deleteMeta(`answer_wanted:${chatThreadKey}`);
       });
+      // The agent has posted here for this request from a later run that is not the chat's
+      // (one its delegated work or another thread started). The chat run's final message is
+      // older than what the conversation already has and may contradict it, and that later
+      // run's final message is addressed to whoever started it, so neither is posted: the
+      // agent's own post stands as the answer.
+      if (
+        record?.request === id &&
+        record.posts.some((each) => each.run !== runId && !this.isChatRun(each.run))
+      ) {
+        this.log(
+          `${chatThreadKey} went idle; the agent posted there after ${runId}, so its final message is not posted.`,
+        );
+        continue;
+      }
       try {
         const text =
           runId === undefined ? undefined : await this.threads.finalAnswer(threadId, runId);
         if (text === undefined || text.trim() === "" || isQuietReply(text)) {
           this.log(`${chatThreadKey} went idle unanswered, but ${runId} has nothing to post.`);
+          continue;
+        }
+        // A message arrived during the read: its run answers, and this text would be stale beside it.
+        if (this.handingOver(chatThreadKey) || this.store.owesThread(threadId)) {
+          this.log(`${chatThreadKey} got a new message; ${runId}'s final message is not posted.`);
           continue;
         }
         if (record?.seen.includes(digest(text)) === true) {
@@ -1362,7 +1385,7 @@ export class Bridge {
         }
         await platform.post({
           chatThreadKey,
-          text,
+          text: this.safe(chatThreadKey, text),
           kind: "answer",
           eventId: `fallback:${id}`,
         });
@@ -1372,6 +1395,19 @@ export class Bridge {
         this.log(`Posting the final message to ${chatThreadKey} failed: ${String(error)}`);
       }
     }
+  }
+
+  /** True while a message of the conversation, or of one linked to it, waits in the inbox. */
+  private handingOver(chatThreadKey: string): boolean {
+    return this.conversationKeys(chatThreadKey).some((key) => this.store.inbox(key, 1).length > 0);
+  }
+
+  /**
+   * Text the agent wrote for T3 Code, made fit for a chat before the bridge posts it for the
+   * agent: see `chatSafe`. Office's readers use T3 Code, so thread links stay there.
+   */
+  private safe(chatThreadKey: string, text: string): string {
+    return chatSafe(text, { keepThreadLinks: this.platform(chatThreadKey).id === "office" });
   }
 
   private async mirror(event: InboundEvent): Promise<void> {
@@ -1425,7 +1461,7 @@ export class Bridge {
     await this.platform(chatThreadKey).post({
       eventId: `question:${asked.requestId}:${openQuestion(asked)?.id ?? "done"}`,
       chatThreadKey,
-      text: numberedQuestion(asked),
+      text: this.safe(chatThreadKey, numberedQuestion(asked)),
       kind: "question",
       ...(choices === undefined ? {} : { choices }),
     });
@@ -3081,7 +3117,11 @@ export class Bridge {
             ? TERMINAL_TEXT[status]
             : silent
               ? undefined
-              : await this.threads.finalAnswer(reply.threadId, finalRunId);
+              : await this.threads
+                  .finalAnswer(reply.threadId, finalRunId)
+                  .then((final) =>
+                    final === undefined ? undefined : this.safe(reply.chatThreadKey, final),
+                  );
       if (text !== undefined && !isQuietReply(text)) {
         await this.post(
           reply.chatThreadKey,
