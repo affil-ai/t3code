@@ -1031,6 +1031,8 @@ export class Bridge {
       if (entry.retryAt > this.now()) break;
       const event = JSON.parse(entry.event) as InboundEvent;
       if (!(await this.isPlainFollowUp(event))) break;
+      // A reaction goes on its own: it is not mirrored to linked chats, and a message is.
+      if (waiting.length > 0 && (event.reaction === true || waiting[0]!.reaction === true)) break;
       waiting.push(event);
     }
     return waiting;
@@ -2228,13 +2230,17 @@ export class Bridge {
       reaction.rawEmoji === reaction.emoji
         ? reaction.emoji
         : `${reaction.rawEmoji} (${reaction.emoji})`;
-    if (!reaction.added) {
+    // Taken back, in a muted conversation, or while the agent waits on a question it asked
+    // (where any message would be taken as the answer): kept as context for the next turn.
+    if (!reaction.added || binding.muted || this.asking(binding.chatThreadKey) !== undefined) {
       this.store.addContext(binding.chatThreadKey, {
         eventId: reaction.eventId,
-        line: `${who} removed their ${shown} reaction from message ${reaction.messageId}`,
+        line: reaction.added
+          ? `${who} reacted ${shown} to message ${reaction.messageId}`
+          : `${who} removed their ${shown} reaction from message ${reaction.messageId}`,
       });
       this.log(
-        `${reaction.eventId}: kept a removed reaction (${reaction.emoji}) for ${binding.threadId}.`,
+        `${reaction.eventId}: kept a reaction (${reaction.emoji}${reaction.added ? "" : ", removed"}) for ${binding.threadId}.`,
       );
       return;
     }

@@ -989,6 +989,25 @@ it("hands an added reaction to the thread as a message, and keeps a removed one 
   assert.notInclude(next, "Eve");
 });
 
+it("keeps a reaction as context in a muted conversation", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.store.setMuted("slack:C1:100.1", true);
+  await h.bridge.reacted({
+    eventId: "reaction:1",
+    chatThreadKey: "slack:C1:100.1",
+    messageId: "100.1",
+    author: { userId: "U1", userName: "ada", fullName: "Ada" },
+    emoji: "thumbs_up",
+    rawEmoji: "+1",
+    added: true,
+  });
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    0,
+  );
+});
+
 it("holds a reaction like a follow-up while the run is still starting", async () => {
   const h = harness();
   await h.bridge.receive(event("100.1"));

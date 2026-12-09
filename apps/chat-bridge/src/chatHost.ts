@@ -56,12 +56,16 @@ export function toInboundReaction(event: {
   readonly user: { readonly userId: string; readonly userName: string; readonly fullName: string };
 }): InboundReaction {
   const guid = (event.raw as { readonly guid?: unknown } | undefined)?.guid;
+  const stamp = (event.raw as { readonly event_ts?: unknown } | undefined)?.event_ts;
   return {
     // An iMessage tapback is its own row with a guid; others are named by what they change.
     eventId:
       typeof guid === "string"
         ? `reaction:${guid}`
-        : `reaction:${event.threadId}:${event.messageId}:${event.user.userId}:${event.emoji.name}:${event.added ? "add" : "remove"}`,
+        : `reaction:${event.threadId}:${event.messageId}:${event.user.userId}:${event.emoji.name}:${event.added ? "add" : "remove"}${
+            // Slack's time of the change, so adding it again later is a new reaction and a retry is not.
+            typeof stamp === "string" ? `:${stamp}` : ""
+          }`,
     chatThreadKey: event.threadId,
     messageId: event.messageId,
     author: {
