@@ -263,6 +263,11 @@ export interface ChatPlatform {
     chatThreadKey: string,
     messageId: string,
   ) => Promise<ReadonlyArray<EarlierMessage>>;
+  /** One message of the conversation, for telling the agent what a reaction was on. */
+  readonly message?: (
+    chatThreadKey: string,
+    messageId: string,
+  ) => Promise<{ readonly name: string; readonly own: boolean; readonly text: string } | undefined>;
   /**
    * Whether the bot posted in the thread before `messageId`. When present, a reply in a thread
    * the bridge has no record of, but the bot took part in, starts a thread that continues it:

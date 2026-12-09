@@ -140,6 +140,8 @@ export interface InboundEvent {
   readonly historyNote?: string | undefined;
   /** `false` keeps the message out of linked conversations; the agent still gets it. */
   readonly mirror?: boolean | undefined;
+  /** A reaction someone added, handed over as a message; `text` says who, what and on which message. */
+  readonly reaction?: boolean | undefined;
 }
 
 export interface LinkedConversation {
@@ -258,6 +260,12 @@ const deadThreadKey = (threadId: string): string => `dead_thread:${threadId}`;
 
 /** Marks a message that starts its conversation over, until it is handed over; see `Bridge.handle`. */
 const startsOverKey = (eventId: string): string => `starts_over:${eventId}`;
+
+/** How much of a reacted-to message is quoted to the agent. */
+const REACTION_QUOTE = 400;
+/** Sent with every reaction, so the agent knows what one means here. */
+export const REACTION_NOTE =
+  "A reaction is this person's reply. A thumbs-up or check mark on a question you asked or a step you proposed is their approval: go ahead. If it needs no reply and no action, make your whole final message exactly NO_REPLY.";
 
 const TERMINAL_TEXT: Partial<Record<RunStatus, string>> = {
   failed: "The run failed. Open the thread in T3 Code for details.",
@@ -446,6 +454,7 @@ function controlCommand(text: string): ControlCommand | undefined {
 
 /** "Slack message 100.1 from Ada:", with no doubled word for a platform already named iMessage. */
 function messageHeading(platform: ChatPlatform, event: InboundEvent): string {
+  if (event.reaction === true) return `${platform.name} reaction:`;
   const kind = /message$/i.test(platform.name) ? platform.name : `${platform.name} message`;
   const bot = event.author.isBot === true ? " [bot]" : "";
   return `${kind} ${event.messageId} from ${platform.person(event.author.userId, event.author.fullName || event.author.userName)}${bot}:`;
@@ -2195,8 +2204,10 @@ export class Bridge {
   }
 
   /**
-   * A reaction never starts a run. In a bound thread, from someone allowed,
-   * it is kept as context for the thread's next turn, like a message for another bot.
+   * A reaction someone allowed adds in a bound conversation goes to its thread as a message
+   * from them would: it starts a run when the thread is idle and joins the turn when one is
+   * running, and the agent decides what it means. One they take back is only kept as context
+   * for the next turn. The bot's own reactions and other bots' never arrive here.
    */
   async reacted(reaction: InboundReaction): Promise<void> {
     const binding = this.store.binding(reaction.chatThreadKey);
@@ -2211,14 +2222,50 @@ export class Bridge {
       reaction.rawEmoji === reaction.emoji
         ? reaction.emoji
         : `${reaction.rawEmoji} (${reaction.emoji})`;
-    this.store.addContext(binding.chatThreadKey, {
+    if (!reaction.added) {
+      this.store.addContext(binding.chatThreadKey, {
+        eventId: reaction.eventId,
+        line: `${who} removed their ${shown} reaction from message ${reaction.messageId}`,
+      });
+      this.log(
+        `${reaction.eventId}: kept a removed reaction (${reaction.emoji}) for ${binding.threadId}.`,
+      );
+      return;
+    }
+    // What it was on, so the agent needs no lookup; without it the id still names the message.
+    const on = await platform
+      .message?.(reaction.chatThreadKey, reaction.messageId)
+      .catch((error: unknown) => {
+        this.log(`Reading the message ${reaction.eventId} is on failed: ${String(error)}`);
+        return undefined;
+      });
+    const quoted = on === undefined ? "" : on.text.replace(/\s+/g, " ").trim();
+    const target =
+      on === undefined
+        ? `message ${reaction.messageId}`
+        : `${on.own ? "your message" : `${on.name}'s message`} ${reaction.messageId}${
+            quoted === ""
+              ? ""
+              : `: "${quoted.length > REACTION_QUOTE ? `${quoted.slice(0, REACTION_QUOTE)}…` : quoted}"`
+          }`;
+    const outcome = await this.receive({
       eventId: reaction.eventId,
-      line: reaction.added
-        ? `${who} reacted ${shown} to message ${reaction.messageId}`
-        : `${who} removed their ${shown} reaction from message ${reaction.messageId}`,
+      chatThreadKey: reaction.chatThreadKey,
+      channelId: binding.channelId,
+      messageId: reaction.messageId,
+      kind: "follow_up",
+      addressed: true,
+      direct: false,
+      author: reaction.author,
+      text: `${who} reacted ${shown} to ${target}\n\n${REACTION_NOTE}`,
+      files: [],
+      mentions: [],
+      reaction: true,
+      // A reaction is seen where it was made; it is not repeated in linked conversations.
+      mirror: false,
     });
     this.log(
-      `${reaction.eventId}: kept a reaction (${reaction.emoji}${reaction.added ? "" : ", removed"}) for ${binding.threadId}.`,
+      `${reaction.eventId}: a reaction (${reaction.emoji}) for ${binding.threadId}: ${outcome.type}.`,
     );
   }
 

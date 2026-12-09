@@ -17,6 +17,7 @@ import {
   type Reply,
   launchTargetKey,
   NEVER_STARTED_TEXT,
+  REACTION_NOTE,
   WORK_RUNNING_NOTE,
 } from "./bridge.ts";
 import type { PlanStep, RunStep } from "./activity.ts";
@@ -935,8 +936,15 @@ it("keeps other people and messages for other bots as context, once", async () =
   assert.include(sends[1], "Chat key:");
 });
 
-it("keeps reactions from allowed people in a bound thread as context, and never starts a run", async () => {
-  const { t3, bridge } = harness();
+it("hands an added reaction to the thread as a message, and keeps a removed one as context", async () => {
+  const { t3, bridge, store } = harness(undefined, {
+    slack: {
+      message: async (_chatThreadKey: string, messageId: string) =>
+        messageId === "100.2"
+          ? { name: "Office", own: true, text: "Done. I replaced the icon.\n\nShould I delete it?" }
+          : undefined,
+    },
+  });
   const reaction = (overrides: Partial<InboundReaction> = {}): InboundReaction => ({
     eventId: "reaction:1",
     chatThreadKey: "slack:C1:100.1",
@@ -947,28 +955,64 @@ it("keeps reactions from allowed people in a bound thread as context, and never 
     added: true,
     ...overrides,
   });
+  const sends = () => t3.calls.filter((call) => call.tool === "t3_thread_send");
   // Before the thread is bound, a reaction is dropped.
   await bridge.reacted(reaction({ eventId: "reaction:0" }));
   await bridge.receive(event("100.1"));
+  t3.finish("run-1", "completed", "Done. Should I delete it?");
+  await bridge.idle();
+  // The thread is idle: the thumbs-up starts a run, once, however often Slack delivers it.
   await bridge.reacted(reaction());
   await bridge.reacted(reaction());
+  assert.lengthOf(sends(), 1);
+  const sent = String(sends()[0]!.args.message);
+  assert.include(sent, "Slack reaction:");
+  assert.include(
+    sent,
+    'Ada (<@U1>) reacted +1 (thumbs_up) to your message 100.2: "Done. I replaced the icon. Should I delete it?"',
+  );
+  assert.include(sent, REACTION_NOTE);
+  assert.strictEqual(store.binding("slack:C1:100.1")!.threadId, THREAD);
+  // Taken back, or from someone not allowed, or on a message that can't be read.
   await bridge.reacted(reaction({ eventId: "reaction:2", added: false }));
   await bridge.reacted(
     reaction({ eventId: "reaction:3", author: { userId: "U9", userName: "eve", fullName: "Eve" } }),
   );
+  assert.lengthOf(sends(), 1);
+  await bridge.reacted(
+    reaction({ eventId: "reaction:4", messageId: "100.9", emoji: "eyes", rawEmoji: "eyes" }),
+  );
+  assert.lengthOf(sends(), 2);
+  const next = String(sends()[1]!.args.message);
+  assert.include(next, "Ada (<@U1>) reacted eyes to message 100.9");
+  assert.include(next, "Ada (<@U1>) removed their +1 (thumbs_up) reaction from message 100.2");
+  assert.notInclude(next, "Eve");
+});
+
+it("holds a reaction like a follow-up while the run is still starting", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  h.t3.setStatus("run-1", "preparing");
+  await h.bridge.reacted({
+    eventId: "reaction:1",
+    chatThreadKey: "slack:C1:100.1",
+    messageId: "100.1",
+    author: { userId: "U1", userName: "ada", fullName: "Ada" },
+    emoji: "thumbs_up",
+    rawEmoji: "+1",
+    added: true,
+  });
   assert.lengthOf(
-    t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
     0,
   );
-  await bridge.receive(event("100.3", { kind: "follow_up", text: "go" }));
-  const sent = String(t3.calls.find((call) => call.tool === "t3_thread_send")!.args.message);
-  const lines = sent.split("\n");
+  h.t3.setStatus("run-1", "running");
+  h.advance(1_000);
+  await h.bridge.resume();
   assert.lengthOf(
-    lines.filter((line) => line === "Ada (<@U1>) reacted +1 (thumbs_up) to message 100.2"),
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
     1,
   );
-  assert.include(sent, "Ada (<@U1>) removed their +1 (thumbs_up) reaction from message 100.2");
-  assert.notInclude(sent, "Eve");
 });
 
 it("keeps a context-only message for a bound thread's next turn, and never answers or starts one", async () => {

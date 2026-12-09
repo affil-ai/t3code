@@ -123,6 +123,7 @@ export function slackPlatform(options: {
     rename: (chatThreadKey, title) => connected().rename(chatThreadKey, title),
     download: (url) => connected().download(url),
     history: (chatThreadKey, messageId) => connected().history(chatThreadKey, messageId),
+    message: (chatThreadKey, messageId) => connected().message(chatThreadKey, messageId),
     ...(options.adoptOwnThreads
       ? { tookPart: (chatThreadKey, messageId) => connected().tookPart(chatThreadKey, messageId) }
       : {}),

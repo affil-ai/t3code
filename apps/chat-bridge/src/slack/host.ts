@@ -121,6 +121,11 @@ export interface SlackChatHost {
   readonly updateBlocks: (message: BlockMessage & { readonly messageId: string }) => Promise<void>;
   /** The thread's messages before `messageId`, oldest first; none when the message starts the thread. */
   readonly history: (chatThreadKey: string, messageId: string) => Promise<Array<EarlierMessage>>;
+  /** One message of the thread: who wrote it, whether that was the bot, and its text. */
+  readonly message: (
+    chatThreadKey: string,
+    messageId: string,
+  ) => Promise<{ name: string; own: boolean; text: string } | undefined>;
   /** Whether the bot has posted in the thread before `messageId`. */
   readonly tookPart: (chatThreadKey: string, messageId: string) => Promise<boolean>;
   /** Downloads a Slack file with the bot's token. */
@@ -539,6 +544,28 @@ export function createSlackHost(options: SlackChatHostOptions): {
         throw error;
       });
     return identity;
+  };
+  const message = async (chatThreadKey: string, messageId: string) => {
+    const { channel } = slack.decodeThreadId(chatThreadKey);
+    // With `ts` as both bounds Slack returns the message, and its thread's parent when it is a reply.
+    const result = await slack.webClient.conversations.replies({
+      channel,
+      ts: messageId,
+      oldest: messageId,
+      latest: messageId,
+      inclusive: true,
+      limit: 2,
+    });
+    const raw = ((result.messages ?? []) as Array<SlackRawMessage>).find(
+      (each) => each.ts === messageId,
+    );
+    if (raw === undefined) return undefined;
+    const own = await ownIdentity();
+    return {
+      name: raw.user ? await nameOf(raw.user) : (raw.username ?? raw.bot_profile?.name ?? "a bot"),
+      own: raw.user === own.userId || (own.botId !== undefined && raw.bot_id === own.botId),
+      text: raw.text ?? "",
+    };
   };
   const tookPart = async (chatThreadKey: string, messageId: string) => {
     const { channel, threadTs } = slack.decodeThreadId(chatThreadKey);
@@ -1043,6 +1070,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
       },
       history,
       tookPart,
+      message,
       feedbackTarget,
       download,
       startThread: async (channel, text, replyTo) => {

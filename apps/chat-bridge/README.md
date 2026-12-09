@@ -283,10 +283,15 @@ and subscribes to these bot events:
 `agent_session_stopped` (the stop button), `app_context_changed` (logged
 only), `app_mention`, `message.channels`, `message.groups`, `message.im`
 
-**Reactions, optional.** To pass people's emoji reactions to the agent as
-context, also add the `reactions:read` scope and subscribe to
-`reaction_added` and `reaction_removed`, then reinstall the app. A reaction
-never starts a run.
+**Reactions, optional.** To pass people's emoji reactions to the agent, also
+add the `reactions:read` scope and subscribe to `reaction_added` and
+`reaction_removed`, then reinstall the app. A reaction an allowed person adds
+in a bound conversation reaches the agent as a message from them would: it
+starts a run when the thread is idle and joins the turn when one is running.
+The agent is told who reacted, with which emoji and on which message, and
+that a thumbs-up or check mark on its question is approval. A reaction that
+is taken back is kept as context for the next turn. The bot's own reactions
+and other bots' are ignored.
 
 ### 2. Get the tokens
 
