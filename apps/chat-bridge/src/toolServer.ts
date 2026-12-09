@@ -76,12 +76,15 @@ export interface ToolDeps {
   /** Starts a Slack thread for a thread; absent without Slack. Returns what to tell the caller. */
   readonly startSlack?: ((request: SlackStartRequest) => Promise<string>) | undefined;
   /**
-   * Sends a chat thread's request to the orchestrator's thread; absent when the bridge has no
-   * orchestrator. Returns what to tell the caller.
+   * Sends a thread's request to the orchestrator's thread; absent when the bridge has no
+   * orchestrator. Returns what to tell the caller. `chatThreadKey` is set for a chat's thread;
+   * `environmentId` is the caller's word for where a thread the bridge did not start runs.
    */
   readonly askOrchestrator?:
     | ((request: {
-        readonly binding: Binding;
+        readonly threadId: string;
+        readonly chatThreadKey?: string | undefined;
+        readonly environmentId?: string | undefined;
         readonly text: string;
         readonly requestId: string;
       }) => Promise<string>)
@@ -160,14 +163,23 @@ const LINEAR_START_TOOL = {
 const ORCHESTRATOR_ASK_TOOL = {
   name: "orchestrator_ask",
   description:
-    "Send a request to Vivek's orchestrator from the chat thread with this chat key, for an approval or decision that is Vivek's to give. It arrives at once. Say what you want to do and its exact target, who asked and why, how to undo it, and the risk tier if it is a PR. One request per call, no secrets. Then tell the person in one line that the request is with the orchestrator and end your turn: the answer arrives in your thread as a message that starts with \"Orchestrator decision:\".",
+    "Send a request to Vivek's orchestrator, for an approval or decision that is Vivek's to give. It arrives at once. From a chat thread pass its chat key. From any other thread, such as one a person started in T3, pass your own threadId (orchestrator_capabilities returns it as parentThreadId) and, on a machine other than the bridge's, environmentId (from t3_environment_read). Say what you want to do and its exact target, who asked and why, how to undo it, and the risk tier if it is a PR. One request per call, no secrets. Then tell the person in one line that the request is with the orchestrator and end your turn: the answer arrives in your thread as a message that starts with \"Orchestrator decision:\".",
   inputSchema: {
     type: "object" as const,
     properties: {
       chatKey: { type: "string", description: "The chat key from the chat message." },
+      threadId: {
+        type: "string",
+        description: "Without a chat key: your own T3 thread id, where the answer is sent.",
+      },
+      environmentId: {
+        type: "string",
+        description:
+          "Without a chat key: the environment id of the machine your thread runs on (environmentId from t3_environment_read), when that isn't the bridge's own.",
+      },
       text: { type: "string", maxLength: MAX_OPENING },
     },
-    required: ["chatKey", "text"],
+    required: ["text"],
   },
 };
 
@@ -445,6 +457,26 @@ export async function callTool(
       return text(await deps.startSlack(slackStartRequest(args)));
     }
     const chatKey = stringArg(args, "chatKey") ?? "";
+    // A thread no chat started has no chat key: it names itself, and the answer goes there.
+    if (name === "orchestrator_ask" && chatKey === "") {
+      if (deps.askOrchestrator === undefined)
+        return text("This bridge has no orchestrator to ask. Ask the person you work for.", true);
+      const threadId = threadIdArg(args);
+      const environmentId = stringArg(args, "environmentId")?.trim() || undefined;
+      if (environmentId !== undefined && !ENVIRONMENT_ID.test(environmentId))
+        throw new ToolInputError("environmentId must be a T3 environment id.");
+      const request = stringArg(args, "text")?.trim() ?? "";
+      if (request === "" || request.length > MAX_OPENING)
+        return text(`text must be 1 to ${MAX_OPENING} characters.`, true);
+      return text(
+        await deps.askOrchestrator({
+          threadId,
+          ...(environmentId === undefined ? {} : { environmentId }),
+          text: request,
+          requestId: invocationId,
+        }),
+      );
+    }
     const binding = deps.bindingByChatKey(chatKey);
     if (binding === undefined) {
       return text("Unknown chat key. Use the one in the chat message this thread received.", true);
@@ -523,7 +555,14 @@ export async function callTool(
       const request = stringArg(args, "text")?.trim() ?? "";
       if (request === "" || request.length > MAX_OPENING)
         return text(`text must be 1 to ${MAX_OPENING} characters.`, true);
-      return text(await deps.askOrchestrator({ binding, text: request, requestId: invocationId }));
+      return text(
+        await deps.askOrchestrator({
+          threadId: binding.threadId,
+          chatThreadKey: binding.chatThreadKey,
+          text: request,
+          requestId: invocationId,
+        }),
+      );
     }
     if (name === "chat_status") {
       const status = stringArg(args, "status")?.trim() ?? "";

@@ -474,11 +474,11 @@ it("lets in callers on this machine, and others only with the token", () => {
 
 it("sends a chat's request to the orchestrator once", async () => {
   const { deps } = harness();
-  const asked: Array<{ threadId: string; text: string }> = [];
+  const asked: Array<{ threadId: string; text: string; environmentId?: string }> = [];
   const withOrchestrator: ToolDeps = {
     ...deps,
-    askOrchestrator: async ({ binding, text }) => {
-      asked.push({ threadId: binding.threadId, text });
+    askOrchestrator: async ({ threadId, environmentId, text }) => {
+      asked.push({ threadId, text, ...(environmentId === undefined ? {} : { environmentId }) });
       return "Sent to the orchestrator.";
     },
   };
@@ -501,4 +501,15 @@ it("sends a chat's request to the orchestrator once", async () => {
   const noOrchestrator = await callTool(deps, "orchestrator_ask", { chatKey: "key-1", text: "x" });
   assert.isTrue(noOrchestrator.isError);
   assert.lengthOf(asked, 1);
+  // A thread no chat started names itself and its machine.
+  const own = await callTool(withOrchestrator, "orchestrator_ask", {
+    threadId: "mcp:abc",
+    environmentId: "env-1",
+    text: "Deploy?",
+  });
+  assert.isUndefined(own.isError);
+  assert.deepStrictEqual(asked[1], { threadId: "mcp:abc", text: "Deploy?", environmentId: "env-1" });
+  const neither = await callTool(withOrchestrator, "orchestrator_ask", { text: "x" });
+  assert.isTrue(neither.isError);
+  assert.lengthOf(asked, 2);
 });
