@@ -3168,6 +3168,7 @@ async function relayedSlack(
     onError: (error) => assert.fail(String(error)),
     onAnswer: (chatThreadKey, userId, value) =>
       bridge.questionClicked(chatThreadKey, userId, value),
+    onReaction: (reaction) => bridge.reacted(reaction),
     onStop: (chatThreadKey, userId) =>
       bridge.stopRequested(chatThreadKey, userId, currentRelayedRow()?.eventTimeMs),
     log: () => {},
@@ -3822,6 +3823,8 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
   /** The tool's error, for a start that must fail. */
   readonly startError: (args: Record<string, unknown>) => Promise<string>;
   /** Slack's events for one human message, as Office relays them. */
+  /** Slack's event for a reaction a person adds, as Office relays it. */
+  readonly react: (item: { channel: string; ts: string }, reaction: string) => Promise<void>;
   readonly say: (where: {
     channel: string;
     ts: string;
@@ -3841,6 +3844,7 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
     slack: {
       startConversation: (channel, text, replyTo) => host!.startThread(channel, text, replyTo),
       bound: (chatThreadKey) => host!.follow(chatThreadKey),
+      message: (chatThreadKey, messageId) => host!.message(chatThreadKey, messageId),
     },
   });
   // The thread calling slack_start, such as an orchestrator's subagent, between runs.
@@ -3857,6 +3861,22 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
   const h = { ...parts, attach: async () => {} };
   const api = await fakeSlackApi({
     "users.info": (args) => ({ ok: true, user: { id: args.user, name: "ada", real_name: "Ada" } }),
+    // Only the bot's own post can be read back; anything else is unknown, as it was.
+    "conversations.replies": (args) =>
+      args.ts === "1794300500.000100"
+        ? {
+            ok: true,
+            messages: [
+              {
+                ts: args.ts,
+                thread_ts: thread.root ?? args.ts,
+                user: "UBOT",
+                text: "Should I delete it?",
+              },
+            ],
+          }
+        : { ok: false, error: "unknown_method" },
+    "auth.test": () => ({ ok: true, user_id: "UBOT", bot_id: "BBOT" }),
     "chat.postMessage": (args) => {
       const channel = args.channel!.startsWith("U") ? "D0DMADA" : args.channel!;
       const ts = "1794300500.000100";
@@ -3942,6 +3962,20 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
       slack.push([
         ...(mentioned ? [row({ type: "app_mention", ...message })] : []),
         row({ type: "message", ...message }),
+      ]);
+      await slack.idle();
+      const sent = parts.t3.calls.filter((call) => call.tool === "t3_thread_send").length;
+      while (runs < sent) parts.t3.finish(`run-${++runs}`, "completed", "Done.");
+      await parts.bridge.idle();
+    },
+    react: async (item, reaction) => {
+      slack.push([
+        row({
+          type: "reaction_added",
+          reaction,
+          item: { type: "message", ...item },
+          event_ts: "1794300700.000100",
+        }),
       ]);
       await slack.idle();
       const sent = parts.t3.calls.filter((call) => call.tool === "t3_thread_send").length;
@@ -4600,4 +4634,25 @@ it("does not repeat a post that differs from the final message only by a local l
     h.posted.map((reply) => reply.text),
     ["See report"],
   );
+});
+
+it("turns a reaction Office relays from Slack into a turn for the thread it was made in", async () => {
+  const s = await slackStartHarness({ root: "1794300400.000100" });
+  try {
+    await s.start({
+      channel: "C0CHAN1",
+      text: "Should I delete it?",
+      replyTo: "1794300407.000100",
+    });
+    await s.react({ channel: "C0CHAN1", ts: "1794300500.000100" }, "+1");
+    const sends = s.t3Got().sends;
+    assert.lengthOf(sends, 1);
+    assert.strictEqual(sends[0]![0], "child-thread");
+    assert.include(
+      sends[0]![1],
+      'reacted +1 (thumbs_up) to your message 1794300500.000100: "Should I delete it?"',
+    );
+  } finally {
+    await s.close();
+  }
 });

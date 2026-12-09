@@ -2211,9 +2211,15 @@ export class Bridge {
    */
   async reacted(reaction: InboundReaction): Promise<void> {
     const binding = this.store.binding(reaction.chatThreadKey);
-    if (binding === undefined) return;
+    if (binding === undefined) {
+      this.log(`${reaction.eventId}: ignored (a reaction in a conversation with no thread).`);
+      return;
+    }
     const platform = this.platform(reaction.chatThreadKey);
-    if (!(await this.isAllowed(platform, reaction.author.userId))) return;
+    if (!(await this.isAllowed(platform, reaction.author.userId))) {
+      this.log(`${reaction.eventId}: ignored (a reaction from someone not allowed).`);
+      return;
+    }
     const who = platform.person(
       reaction.author.userId,
       reaction.author.fullName || reaction.author.userName,
