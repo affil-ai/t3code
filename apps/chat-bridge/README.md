@@ -78,8 +78,17 @@ These apply on every platform unless a section says otherwise.
   no messages above it, or after a bare model switch, the bot asks what to do.
   In a thread already bound to a chat, a bare mention asks the run to act on
   the latest messages.
-- **Replies continue it.** A reply steers the run in flight, or starts a new
-  run if the thread is idle.
+- **Replies continue it.** A plain follow-up in a bound conversation steers the
+  run in flight, or starts a new run when the thread is idle. T3 cannot steer a
+  run that is still idle, preparing, queued or starting (it would make the
+  message a separate run waiting behind the first), so the bridge holds a plain
+  follow-up until the run can take it, for up to 10 minutes, then sends it
+  anyway. While held, the message stays in the durable inbox with reason `"Held
+  until its conversation's run can take it."`, so a restart does not lose it
+  and other conversations are not delayed; follow-ups that arrive meanwhile
+  (up to 20) are combined into one message. Commands (`stop`, `mute`,
+  `unmute`), model switches and answers to an open question are not held, and
+  a typed `stop` from an allowed person releases a held message at once.
 - **Some replies are only context.** In Slack, a reply that mentions another
   bot and one from someone not allowed start no run. Every other message in a
   bound thread reaches the agent as a turn; its instructions tell it to post
@@ -100,26 +109,64 @@ These apply on every platform unless a section says otherwise.
 - **Slack and iMessage are silent by default.** A run's final message stays in
   T3. The agent posts with `chat_post`, naming the post's `kind`: `question`,
   `blocked`, `done` or `answer` (a direct reply to something a person asked).
-  In Slack it acknowledges a request with an :eyes: reaction and the status
-  line, not a message. iMessage shows no status line, so there it doesn't
-  acknowledge. A failed or stopped run still posts a short notice.
+  In Slack it shows progress in the status line and uses at most one :eyes:
+  reaction per request on longer work, not a message. iMessage shows no status
+  line, so there it doesn't acknowledge. A failed or stopped run still posts a
+  short notice.
 - **Anything that reaches Slack is written for Slack.** Every turn whose posts
   or final message can reach a Slack thread is told the Slack style rule: one
   started in Slack, and one started in a chat synced with a Slack thread, such
   as an Office chat. The rule lives in `src/slack/replyStyle.ts`. The bridge
-  doesn't shorten or rewrite what the agent posts.
+  doesn't shorten or rewrite what the agent posts with `chat_post`.
 - **Fallback.** If a Slack or iMessage thread goes idle (no run going, and the
-  subagents and background work T3 tracks settled) with nothing posted since a
-  person's message that asked the agent something, the bridge posts the last
-  run's final message, unless it is empty or `NO_REPLY`. A Slack mention or
-  DM, a one-to-one iMessage, an answer to a relayed question, or a reply right
-  after the bot asked or said it was blocked counts as asking; other messages
-  don't. It fires once per message, across restarts. Work T3 doesn't track,
-  such as CI or a deploy, can make it fire early.
+  subagents and background work T3 tracks settled) with nothing posted to
+  settle a person's request, the bridge posts the final message of the latest
+  completed run a chat message started, joined or continued, unless it is
+  empty, `NO_REPLY`, empty after chat-safe cleaning or identical to text the
+  agent already posted for that request. A Slack mention or DM, a one-to-one
+  iMessage, an answer to a relayed question, or a reply right after the bot
+  asked or said it was blocked counts as asking; other messages don't. A
+  `question`, `blocked` or `done` post settles the request, and an `answer`
+  post settles it when the run does no more than wrap up afterwards. The
+  fallback does not post once the agent has posted to that conversation from a
+  later run (such as delegated work or another thread) after that chat run's
+  final message was written, and it waits while a newer request from the same
+  conversation is being handed to a run (not yet failed). It fires at most
+  once per message, across restarts. Work T3 doesn't track, such as CI or a
+  deploy, can make it fire early.
 - **Linear and Office post the final message.** When a run ends, its final
   message is posted in parts of up to 12,000 characters. A run that ends
   without a final message, or whose whole final message is `NO_REPLY`, posts
   nothing. A failed run posts a short notice.
+- **Posts the bridge sends on its own are made safe for chat.** An agent's T3
+  output can link local files, embed local images or carry `t3-thread://` (or
+  `t3://`) links that chat readers can't open. Before the bridge posts such
+  text itself (a run's final message on Linear or the optional relay channel,
+  the unanswered-request fallback on Slack or iMessage, and text-based relayed
+  questions on platforms without button blocks), any Markdown or Slack
+  angle-bracket link or image pointing to a local file or a T3 thread loses
+  its target and keeps its label (or the filename when unlabeled; bare
+  `t3-thread://` and `t3://` URLs are removed). If nothing remains, nothing is
+  posted. Code spans, fenced code blocks, quoted and indented lines, web
+  addresses (`http://`, `https://`) and bare local paths typed in prose are
+  left as written. `ChatSafeOptions.keepThreadLinks` keeps `t3-thread://` and
+  `t3://` links; the bridge turns it on only for the optional Office relay
+  channel, whose readers use T3 Code, and leaves it off elsewhere. Text the
+  agent posts directly with `chat_post` is not rewritten.
+- **A run that fails before it starts does not strand the conversation.** If
+  workspace preparation fails so T3 marks the thread failed with no run ever
+  started (with its first run still in T3's recent runs), and the thread has
+  only one bound conversation, the bridge posts: "The run failed before it
+  started: its workspace couldn't be prepared. Send your message again and
+  I'll start over in a new thread." (A thread shared by more than one
+  conversation cannot start over and gets the ordinary failed-run notice.)
+  When an allowed person sends the next message that would reach the thread
+  (not a bot, not context-only, not for another bot, not a `mute`, `unmute` or
+  `stop` command, and addressed if the conversation is muted), the bridge
+  checks T3 again; if the thread still never started and still has only that
+  one conversation, the bridge unbinds it, preserves its mute state and starts
+  a new thread on the route the conversation has now, with the chat's earlier
+  messages as context, instead of queueing into the dead thread.
 - **Questions come to the chat.** When the agent asks a question, Slack gets a
   button per option (and Submit for multiple choice), Linear gets its own
   chooser for single choice, and other cases get numbered text. A typed reply
@@ -176,16 +223,30 @@ opening message in a channel or DM and bind its thread) and `linear_start`
 take a thread id and **no chat key**, and stock T3 can't tell the bridge who
 is calling, so every agent on the T3 server can use them. They are off by
 default; leave them off on a T3 server other people's chats run on.
-`slack_start` posts only in a channel listed in `channelProjects`, or as a DM
-to someone allowed to use the bot.
+`slack_start` posts only in a channel listed in `channelProjects`, a
+non-Slack-Connect channel the bot is a member of when `slack.memberChannels` is
+set, or as a DM to someone allowed to use the bot.
 
-To start the conversation under a message that's already in the channel,
-pass `slack_start` that message's `ts` as `replyTo`, such as
-`1794278854.319499` (a permalink's `p1794278854319499` with a dot before the
-last six digits). Use the thread's parent message, not a reply. The bridge
-posts the text as a reply under that message and binds that Slack thread,
-instead of posting a new opening message. `replyTo` needs a channel id (`C…`
-or `G…`); it doesn't work with a DM or a member id.
+`slack_start` takes `threadId`, `channel` (a channel id `C…` or `G…`, or a
+person's member id `U…` or `W…` for a DM), `text` (up to 4,000 characters,
+Markdown), and three optional arguments:
+
+- `replyTo`: the `ts` of an existing message to reply under, such as
+  `1794278854.319499` (a permalink's `p1794278854319499` with a dot before the
+  last six digits). Use the thread's parent message, not a reply. The bridge
+  posts the text as a reply under that message and binds that Slack thread,
+  instead of posting a new opening message. Works with a channel id (`C…`,
+  `G…`) or a person's member id (`U…`, `W…`) to reply inside a thread of the
+  bot's DM with them; refused for a DM channel id (`D…`).
+- `replace`: set `replace: true` (requires `replyTo`) to move a Slack thread
+  that already goes to another T3 thread over to this one. Without it, the tool
+  refuses and tells the caller to pass `replace: true`. A T3 thread that
+  already answers another conversation is still refused.
+- `environmentId`: for a thread on a linked machine that the bridge did not
+  start itself. It must be one of the keys in `machines` in `config.json`; the
+  bridge verifies the thread answers there (and refuses if it already knows the
+  thread elsewhere). Without it, the bridge looks for the thread on its own T3
+  server.
 
 ## Prerequisites
 
@@ -255,11 +316,17 @@ DMs, a Linear team, iMessage) takes a project id and, optionally:
   attachments to a linked machine, so the agent is told each file's name and
   fetches it from the chat.
 
-The bridge checks at start-up that every configured project exists.
+The bridge checks at start-up that every configured project on the T3 server
+itself exists; projects on linked machines are skipped so start-up doesn't wake
+them.
 
 ## Slack
 
-Slack connects over **Socket Mode**, so Slack needs no public URL.
+By default Slack uses `slack.transport: "socket"`, which connects over **Socket
+Mode** using `SLACK_APP_TOKEN` and needs no public URL. Use `socket` for any
+standalone setup. The only other value, `"office-relay"`, is for a deployment
+where a separate app owns the Slack app's Request URLs and relays events to the
+bridge, and requires that app's environment variables.
 
 ### 1. Create the app
 
@@ -287,11 +354,15 @@ only), `app_mention`, `message.channels`, `message.groups`, `message.im`
 add the `reactions:read` scope and subscribe to `reaction_added` and
 `reaction_removed`, then reinstall the app. A reaction an allowed person adds
 in a bound conversation reaches the agent as a message from them would: it
-starts a run when the thread is idle and joins the turn when one is running.
-The agent is told who reacted, with which emoji and on which message, and
-that a thumbs-up or check mark on its question is approval. A reaction that
-is taken back is kept as context for the next turn. The bot's own reactions
-and other bots' are ignored.
+starts a run when the thread is idle, joins the turn when one is running (held
+while a run is still starting, like a plain follow-up), and is sent on its own
+rather than combined with a follow-up message. The agent is told who reacted,
+with which emoji and on which message (quoting up to 400 characters of it), and
+that a thumbs-up or check mark on its question or proposed step is approval. A
+reaction that is taken back, or one added while the conversation is muted or
+the agent is waiting on an open question, is kept as context for the next turn
+instead of being sent right away. Removing and re-adding the same reaction
+counts again. The bot's own reactions and other bots' are ignored.
 
 ### 2. Get the tokens
 
@@ -324,8 +395,9 @@ In `config.json`:
   several entries; the first whose `match` text the message contains (any
   case) wins, and an entry without `match` takes every message. Each entry
   takes `worktreeFrom` and `note` too.
-- `dmProjectId`: where direct messages start their threads. Without it, DMs
-  are ignored. Each top-level DM is its own thread; reply under it to continue.
+- `dmProjectId`: where direct messages start their threads. Without
+  `dmProjectId` (or `dmPool`), DMs are ignored. Each top-level DM is its own
+  thread; reply under it to continue.
 - `dmWorktreeFrom`: start each DM thread in a new worktree from this branch on
   `origin`, like a channel entry's `worktreeFrom`. Without it, DM threads run
   in the project's own checkout.
@@ -351,27 +423,45 @@ starts on the least loaded machine that answers, and its thread stays there:
 
 - A `channelProjects` entry and `slack.memberChannels` take `pool` in place of
   `projectId` and `environmentId`. `dmPool` does the same for direct messages
-  of people without a `dmMachines` entry, in place of `dmEnvironmentId`.
-- For a new chat the bridge asks T3 for each member's load
-  (`t3_environment_read`, and how many threads have a run under way) and takes
-  the one with the least pressure, then the lowest load: the busier of CPU and
-  memory use, plus a share for each running thread and for each chat it started
-  there in the last two minutes. Equal machines take turns. A member that does
-  not answer within eight seconds is skipped; if none answers, the first is
-  tried and the hand-off is retried like any other.
-- Replies in an existing thread never move: the thread's machine is recorded
-  when it starts.
+  of people without a `dmMachines` entry, in place of `dmProjectId` and
+  `dmEnvironmentId`.
+- For a new chat, the bridge queries each member's load (`t3_environment_read`
+  and its count of running threads via `t3_thread_list`, subagents included),
+  skipping any member that does not answer within eight seconds. Among those
+  that answer, it prefers:
+  1. lowest pressure level (no pressure, then moderate pressure, then severe
+     or critical pressure, which also includes under 5 GB of free disk);
+  2. lowest load score: the busier of CPU and memory use (0 to 1), plus 0.1
+     per running thread and 0.15 per chat this bridge started on that machine
+     in the last two minutes;
+  3. least recently started on by this bridge;
+  4. list order in the pool.
+  If no member answers, the first member in the list is tried and the hand-off
+  is retried like any other. Each placement is logged with every member's
+  numbers.
+- Only new chats are placed. Existing conversations stay on the machine their
+  thread started on.
 - Add every member to `machines` too, so `chat_post` can send files from it.
 
 #### Changing routes while it runs
 
-The bridge reads `config.json` again when the file changes (checked every two
-seconds, or at once on `kill -HUP`). It applies `channelProjects`, `pools`,
-`dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
-`machines` and `slack.memberChannels` to new chats without a restart, and logs
-what changed. A file that is not valid changes nothing: the routes already
-loaded stay, and the log says why. Any other setting still needs a restart;
-the log names it. Scheduled-task wakes keep the machine list read at start.
+The bridge re-reads `config.json` without a restart when the file changes or
+is replaced (polled every two seconds, or reloaded at once on `kill -HUP`).
+An invalid or unreadable file is refused: the routes already loaded stay, and
+the log says why. When routing changes, the bridge logs a line starting with
+`Reloaded routing from the config` that lists every changed field.
+
+- **Reloaded without a restart (for new chats):** `channelProjects`, `pools`,
+  `dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
+  `machines` (used by `chat_post` and `slack_start`) and
+  `slack.memberChannels`.
+- **Still need a restart (named in the log when edited):** everything else,
+  including `t3Url`, `t3EnvironmentId`, `toolsPort`, `toolsHost`,
+  `startTools`, `runtimeMode`, `modelSelection`, `formerModelSelections`,
+  `allowedUserIds`, `allowEveryone`, `scheduleWakes` (and its hold limits),
+  other `slack.*` settings (`transport`, `deliverBots`, `adoptOwnThreads`),
+  `linear` and `imessage`. Scheduled-task wakes also keep the `machines` list
+  read at start.
 
 A message whose hand-off to T3 is being retried keeps the machine it was first
 sent to, pooled or not, through route changes and restarts: T3 may have
@@ -635,9 +725,12 @@ Use a key-only SSH login for that Mac user. See
 
 ### Reactions and SIP
 
-Incoming tapbacks from allowed people are kept as context for the thread's
-next turn, such as "Ada reacted love (heart) to message <id>". A reaction never
-starts a run.
+Incoming tapbacks that allowed people add in a bound conversation reach the
+agent as a message from them would: they start a run when the thread is idle,
+join the turn when one is running, and are sent on their own rather than
+combined with a follow-up message. A tapback that is removed, or one added
+while the conversation is muted or the agent is waiting on an open question, is
+kept as context for the next turn instead.
 
 `imsg` can **send** tapbacks, typing indicators and read receipts only through
 Apple's private Messages framework, by injecting a helper into Messages, and
@@ -828,9 +921,9 @@ you don't use:
 | `t3Url`                  | required               | The T3 server's origin.                                                                                                                                                                                                                                                            |
 | `t3EnvironmentId`        | unset                  | Optional. Checks that `t3Url` serves this environment and pins thread and project calls to it.                                                                                                                                                                                     |
 | `toolsPort`              | `3920`                 | Loopback port of the chat-tools MCP server.                                                                                                                                                                                                                                        |
-| `dmMachines`             | none                   | Linked machines kept ready for Slack direct messages, one person each: `[{"environmentId": …, "projectId": …}]`. A person's first direct message takes a free one for good; with none free, theirs go to `dmProjectId`.                                                            |
+| `dmMachines`             | none                   | Linked machines kept ready for Slack direct messages, one person each: `[{"environmentId": …, "projectId": …}]`. A person's first direct message takes a free one for good; with none free, theirs go to `dmProjectId` or `dmPool`.                                                 |
 | `machines`               | none                   | Linked machines that serve their workspace files to the bridge, by environment id: `{"<id>": {"fileUrl": "https://host/__file", "keyFile": "/path/to/key"}}`. With an entry, `chat_post` can send a file from a thread on that machine; without one it can't.                      |
-| `scheduleWakes`          | on with `machines`     | Wake each machine in `machines` when one of its T3 scheduled tasks is due (a sleeping Sprite's timers don't fire), holding it awake at `/__hold/<key>` with the same key until no thread on it has a run under way or queued and no task runs or is overdue. `false` turns it off. |
+| `scheduleWakes`          | on with `machines`     | Wake each machine in `machines` when one of its T3 scheduled tasks is due (a sleeping remote machine's timers don't fire), holding it awake at `/__hold/<key>` with the same key until no thread on it has a run under way or queued and no task runs or is overdue. `false` turns it off. |
 | `scheduleWakeMaxMinutes` | `30`                   | The longest one such wake holds a machine. A task still due after it is logged and not woken for again until its next run time changes.                                                                                                                                            |
 | `scheduleWakeMinSeconds` | `20`                   | The shortest such wake, before the bridge first checks whether anything still runs: T3 starts the due run a few seconds after the machine wakes.                                                                                                                                   |
 | `slack.adoptOwnThreads`  | `false`                | Continue a thread the bot posted in when the bridge has no record of it: a reply there starts a new T3 thread that reads the Slack thread first. For a bridge started without the database of the one it replaces.                                                                 |
@@ -840,13 +933,15 @@ you don't use:
 | `startTools`             | `false`                | Serve `slack_start` and `linear_start`.                                                                                                                                                                                                                                            |
 | `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
 | `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
-| `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmEnvironmentId`.                                                                                                                                                                                                                        |
-| `dmProjectId`            | unset                  | Project for Slack DMs. Unset ignores DMs.                                                                                                                                                                                                                                          |
+| `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                    |
+| `dmProjectId`            | unset                  | Project for Slack DMs. Unset (without `dmPool`) ignores DMs.                                                                                                                                                                                                                     |
+| `dmEnvironmentId`        | unset                  | Linked machine for `dmProjectId`. Unset runs DMs on the T3 server itself.                                                                                                                                                                                                        |
 | `dmWorktreeFrom`         | unset                  | Branch each Slack DM thread's new worktree starts from. Unset runs DMs in the project root.                                                                                                                                                                                        |
 | `allowedUserIds`         | required (may be `[]`) | Slack member ids allowed to use the bot.                                                                                                                                                                                                                                           |
 | `allowEveryone`          | `false`                | Also allow every full member of the Slack workspace.                                                                                                                                                                                                                               |
-| `slack.transport`        | `"socket"`             | Leave as `socket`. `"office-relay"` belongs to the Office relay below.                                                                                                                                                                                                             |
+| `slack.transport`        | `"socket"`             | Use `"socket"` (Socket Mode, needs `SLACK_APP_TOKEN`). `"office-relay"` is only for a deployment where another app owns the Slack app's Request URLs and relays events (needs the relay environment variables below).                                                            |
 | `slack.deliverBots`      | `[]`                   | Other apps' bots, by bot user id (`U…`) or bot id (`B…`), whose replies in bound threads reach the agent.                                                                                                                                                                          |
+| `slack.memberChannels`   | unset                  | Route (`projectId` or `pool`, plus optional `worktreeFrom`, `note`) for every non-Slack-Connect channel the bot is a member of without a `channelProjects` entry; also allows `slack_start` there.                                                                               |
 | `linear.*`               | off                    | See [Linear](#linear). `projectId` is required; `allowEveryone` defaults to `true`.                                                                                                                                                                                                |
 | `imessage.*`             | off                    | See [iMessage](#imessage). `projectId` is required.                                                                                                                                                                                                                                |
 
@@ -888,8 +983,10 @@ note under "Nothing is lost").
 
 ## Limits
 
-- The bridge, T3 and the agents must share a machine: `chat_post` reads files
-  by path, and the tools server listens on loopback.
+- By default, the bridge, T3 and the agents share a machine: `chat_post` reads
+  files by path, and the tools server listens on loopback. To serve agents on
+  linked machines, set `toolsHost` (with `T3_CHAT_BRIDGE_TOOLS_TOKEN`) and
+  `machines`.
 - Slack catch-up after downtime misses a mention inside a thread the bot
   wasn't in, and a first DM from someone the bot has never answered.
 - The T3 login needs renewing every 30 days.
@@ -914,6 +1011,8 @@ pnpm --filter @t3tools/chat-bridge test
 | `src/bin.ts`           | The `start`, `login`, `manifest`, `import-office` and `resend-slack` commands. |
 | `src/config.ts`        | `config.json` parsing and defaults.                                            |
 | `src/bridge.ts`        | The core: chat messages into T3 turns, each run watched, answers back.         |
+| `src/chatSafe.ts`      | Strips local file and thread link targets before bridge-sent posts.            |
+| `src/pool.ts`          | Machine pool load checks and placement for new chats.                          |
 | `src/platform.ts`      | `ChatPlatform`: what the core needs from a platform beyond the Chat SDK.       |
 | `src/chatHost.ts`      | The one Chat SDK `Chat`, with an adapter per platform.                         |
 | `src/slack/`           | Slack: adapter calls, its `ChatPlatform`, resends and the manifest.            |
