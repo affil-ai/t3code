@@ -3,6 +3,7 @@
  * how it reads to the agent, and optional extras. Chat thread keys start with
  * the platform id and a colon (`slack:…`, `imessage:42`).
  */
+import { parseMarkdown } from "chat";
 import type { PlanStep, RunStep } from "./activity.ts";
 import type { EarlierMessage, InboundEvent, SessionState, TurnOutcome } from "./bridge.ts";
 
@@ -90,9 +91,14 @@ export interface OutboundMessage {
  */
 export const QUIET_REPLY = "NO_REPLY";
 
-/** True for a final message that asks to post nothing, allowing stray quotes, backticks or a full stop. */
-export const isQuietReply = (text: string): boolean =>
-  text.trim().replace(/^[`"']+|[`"'.]+$/g, "") === QUIET_REPLY;
+/** Accept a bare trailing marker even after a summary. Quoted examples and code are not directives. */
+export function isQuietReply(text: string): boolean {
+  if (text.trim().replace(/^[`"']+|[`"'.]+$/g, "") === QUIET_REPLY) return true;
+  const final = text.trimEnd();
+  if (!final.endsWith(`\n${QUIET_REPLY}`)) return false;
+  const last = parseMarkdown(final).children.at(-1);
+  return last?.type === "paragraph" && last.children.at(-1)?.type === "text";
+}
 
 /**
  * The idle fallback in a `silentByDefault` conversation, told to the agent so a

@@ -2452,10 +2452,13 @@ it("posts nothing for a run that answers NO_REPLY, and tells every chat how to",
   assert.lengthOf(posted, 0);
   // The platform still hears the run ended, so a Linear session can stop showing work.
   assert.deepStrictEqual(quieted, ["slack:C1:100.1"]);
-  // Only a final message that is the marker alone stays quiet.
   assert.isTrue(isQuietReply("NO_REPLY"));
   assert.isFalse(isQuietReply("NO_REPLY was wrong earlier; here are the logs."));
   assert.isFalse(isQuietReply("No reply needed"));
+  assert.isFalse(isQuietReply("For example:\n\n```text\nNO_REPLY"));
+  assert.isFalse(isQuietReply("For example:\n\n    NO_REPLY"));
+  assert.isFalse(isQuietReply("The literal is:\n\n`NO_REPLY`"));
+  assert.isFalse(isQuietReply("The log said:\n\n> NO_REPLY"));
   // Slack's fallback posts the final message, so its agents are told the marker too.
   assert.include(slackFirstTurnNote("key"), QUIET_REPLY);
 });
@@ -2579,7 +2582,7 @@ it("never posts as a fallback the final message of a run that no chat message st
 });
 
 it("posts nothing as a fallback when the final message is NO_REPLY or empty", async () => {
-  for (const final of ["NO_REPLY", "", undefined]) {
+  for (const final of ["NO_REPLY", "PR is open and I'm watching it.\n\nNO_REPLY", "", undefined]) {
     const { t3, bridge, posted } = harness(undefined, SILENT);
     await bridge.receive(event("100.1"));
     t3.finish("run-1", "completed", final);
