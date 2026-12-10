@@ -28,6 +28,7 @@ import {
 } from "./text.ts";
 
 export { splitMarkdown };
+import { slackPosts, type SlackPost } from "./tables.ts";
 import type { InboundFile } from "../threads.ts";
 import { relayedWebhookVerifier } from "./relay.ts";
 
@@ -872,17 +873,29 @@ export function createSlackHost(options: SlackChatHostOptions): {
     return {
       post: async (message) => {
         const files = message.files ?? [];
-        const parts = splitMarkdown(message.text);
-        // Every part but the last goes alone; the last carries the files, if any.
-        const last = parts.pop() ?? "";
-        for (const part of parts) await chat.thread(message.chatThreadKey).post({ markdown: part });
-        if (files.length === 0) {
-          if (last !== "") await chat.thread(message.chatThreadKey).post({ markdown: last });
-          return;
-        }
+        const { channel, threadTs } = slack.decodeThreadId(message.chatThreadKey);
+        const send = async (post: SlackPost) => {
+          if ("markdown" in post) {
+            if (post.markdown !== "")
+              await chat.thread(message.chatThreadKey).post({ markdown: post.markdown });
+            return;
+          }
+          await slack.webClient.chat.postMessage({
+            channel,
+            ...(threadTs ? { thread_ts: threadTs } : {}),
+            text: mrkdwn.toResponseUrlText({ markdown: post.fallback }),
+            blocks: post.blocks as never,
+          });
+        };
+        const posts = slackPosts(message.text);
+        // With files, a last post in markdown goes on the upload as its comment; blocks can't.
+        const final = posts.at(-1);
+        const last = files.length > 0 && final && "markdown" in final ? final.markdown : "";
+        if (last !== "") posts.pop();
+        for (const post of posts) await send(post);
+        if (files.length === 0) return;
         // The SDK uploads files and posts the text as two messages. Slack's
         // `initial_comment` puts the text on the file message itself, in mrkdwn.
-        const { channel, threadTs } = slack.decodeThreadId(message.chatThreadKey);
         const comment = last.trim() === "" ? "" : mrkdwn.toResponseUrlText({ markdown: last });
         const uploaded = (await slack.webClient.files.uploadV2({
           channel_id: channel,

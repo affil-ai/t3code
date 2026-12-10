@@ -246,6 +246,7 @@ it("finds the uploaded files and waits until Slack shows them in the thread", as
 async function hostOn(
   handlers: Parameters<typeof fakeSlackApi>[0],
   transport: SlackTransport = { kind: "socket", appToken: "xapp-test" },
+  chat = {} as Chat,
 ) {
   const api = await fakeSlackApi(handlers);
   const logs: Array<string> = [];
@@ -258,7 +259,7 @@ async function hostOn(
     onEvent: async () => ({ type: "pending" }),
     log: (level, line) => void logs.push(`${level}: ${line}`),
   });
-  return { api, logs, host: parts.connect({} as Chat) };
+  return { api, logs, host: parts.connect(chat) };
 }
 
 const USERS = {
@@ -267,6 +268,94 @@ const USERS = {
     user: { id: args.user, name: "ada", real_name: "Ada" },
   }),
 };
+
+/** A `Chat` that records what the SDK would post as markdown. */
+function recordingChat() {
+  const posted: Array<{ readonly key: string; readonly markdown: string }> = [];
+  const chat = {
+    thread: (key: string) => ({
+      post: async (message: { markdown: string }) =>
+        void posted.push({ key, markdown: message.markdown }),
+    }),
+  } as unknown as Chat;
+  return { chat, posted };
+}
+
+it("posts a reply with a table as Slack blocks, and one without as markdown, files last", async () => {
+  const { chat, posted } = recordingChat();
+  let apiUrl = "";
+  const { api, host } = await hostOn(
+    {
+      "chat.postMessage": () => ({ ok: true, channel: "C1", ts: "300.1" }),
+      "files.getUploadURLExternal": () => ({
+        ok: true,
+        upload_url: `${apiUrl}upload`,
+        file_id: "F1",
+      }),
+      upload: () => ({ ok: true }),
+      "files.completeUploadExternal": () => ({ ok: true, files: [{ id: "F1" }] }),
+      "files.info": () => ({
+        ok: true,
+        file: { id: "F1", shares: { public: { C1: [{ ts: "300.2", thread_ts: "100.1" }] } } },
+      }),
+    },
+    undefined,
+    chat,
+  );
+  apiUrl = api.apiUrl;
+  try {
+    await host.post({ chatThreadKey: "slack:C1:100.1", text: "No *table* here." });
+    assert.deepStrictEqual(posted, [{ key: "slack:C1:100.1", markdown: "No *table* here." }]);
+    assert.isEmpty(api.calls);
+
+    await host.post({
+      chatThreadKey: "slack:C1:100.1",
+      text: "Results:\n\n| check | state |\n|---|---|\n| lint | **pass** |",
+      files: [{ filename: "log.txt", data: Buffer.from("ok") }],
+    });
+    assert.lengthOf(posted, 1);
+    const [message, ...rest] = api.calls;
+    assert.strictEqual(message!.method, "chat.postMessage");
+    assert.strictEqual(message!.args.channel, "C1");
+    assert.strictEqual(message!.args.thread_ts, "100.1");
+    const blocks = JSON.parse(message!.args.blocks!) as Array<Record<string, unknown>>;
+    assert.deepStrictEqual(
+      blocks.map((block) => block.type),
+      ["markdown", "table"],
+    );
+    assert.deepStrictEqual(blocks[1]!.column_settings, [
+      { is_wrapped: true },
+      { is_wrapped: true },
+    ]);
+    assert.include(message!.args.text, "Results:");
+    assert.include(message!.args.text, "lint");
+    // The table took the text, so the files go after it without a comment.
+    const complete = rest.find((call) => call.method === "files.completeUploadExternal");
+    assert.ok(complete);
+    assert.isUndefined(complete.args.initial_comment);
+    assert.strictEqual(complete.args.thread_ts, "100.1");
+
+    // Without a table, the text still rides on the upload as its comment.
+    api.calls.length = 0;
+    await host.post({
+      chatThreadKey: "slack:C1:100.1",
+      text: "Here is *the log*.",
+      files: [{ filename: "log.txt", data: Buffer.from("ok") }],
+    });
+    assert.lengthOf(posted, 1);
+    assert.notInclude(
+      api.calls.map((call) => call.method),
+      "chat.postMessage",
+    );
+    assert.strictEqual(
+      api.calls.find((call) => call.method === "files.completeUploadExternal")!.args
+        .initial_comment,
+      "Here is _the log_.",
+    );
+  } finally {
+    await api.close();
+  }
+});
 
 it("skips a thread Slack can't read during catch-up, and still reads the rest", async () => {
   const { api, logs, host } = await hostOn({
