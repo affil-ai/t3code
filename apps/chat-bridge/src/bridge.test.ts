@@ -272,7 +272,15 @@ function fakeT3() {
             }
             return { threadId: args.threadId, modelSelection };
           case "t3_thread_update":
+            return { threadId: args.threadId };
           case "t3_thread_interrupt":
+            activity.push({
+              itemId: `interrupt-${runs}`,
+              type: "run_interrupt_result",
+              runId: `run-${runs}`,
+              status: "interrupted",
+              text: `Stopped by an agent: ${args.reason}`,
+            });
             return { threadId: args.threadId };
           case "t3_pending_request":
             if (args.action === "list") return { requestIds: [...questions.keys()] };
@@ -1901,7 +1909,7 @@ it("makes a short, readable title from a request", () => {
 });
 
 it("interrupts the T3 thread when an allowed user presses stop", async () => {
-  const { t3, bridge } = harness();
+  const { t3, bridge, posted, store } = harness(undefined, { slack: { silentByDefault: true } });
   await bridge.receive(event("100.1"));
   assert.isFalse(await bridge.stopRequested("slack:C1:100.1", "U9"));
   assert.isFalse(await bridge.stopRequested("slack:C1:999.1", "U1"));
@@ -1911,6 +1919,8 @@ it("interrupts the T3 thread when an allowed user presses stop", async () => {
   assert.strictEqual(interrupts[0]?.args.threadId, THREAD);
   t3.finish("run-1", "interrupted");
   await bridge.idle();
+  assert.isEmpty(posted);
+  assert.isEmpty(store.pendingReplies());
 });
 
 it("stops the run when an allowed user says stop", async () => {
@@ -1931,7 +1941,7 @@ it("stops the run when an allowed user says stop", async () => {
   );
   assert.deepStrictEqual(
     posted.map((reply) => reply.text),
-    ["The run was stopped.", "Nothing is running here."],
+    ["Nothing is running here."],
   );
 });
 

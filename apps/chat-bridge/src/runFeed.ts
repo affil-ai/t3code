@@ -38,6 +38,8 @@ export class RunFeed {
   askingPermission = false;
   /** The newest position read. */
   lastPosition = -1;
+  /** T3 confirms who stopped the run; a failed stop request is not a confirmation. */
+  explicitlyStoppedRun: string | undefined;
   /** Ids of the steps already handed out, so a re-read item isn't listed twice. */
   private readonly listed = new Set<string>();
   /** Steps that finished since `takeSteps` was last called. */
@@ -64,6 +66,12 @@ export class RunFeed {
     for (const item of read.items) {
       this.lastPosition = Math.max(this.lastPosition, item.position);
       if (item.runId === null || !this.runIds.has(item.runId)) continue;
+      if (
+        item.type === "run_interrupt_result" &&
+        (item.text === "Stopped by user" ||
+          /^Stopped by an agent: Stopped from chat by [^\n]+\.$/.test(item.text ?? ""))
+      )
+        this.explicitlyStoppedRun = item.runId;
       const plan = planOf(item);
       if (plan !== undefined && JSON.stringify(plan) !== this.planShown) this.plan = plan;
       if (isOpen(item.status)) {

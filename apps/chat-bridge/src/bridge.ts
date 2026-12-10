@@ -1957,7 +1957,6 @@ export class Bridge {
         binding.threadId,
         `Stopped from chat by ${event.author.userId}.`,
       );
-      // The run's end posts "The run was stopped.", so the command posts nothing itself.
       this.log(`Stopped ${binding.threadId} from ${binding.chatThreadKey}.`);
       return { type: "stopped", threadId: binding.threadId };
     }
@@ -3157,7 +3156,12 @@ export class Bridge {
       this.runOutcome(reply.chatThreadKey, waited.status);
       await this.afterEarlierAnswer(before);
       try {
-        await this.answer(reply, waited.runId, waited.status);
+        await this.answer(
+          reply,
+          waited.runId,
+          waited.status,
+          feed.explicitlyStoppedRun === waited.runId,
+        );
         this.followDelegatedWork({ ...reply, runId: waited.runId });
         return;
       } catch (error) {
@@ -3182,7 +3186,12 @@ export class Bridge {
    * chose to stay quiet; on a `silentByDefault` platform every completed run does, and the
    * agent posts with `chat_post`.
    */
-  private async answer(reply: OwedReply, finalRunId: string, status: RunStatus): Promise<void> {
+  private async answer(
+    reply: OwedReply,
+    finalRunId: string,
+    status: RunStatus,
+    explicitlyStopped: boolean,
+  ): Promise<void> {
     if (!this.store.claimReply(reply)) return;
     const delivered = () => {
       this.store.deliveredReply(reply.runId, reply.chatThreadKey);
@@ -3194,6 +3203,14 @@ export class Bridge {
       return;
     }
     try {
+      if (explicitlyStopped && (status === "cancelled" || status === "interrupted")) {
+        // Settle the answer like the old notice did, so idle fallback doesn't post it later.
+        this.store.transaction(() => {
+          this.postedTo(reply.chatThreadKey);
+          delivered();
+        });
+        return;
+      }
       const silent = this.platform(reply.chatThreadKey).silentByDefault === true;
       // The fallback posts the final message of the latest run a chat message started, joined
       // or continued, if the thread goes idle unanswered; never one another thread started.
