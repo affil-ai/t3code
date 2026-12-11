@@ -131,6 +131,7 @@ export function createOfficeChannel(options: {
         instructions: request.instructions,
         ...chatModel(request),
         ...(request.mirror === false ? { mirror: false } : {}),
+        slackMirrorText: request.slack?.mirrorText,
         historyNote:
           request.history || seed
             ? historyNote(

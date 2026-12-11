@@ -140,6 +140,7 @@ export interface InboundEvent {
   readonly historyNote?: string | undefined;
   /** `false` keeps the message out of linked conversations; the agent still gets it. */
   readonly mirror?: boolean | undefined;
+  readonly slackMirrorText?: string | undefined;
   /** A reaction someone added, handed over as a message; `text` says who, what and on which message. */
   readonly reaction?: boolean | undefined;
 }
@@ -1472,11 +1473,14 @@ export class Bridge {
               : [],
           ),
         );
-        await this.platform(key).post({
+        const destination = this.platform(key);
+        const text =
+          destination.id === "slack" ? (event.slackMirrorText ?? event.text) : event.text;
+        await destination.post({
           eventId: identity,
           chatThreadKey: key,
           kind: "update",
-          text: `${event.author.fullName || event.author.userName} (in ${source.name}): ${event.text}`,
+          text: `${event.author.fullName || event.author.userName} (in ${source.name}): ${text}`,
           ...(files.length ? { files } : {}),
         });
         this.store.setMeta(identity, "1");

@@ -44,7 +44,7 @@ export interface PreparedRequest {
   instructions: string;
   firstTurn: boolean;
   history?: OfficeHistory;
-  slack?: { channelId: string; chatThreadKey?: string; rootText?: string };
+  slack?: { channelId: string; chatThreadKey?: string; rootText?: string; mirrorText?: string };
   sync?: boolean;
   /** `false`: the agent gets the message, but linked conversations don't, as a support email the Slack root already shows. */
   mirror?: boolean;
