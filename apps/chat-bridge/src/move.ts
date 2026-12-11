@@ -37,14 +37,32 @@ export interface MoveCounts {
 
 /**
  * Replaces Slack and Office bindings with seeds, and drops what the old threads still owed.
- * Run it on a stopped bridge. With `dryRun` it only counts.
+ * Run it on a stopped bridge. With `dryRun` it only counts. With `environmentId` it moves only
+ * the conversations on that machine.
  */
-export function moveBindings(db: NodeSqlite.DatabaseSync, dryRun: boolean): MoveCounts {
+export function moveBindings(
+  db: NodeSqlite.DatabaseSync,
+  dryRun: boolean,
+  environmentId?: string,
+): MoveCounts {
   ensureMoveSchema(db);
   const counts: MoveCounts = { conversations: 0, seeds: 0, withOfficeChat: 0, skipped: 0 };
-  const rows = db
-    .prepare("SELECT chat_thread_key AS key, channel_id AS channel, thread_id AS thread FROM binding")
-    .all() as Array<{ key: string; channel: string; thread: string }>;
+  // With an environment, only the conversations whose thread lives on that machine move: the
+  // way to retire one machine while the bridge keeps its other threads.
+  const rows = (
+    environmentId === undefined
+      ? db
+          .prepare(
+            "SELECT chat_thread_key AS key, channel_id AS channel, thread_id AS thread FROM binding",
+          )
+          .all()
+      : db
+          .prepare(
+            `SELECT chat_thread_key AS key, channel_id AS channel, thread_id AS thread FROM binding
+             WHERE thread_id IN (SELECT thread_id FROM thread_environment WHERE environment_id = ?)`,
+          )
+          .all(environmentId)
+  ) as Array<{ key: string; channel: string; thread: string }>;
   const byThread = new Map<string, Array<{ key: string; channel: string }>>();
   for (const row of rows) {
     byThread.set(row.thread, [...(byThread.get(row.thread) ?? []), row]);

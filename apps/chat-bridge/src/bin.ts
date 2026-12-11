@@ -814,7 +814,7 @@ function stoppedStore(what: string): { db: ReturnType<typeof openDatabase>; stor
 function runMoveBindings(): void {
   const { db } = stoppedStore("move-bindings");
   try {
-    const counts = moveBindings(db, values["dry-run"] === true);
+    const counts = moveBindings(db, values["dry-run"] === true, values["from-environment"]);
     print(
       `${values["dry-run"] ? "Would move" : "Moved"} ${counts.conversations} conversation(s) (${counts.seeds} chat thread(s), ${counts.withOfficeChat} with an Office chat); left ${counts.skipped} on other platforms.`,
     );
@@ -895,7 +895,7 @@ async function main(): Promise<void> {
     return;
   }
   print(
-    "Usage: t3-chat-bridge <start | login | manifest | import-office [--dry-run] | move-bindings [--dry-run] | save-old-threads [--from-environment ID] | import-moved <old bridge.db> [--dry-run] | resend-slack <channel> <ts>>. See apps/chat-bridge/README.md.",
+    "Usage: t3-chat-bridge <start | login | manifest | import-office [--dry-run] | move-bindings [--dry-run] [--from-environment ID] | save-old-threads [--from-environment ID] | import-moved <old bridge.db> [--dry-run] | resend-slack <channel> <ts>>. See apps/chat-bridge/README.md.",
   );
   process.exitCode = command === undefined ? 0 : 1;
 }

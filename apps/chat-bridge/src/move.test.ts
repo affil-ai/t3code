@@ -97,3 +97,17 @@ it("imports another bridge's seeds, leaving conversations that already continue 
   assert.match(movedHistoryNote(live, store.seed("slack:C1:100.000100")!), /done/);
   NodeFS.rmSync(dir, { recursive: true });
 });
+
+it("moveBindings with an environment moves only that machine's conversations", () => {
+  const { db, store } = seeded();
+  db.prepare("INSERT INTO thread_environment (thread_id, environment_id) VALUES (?, ?)").run(
+    "t-slack",
+    "env-old",
+  );
+  const counts = moveBindings(db, false, "env-old");
+  assert.strictEqual(counts.conversations, 1);
+  assert.strictEqual(store.binding("slack:C1:100.000100"), undefined);
+  assert.strictEqual(store.seed("slack:C1:100.000100")!.oldThreadId, "t-slack");
+  // The Office conversation is on another machine and keeps its thread.
+  assert.notStrictEqual(store.binding("slack:C2:200.000200"), undefined);
+});
