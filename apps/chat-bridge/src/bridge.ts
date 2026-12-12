@@ -1748,12 +1748,28 @@ export class Bridge {
       return { type: "ignored", reason: "unbound_thread" };
     if (seed && event.forAnotherBot === true) return { type: "ignored", reason: "unbound_thread" };
 
+    // Office prepares the Slack link before the first launch. Keep the Office
+    // conversation and its instructions, but let its Slack channel own placement.
+    const linkedSlack =
+      platform.id === "office"
+        ? this.links(event.chatThreadKey)?.conversations.find((c) =>
+            c.chatThreadKey.startsWith("slack:"),
+          )
+        : undefined;
+    const linkedRoute =
+      linkedSlack &&
+      routeFor(
+        this.platform(linkedSlack.chatThreadKey).channelRoutes ?? [],
+        linkedSlack.channelId,
+        event.text,
+      );
     const routes = platform.channelRoutes ?? [];
     // A channel with its own routes keeps them; `memberRoute` only serves the rest.
     // A retry of a launch that may have reached T3 goes where the first try went.
     const pinned = this.savedLaunchRoute(event.eventId);
     const resolved: ThreadRoute | undefined =
       pinned ??
+      (linkedRoute?.routeOffice ? linkedRoute : undefined) ??
       (event.direct
         ? this.directRoute(platform, event.author.userId)
         : routes.some((entry) => entry.channelId === event.channelId)

@@ -2176,3 +2176,28 @@ it("runs a Slack turn on the thread's model when Office can't say the chat's", a
     "Office chat chat-9's model couldn't be read; this turn keeps the thread's model.",
   );
 });
+
+it.each([true, false])(
+  "routes new Office cases through an opted-in Slack channel (%s)",
+  async (routeOffice) => {
+    const slack: ChatPlatform = {
+      ...slackPlatformForSeeds(),
+      channelRoutes: [
+        { channelId: "C1", projectId: "shared", environmentId: "sprite", routeOffice },
+      ],
+      startConversation: async () => "slack:C1:1.1",
+    };
+    await using h = await harness({ slack });
+    await h.send(
+      request({ sync: true, mirror: false, slack: { channelId: "C1", rootText: "New case" } }),
+    );
+    const launches = h.t3.calls.filter((c) => c.tool === "t3_thread_launch");
+    assert.lengthOf(launches, 1);
+    const project = routeOffice ? "shared" : "project-1";
+    assert.equal(launches[0]!.args.projectId, project);
+    assert.equal(h.store.binding("office:chat-1")?.projectId, project);
+    assert.equal(h.store.binding("slack:C1:1.1")?.projectId, project);
+    h.t3.finish("run-1", "Done.");
+    await h.bridge.idle();
+  },
+);

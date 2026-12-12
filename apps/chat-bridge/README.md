@@ -394,7 +394,9 @@ In `config.json`:
   in. A channel id is in the channel's **About** panel. A channel can have
   several entries; the first whose `match` text the message contains (any
   case) wins, and an entry without `match` takes every message. Each entry
-  takes `worktreeFrom` and `note` too.
+  takes `worktreeFrom` and `note` too. Set `routeOffice: true` to use the same
+  route when Office starts a chat linked to this Slack channel. Existing
+  conversations and retries stay on their original machines.
 - `dmProjectId`: where direct messages start their threads. Without
   `dmProjectId` (or `dmPool`), DMs are ignored. Each top-level DM is its own
   thread; reply under it to continue.

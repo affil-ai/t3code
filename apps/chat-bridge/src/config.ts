@@ -256,11 +256,14 @@ function parseRoute(entry: unknown, pools: Pools = {}): ChannelRoute {
   )
     return fail("Each channelProjects entry needs channelId and projectId (or pool).");
   const match = optionalText(entry, "match");
+  if (entry.routeOffice !== undefined && typeof entry.routeOffice !== "boolean")
+    return fail("routeOffice must be boolean.");
   const worktreeFrom = optionalText(entry, "worktreeFrom");
   const note = optionalText(entry, "note");
   return {
     channelId: entry.channelId,
     ...routeTarget(entry, pools, `channelProjects ${entry.channelId}`),
+    ...(entry.routeOffice === true ? { routeOffice: true } : {}),
     ...(match === undefined ? {} : { match }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(note === undefined ? {} : { note }),

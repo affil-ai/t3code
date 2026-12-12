@@ -277,3 +277,15 @@ it("applies a changed config's routing in place and keeps the old one when the f
   );
   NodeFS.rmSync(dir, { recursive: true });
 });
+
+it("allows Slack channels to opt into routing Office starts", () => {
+  const parse = (routeOffice: unknown) =>
+    parseConfig({
+      t3Url: "http://localhost",
+      allowedUserIds: [],
+      channelProjects: [{ channelId: "C1", projectId: "shared", routeOffice }],
+    });
+  assert.isTrue(parse(true).channelProjects[0]?.routeOffice);
+  assert.isUndefined(parse(false).channelProjects[0]?.routeOffice);
+  assert.throws(() => parse("true"), /routeOffice/);
+});
