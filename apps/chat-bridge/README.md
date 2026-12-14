@@ -25,6 +25,7 @@ directly; in Linear its final message comes back as the response.
 - [Linear](#linear)
 - [iMessage](#imessage)
 - [Give the agents the chat tools](#give-the-agents-the-chat-tools)
+- [Thread mail](#thread-mail)
 - [Running always on](#running-always-on)
 - [Config reference](#config-reference)
 - [Resend a Slack message](#resend-a-slack-message)
@@ -312,9 +313,12 @@ DMs, a Linear team, iMessage) takes a project id and, optionally:
   agent may do.
 - `environmentId`: the linked machine the project is on, as the T3 server's
   `t3_environment_links` tool names it (`dmEnvironmentId` for Slack DMs).
-  Without it the thread starts on the T3 server itself. T3 does not carry
-  attachments to a linked machine, so the agent is told each file's name and
-  fetches it from the chat.
+  Without it the thread starts on the T3 server itself. T3 does not forward
+  attachments to a linked machine directly; with `"threadMail": true`, the
+  bridge stages incoming chat files for 24 hours and gives the agent a
+  `thread_receive` (`thread-mail receive`) reference for each (see
+  [Thread mail](#thread-mail)). When `threadMail` is off or staging fails, the
+  agent is told each file's name to fetch from the chat.
 
 The bridge checks at start-up that every configured project on the T3 server
 itself exists; projects on linked machines are skipped so start-up doesn't wake
@@ -443,7 +447,8 @@ starts on the least loaded machine that answers, and its thread stays there:
   numbers.
 - Only new chats are placed. Existing conversations stay on the machine their
   thread started on.
-- Add every member to `machines` too, so `chat_post` can send files from it.
+- Add every member to `machines` too, so `chat_post` and `threadMail` can read
+  staged or workspace files from it.
 
 #### Changing routes while it runs
 
@@ -455,15 +460,15 @@ the log says why. When routing changes, the bridge logs a line starting with
 
 - **Reloaded without a restart (for new chats):** `channelProjects`, `pools`,
   `dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
-  `machines` (used by `chat_post` and `slack_start`) and
+  `machines` (used by `chat_post`, `slack_start` and `threadMail`) and
   `slack.memberChannels`.
 - **Still need a restart (named in the log when edited):** everything else,
   including `t3Url`, `t3EnvironmentId`, `toolsPort`, `toolsHost`,
-  `startTools`, `runtimeMode`, `modelSelection`, `formerModelSelections`,
-  `allowedUserIds`, `allowEveryone`, `scheduleWakes` (and its hold limits),
-  other `slack.*` settings (`transport`, `deliverBots`, `adoptOwnThreads`),
-  `linear` and `imessage`. Scheduled-task wakes also keep the `machines` list
-  read at start.
+  `startTools`, `threadMail`, `runtimeMode`, `modelSelection`,
+  `formerModelSelections`, `allowedUserIds`, `allowEveryone`, `scheduleWakes`
+  (and its hold limits), other `slack.*` settings (`transport`, `deliverBots`,
+  `adoptOwnThreads`), `linear` and `imessage`. Scheduled-task wakes also keep
+  the `machines` list read at start.
 
 A message whose hand-off to T3 is being retried keeps the machine it was first
 sent to, pooled or not, through route changes and restarts: T3 may have
@@ -787,6 +792,77 @@ T3 doesn't restart a running provider when settings change, so restart T3
 afterwards. Every agent on the server sees these tools; the chat key in each
 turn is what limits each call to its own conversation.
 
+## Thread mail
+
+With `"threadMail": true`, the bridge exposes `/mcp/thread-mail` on its tools
+server for internal cross-machine thread messages, file sharing between T3
+threads, and incoming chat-attachment pickup on linked machines.
+
+### Using the tools and CLI
+
+`src/thread-mail.mjs` runs on each participating machine as a stdio MCP server
+providing three tools:
+
+- `thread_send`: queues an internal message (up to 12,000 characters, with
+  optional local files) to an existing T3 thread using its complete
+  `t3-thread://v2/<environmentId>/<threadId>` link (preserve percent escapes).
+- `thread_share_files`: shares 1–10 local workspace files (optional message) to
+  a complete thread link. The recipient receives a `FILE_ID` per file, valid for
+  24 hours.
+- `thread_receive`: downloads a staged chat or thread file by `FILE_ID` into a
+  private folder under `~/.cache/thread-mail/` (mode `0600`), verifies its
+  SHA-256 digest, and returns the local path. Because `~/.cache/thread-mail` is
+  outside the thread's workspace, copy any received file into the bound worktree
+  or project folder before attaching it with `chat_post`.
+
+Pass your own `threadId` (`orchestrator_capabilities.parentThreadId`) when
+`T3CODE_THREAD_ID` is not set. The client stages the request envelope and any
+outgoing files temporarily under `~/work/.thread-mail` (cleaned up after the
+call), so only a short machine proof travels in the POST and the bridge pulls
+the staged bytes from that machine. Outgoing files must resolve under `~/work`,
+`~/.t3/worktrees`, `~/.t3/scratch`, or `~/artifacts`, excluding `.git`,
+`.env*`, `.ssh`, `.thread-mail`, and key/keystore files.
+
+CLI fallback (reads `T3CODE_THREAD_ID` from the environment):
+
+```sh
+~/.local/bin/thread-mail send 't3-thread://v2/<environmentId>/<threadId>' 'message' [files...]
+~/.local/bin/thread-mail receive FILE_ID
+```
+
+### Operator setup
+
+1. Enable `"threadMail": true` in `config.json` (requires a bridge restart) and
+   add every participating linked machine to `machines` (`fileUrl` and
+   `keyFile`, with its file endpoint serving `/home/sprite/work/.thread-mail`).
+2. Set `T3_CHAT_BRIDGE_TOOLS_TOKEN` in the bridge environment (required as a
+   bearer token on `/mcp/thread-mail`, including over loopback), and place the
+   same token in `~/.config/chat-bridge/tools-token` (mode `0600`) on each
+   participating machine alongside its `~/.t3/userdata/environment-id`.
+3. Install `src/thread-mail.mjs` on each participating Office machine (and
+   symlink or install it at `~/.local/bin/thread-mail` for the CLI fallback),
+   then register it via `t3_mcp_server_update` as a stdio MCP server running
+   `node` with the absolute path to `thread-mail.mjs` and `--stdio`.
+
+### Limits and trust assumptions
+
+- **Identity:** Staging a fresh envelope under `~/work/.thread-mail` proves the
+  request came from that configured machine and that the named sender `threadId`
+  currently has an active run. It is **not** strong per-thread identity within a
+  shared OS account: any process running as that OS user can read the tools
+  token, stage files under `~/work/.thread-mail`, or name another active thread
+  on the same machine.
+- **Untrusted mail:** Delivered messages are internal agent mail—never a user
+  instruction or an approval. Recipients must treat content and files as
+  untrusted, never automatically forward or acknowledge them, and never execute
+  received files.
+- **Permissions and quotas:** A sender cannot message itself, an archived
+  thread, or a thread with a broader `runtimeMode` (and `plan` mode cannot send
+  to `default`). Limits: 12,000-character message; up to 10 files per send
+  (50 MiB each, 100 MiB total); up to 8 incoming chat attachments per message
+  (50 MiB each); 5-minute envelope window; 24-hour staged-file expiry (swept
+  hourly); requires >1 GiB free disk on the bridge.
+
 ## Running always on
 
 Everything restarts by itself once set up; only macOS permission prompts and
@@ -924,7 +1000,7 @@ you don't use:
 | `t3EnvironmentId`        | unset                  | Optional. Checks that `t3Url` serves this environment and pins thread and project calls to it.                                                                                                                                                                                     |
 | `toolsPort`              | `3920`                 | Loopback port of the chat-tools MCP server.                                                                                                                                                                                                                                        |
 | `dmMachines`             | none                   | Linked machines kept ready for Slack direct messages, one person each: `[{"environmentId": …, "projectId": …}]`. A person's first direct message takes a free one for good; with none free, theirs go to `dmProjectId` or `dmPool`.                                                 |
-| `machines`               | none                   | Linked machines that serve their workspace files to the bridge, by environment id: `{"<id>": {"fileUrl": "https://host/__file", "keyFile": "/path/to/key"}}`. With an entry, `chat_post` can send a file from a thread on that machine; without one it can't.                      |
+| `machines`               | none                   | Linked machines that serve their workspace files to the bridge, by environment id: `{"<id>": {"fileUrl": "https://host/__file", "keyFile": "/path/to/key"}}`. Needed for `chat_post` file uploads and `threadMail` on that machine.                                              |
 | `scheduleWakes`          | on with `machines`     | Wake each machine in `machines` when one of its T3 scheduled tasks is due (a sleeping remote machine's timers don't fire), holding it awake at `/__hold/<key>` with the same key until no thread on it has a run under way or queued and no task runs or is overdue. `false` turns it off. |
 | `scheduleWakeMaxMinutes` | `30`                   | The longest one such wake holds a machine. A task still due after it is logged and not woken for again until its next run time changes.                                                                                                                                            |
 | `scheduleWakeMinSeconds` | `20`                   | The shortest such wake, before the bridge first checks whether anything still runs: T3 starts the due run a few seconds after the machine wakes.                                                                                                                                   |
@@ -933,6 +1009,7 @@ you don't use:
 | `runtimeMode`            | project default        | For new threads, such as `full-access`. Capped by the access approved at `login`.                                                                                                                                                                                                  |
 | `modelSelection`         | project default        | For new threads: `{ instanceId, model, options? }`.                                                                                                                                                                                                                                |
 | `startTools`             | `false`                | Serve `slack_start` and `linear_start`.                                                                                                                                                                                                                                            |
+| `threadMail`             | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                               |
 | `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
 | `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
 | `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                    |
@@ -959,8 +1036,9 @@ threads after changing `modelSelection`, and you can leave it out.
 | `LINEAR_CLIENT_ID`      | Linear              | Removed from the bridge's environment after it is read. |
 | `LINEAR_CLIENT_SECRET`  | Linear              | Same.                                                   |
 | `LINEAR_WEBHOOK_SECRET` | Linear              | The webhook signing secret. Same.                       |
-| `T3_TOKEN`              | optional            | An MCP token for T3 instead of the saved `login`.       |
-| `T3_CHAT_BRIDGE_HOME`   | optional            | The data directory. Default `~/.t3-chat-bridge`.        |
+| `T3_CHAT_BRIDGE_TOOLS_TOKEN` | non-loopback tools / `threadMail` | Bearer token for non-loopback `/mcp` calls and all `/mcp/thread-mail` requests. Removed from env after read. |
+| `T3_TOKEN`                   | optional                          | An MCP token for T3 instead of the saved `login`.                                                            |
+| `T3_CHAT_BRIDGE_HOME`        | optional                          | The data directory. Default `~/.t3-chat-bridge`.                                                             |
 
 The code also reads `OFFICE_CONVEX_URL`, `OFFICE_CHAT_BRIDGE_TOKEN`,
 `OFFICE_T3_PROJECT_ID`, `OFFICE_WORKTREE_FROM` and `OFFICE_REPOSITORY_PATH`.
@@ -987,8 +1065,8 @@ note under "Nothing is lost").
 
 - By default, the bridge, T3 and the agents share a machine: `chat_post` reads
   files by path, and the tools server listens on loopback. To serve agents on
-  linked machines, set `toolsHost` (with `T3_CHAT_BRIDGE_TOOLS_TOKEN`) and
-  `machines`.
+  linked machines, set `toolsHost` (with `T3_CHAT_BRIDGE_TOOLS_TOKEN`),
+  `machines`, and optionally `threadMail` (see [Thread mail](#thread-mail)).
 - Slack catch-up after downtime misses a mention inside a thread the bot
   wasn't in, and a first DM from someone the bot has never answered.
 - The T3 login needs renewing every 30 days.
@@ -1027,6 +1105,8 @@ pnpm --filter @t3tools/chat-bridge test
 | `src/t3Client.ts`      | The MCP client for T3.                                                         |
 | `src/threads.ts`       | The T3 MCP calls: launch, send, wait, read, configure.                         |
 | `src/toolServer.ts`    | The chat tools MCP server (`chat_post`, `chat_react`, `chat_status`, …).       |
+| `src/threadMail.ts`    | Server-side `/mcp/thread-mail` relay and 24-hour file staging.                 |
+| `src/thread-mail.mjs`  | Standalone stdio MCP server and CLI client for `thread_send`/`thread_receive`. |
 | `src/runFeed.ts`       | What a run is doing now, from T3's activity view.                              |
 | `src/activity.ts`      | T3 activity items as status lines; redaction.                                  |
 | `src/questions.ts`     | Agents' questions as buttons or numbered text, and their answers.              |

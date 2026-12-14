@@ -393,6 +393,7 @@ function harness(
   db = freshDatabase(),
   options: {
     directRoute?: ThreadRoute;
+    mail?: ConstructorParameters<typeof T3Threads>[4];
     post?: (reply: Reply) => Promise<void>;
     history?: () => Promise<ReadonlyArray<EarlierMessage>>;
     /** Whether the bot posted earlier in a thread the bridge has no record of. */
@@ -441,7 +442,7 @@ function harness(
   const quieted: Array<string> = [];
   const bridge = new Bridge({
     store,
-    threads: new T3Threads(t3.tools, {}, undefined, store),
+    threads: new T3Threads(t3.tools, {}, undefined, store, options.mail),
     settings: {},
     platforms: [
       {
@@ -4674,4 +4675,36 @@ it("turns a reaction Office relays from Slack into a turn for the thread it was 
   } finally {
     await s.close();
   }
+});
+
+it("offers incoming Slack files to the bound Sprite on launch and follow-up", async () => {
+  const destinations: unknown[] = [];
+  const { bridge, t3, downloads, store } = harness(undefined, {
+    routes: [{ channelId: "C1", projectId: PROJECT, environmentId: "sprite" }],
+    mail: {
+      stage: async (to, name, bytes) => {
+        destinations.push(to);
+        assert.equal(name, "image.png");
+        assert.equal(bytes.length, 3);
+        return "pick-" + destinations.length;
+      },
+    },
+  });
+  const files = [
+    { name: "image.png", mimeType: "image/png", sizeBytes: 3, url: "https://files/shot" },
+  ];
+  await bridge.receive(event("100.1", { files }));
+  await bridge.receive(event("100.2", { kind: "follow_up", files }));
+  assert.deepEqual(downloads, ["https://files/shot", "https://files/shot"]);
+  assert.deepEqual(destinations, [
+    { environment: "sprite", chat: store.bindingByThreadId(THREAD)!.chatKey },
+    { environment: "sprite", thread: THREAD },
+  ]);
+  for (const [n, tool] of ["t3_thread_launch", "t3_thread_send"].entries()) {
+    const args = t3.calls.find((c) => c.tool === tool)!.args;
+    assert.include(String(args.message), "thread_receive with file pick-" + (n + 1));
+    assert.notInclude(String(args.message), "https://files/");
+    assert.isUndefined(args.attachments);
+  }
+  bridge.stop();
 });
