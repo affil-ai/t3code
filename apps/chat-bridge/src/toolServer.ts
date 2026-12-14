@@ -636,6 +636,9 @@ export interface ToolServerOptions {
   readonly host?: string | undefined;
   /** What a caller on another machine must send as a bearer token. Needed when `host` isn't loopback. */
   readonly token?: string | undefined;
+  readonly mail?:
+    | ((request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => Promise<void>)
+    | undefined;
 }
 
 /**
@@ -654,6 +657,14 @@ export async function startToolServer(
     throw new Error("toolsHost is not loopback, so T3_CHAT_BRIDGE_TOOLS_TOKEN must be set.");
   }
   const http = NodeHttp.createServer((request, response) => {
+    if (request.url === "/mcp/thread-mail" && options.mail) {
+      if (!token || !tokenMatches(request.headers.authorization, token)) {
+        response.writeHead(401).end();
+        return;
+      }
+      void options.mail(request, response);
+      return;
+    }
     if (new URL(request.url ?? "/", "http://localhost").pathname !== "/mcp") {
       response.writeHead(404).end();
       return;

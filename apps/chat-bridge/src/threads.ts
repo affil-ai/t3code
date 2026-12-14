@@ -4,6 +4,7 @@
 import type { ModelSelection } from "./modelCommand.ts";
 import type { ActivityItem } from "./activity.ts";
 import type { Answer, Question } from "./questions.ts";
+import type { ThreadMail } from "./threadMail.ts";
 import type { T3Tools } from "./t3Client.ts";
 
 export type Delivery = "started" | "queued" | "steered" | "restarted" | "sent";
@@ -26,6 +27,7 @@ export interface InboundFile {
 }
 
 export interface ImportedFiles {
+  readonly pickups?: readonly string[];
   readonly attachments: ReadonlyArray<T3Attachment>;
   readonly skipped: ReadonlyArray<{ readonly name: string; readonly reason: string }>;
 }
@@ -146,6 +148,7 @@ export interface ThreadEnvironments {
 
 export class T3Threads {
   private readonly t3: T3Tools;
+  private readonly mail: Pick<ThreadMail, "stage"> | undefined;
   private readonly launchOptions: LaunchOptions;
   private readonly log: (line: string) => void;
   private readonly environments: ThreadEnvironments | undefined;
@@ -157,7 +160,9 @@ export class T3Threads {
     launchOptions: LaunchOptions = {},
     log: (line: string) => void = () => {},
     environments?: ThreadEnvironments,
+    mail?: Pick<ThreadMail, "stage">,
   ) {
+    this.mail = mail;
     this.t3 = t3;
     this.launchOptions = launchOptions;
     this.log = log;
@@ -267,12 +272,54 @@ export class T3Threads {
 
   /**
    * Uploads chat files as pending T3 attachments. A file that fails is skipped, not fatal.
-   * T3 refuses attachments for a thread on a linked machine, so those files are all skipped.
+   * Linked machines retrieve their files separately since T3 cannot forward attachments.
    */
   async importFiles(
     files: ReadonlyArray<InboundFile>,
     environmentId?: string,
+    recipient?: { thread: string } | { chat: string },
   ): Promise<ImportedFiles> {
+    if (environmentId !== undefined && this.mail && recipient) {
+      const pickups: string[] = [];
+      const skipped: Array<{ name: string; reason: string }> = [];
+      for (const file of files) {
+        const name = attachmentName(file.name);
+        if (
+          !file.fetch ||
+          (file.sizeBytes ?? 0) > MAX_FILE_BYTES ||
+          pickups.length >= MAX_ATTACHMENTS
+        ) {
+          skipped.push({
+            name,
+            reason: !file.fetch
+              ? "no download link"
+              : pickups.length >= MAX_ATTACHMENTS
+                ? "too many files"
+                : "over 50 MiB",
+          });
+          continue;
+        }
+        try {
+          const ref = await this.mail.stage(
+            { environment: environmentId, ...recipient },
+            name,
+            await file.fetch(),
+          );
+          pickups.push(
+            "Use thread_receive with file " +
+              ref +
+              " (or thread-mail receive " +
+              ref +
+              ") within 24 hours for " +
+              JSON.stringify(name) +
+              ".",
+          );
+        } catch {
+          skipped.push({ name, reason: "transfer failed; download it from the chat" });
+        }
+      }
+      return { attachments: [], pickups, skipped };
+    }
     if (environmentId !== undefined) {
       return {
         attachments: [],

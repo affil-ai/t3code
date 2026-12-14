@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off -- A plain Node app; it does not use Effect.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off -- A plain Node app; it does not use Effect.
 /**
  * t3-chat-bridge `login | start | manifest | import-office | resend-slack`; see README.md. Settings are in
  * `<data dir>/config.json` (or `--config FILE`); the data dir is
@@ -37,6 +37,7 @@ import { startSlackThread } from "./slack/start.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
 import { BridgeStore, openDatabase } from "./store.ts";
 import { T3Client } from "./t3Client.ts";
+import { ThreadMail } from "./threadMail.ts";
 import { T3Threads } from "./threads.ts";
 import { OfficeClient } from "./office/client.ts";
 import { createThreadChannelReporter } from "./office/threadChannels.ts";
@@ -121,11 +122,28 @@ async function start(): Promise<void> {
   store.setMeta(RUNNING_PID_KEY, String(process.pid));
   const t3 = new T3Client(new URL(config.t3Url), token, config.t3EnvironmentId);
   if (config.t3EnvironmentId) await t3.verifyEnvironment();
+  const mail = config.threadMail
+    ? new ThreadMail({
+        home: await t3.verifyEnvironment(),
+        machines: () => config.machines,
+        t3,
+        dir: NodePath.join(dir, "thread-mail"),
+        boundThread: (key) => store.bindingByChatKey(key)?.threadId,
+      })
+    : undefined;
+  if (mail) {
+    await mail.sweep();
+    setInterval(
+      () => void mail.sweep().catch(() => log("Thread file cleanup failed.")),
+      3600000,
+    ).unref();
+  }
   const threads = new T3Threads(
     t3,
     { runtimeMode: config.runtimeMode, modelSelection: config.modelSelection },
     log,
     store,
+    mail,
   );
   // Fail now, not on the first Slack message, if T3 or a project on it is out of reach. A
   // project on a linked machine is not checked: asking wakes the machine, and with one machine
@@ -550,7 +568,7 @@ async function start(): Promise<void> {
             },
     },
     config.toolsPort,
-    { host: config.toolsHost, token: toolsToken },
+    { host: config.toolsHost, token: toolsToken, mail: mail?.handle.bind(mail) },
   );
   const webhookRoutes: Array<WebhookRoute> = config.linear
     ? [

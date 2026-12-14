@@ -464,7 +464,7 @@ function messageHeading(platform: ChatPlatform, event: InboundEvent): string {
 function turnText(
   platform: ChatPlatform,
   event: InboundEvent,
-  skipped: ImportedFiles["skipped"],
+  imported: ImportedFiles,
   chatKey: string,
   first: boolean,
   context: string,
@@ -484,6 +484,8 @@ function turnText(
     const people = event.mentions.map((user) => platform.person(user.userId, user.name));
     lines.push("", `Mentioned: ${people.join(", ")}`);
   }
+  const { skipped, pickups } = imported;
+  if (pickups?.length) lines.push("", ...pickups);
   if (skipped.length > 0) {
     const files = skipped.map((file) => `${file.name} (${file.reason})`);
     lines.push("", `Attached in ${platform.name} but not imported: ${files.join(", ")}`);
@@ -1616,12 +1618,14 @@ export class Bridge {
         const imported = await this.threads.importFiles(
           this.inboundFiles(platform, event.files),
           this.threads.environmentOf(target.threadId),
+          { thread: target.threadId },
         );
         const sent = await this.threads.send({
           threadId: target.threadId,
           text: [
             `Slack feedback from ${platform.person(event.author.userId, event.author.fullName || event.author.userName)}:`,
             event.text || "(no text)",
+            ...(imported.pickups ?? []),
             ...imported.skipped.map((file) => `File ${file.name}: ${file.reason}`),
             target.note,
             slackReplyNote({
@@ -1691,6 +1695,7 @@ export class Bridge {
       const imported = await this.threads.importFiles(
         this.inboundFiles(platform, event.files),
         this.threads.environmentOf(binding.threadId),
+        { thread: binding.threadId },
       );
       const context = keptText(
         platform,
@@ -1707,7 +1712,7 @@ export class Bridge {
         text: turnText(
           platform,
           event,
-          imported.skipped,
+          imported,
           binding.chatKey,
           false,
           context,
@@ -1833,6 +1838,7 @@ export class Bridge {
     const imported = await this.threads.importFiles(
       [...this.inboundFiles(platform, event.files), ...earlier.flatMap((message) => message.files)],
       route.environmentId,
+      { chat: chatKey },
     );
     this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
     // The retry key makes a relaunch after a crash return the same thread.
@@ -1843,7 +1849,7 @@ export class Bridge {
       text: turnText(
         platform,
         event,
-        imported.skipped,
+        imported,
         chatKey,
         true,
         earlierText(platform, earlier),
