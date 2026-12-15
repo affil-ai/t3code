@@ -44,7 +44,7 @@ import {
   type ThreadRoute,
 } from "./platform.ts";
 import { RunFeed } from "./runFeed.ts";
-import { slackReplyNote } from "./slack/replyStyle.ts";
+import { checkSlackTable, slackReplyNote } from "./slack/replyStyle.ts";
 import type {
   AskedRecord,
   Binding,
@@ -1166,9 +1166,11 @@ export class Bridge {
 
   /** Agent tool posts use the same delivery destinations as answers. */
   async postFromAgent(message: OutboundMessage): Promise<void> {
+    const recipients = this.store.recipients(message.chatThreadKey);
+    if (message.postKind !== undefined) checkSlackTable(message.text, recipients);
     const run = this.postingRun(message.chatThreadKey);
     await Promise.all(
-      this.store.recipients(message.chatThreadKey).map(async (chatThreadKey) => {
+      recipients.map(async (chatThreadKey) => {
         await this.platform(chatThreadKey).post({ ...message, chatThreadKey });
         const runId = await run;
         this.postedTo(

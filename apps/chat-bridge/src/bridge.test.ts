@@ -1,6 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 
-import { assert, it } from "vite-plus/test";
+import { assert, expect, it } from "vite-plus/test";
 
 import {
   Bridge,
@@ -2522,6 +2522,43 @@ async function agentPost(
   h.t3.options.activeRunId = runId;
   await h.bridge.postFromAgent({ chatThreadKey, text, kind: "update", postKind });
 }
+
+it("asks for a native Slack table before posting a fenced comparison to any recipient", async () => {
+  const { bridge, posted, store } = harness();
+  store.insertBinding({
+    chatThreadKey: "slack:C1:100.1",
+    channelId: "C1",
+    projectId: PROJECT,
+    threadId: THREAD,
+    chatKey: "slack-key",
+    createdByUserId: "U1",
+  });
+  const post = (text: string, chatThreadKey = "slack:C1:100.1") =>
+    bridge.postFromAgent({ chatThreadKey, text, kind: "update", postKind: "answer" });
+  const ascii =
+    "Part | Draft | Live\n-----+-------+------\nLink | One   | Two\n     | step  | steps";
+  const table = "| Part | Draft | Live |\n| --- | --- | --- |\n| Link | One step | Two steps |";
+  await expect(post("Differences\n```\n" + ascii + "\n```\nEnd")).rejects.toThrow(/Markdown/);
+  store.insertBinding({
+    chatThreadKey: "office:chat-1",
+    channelId: "office",
+    projectId: PROJECT,
+    threadId: THREAD,
+    chatKey: "office-key",
+    createdByUserId: "U1",
+  });
+  store.setSync(THREAD, true);
+  await expect(post("```\n" + table + "\n```", "office:chat-1")).rejects.toThrow(/Markdown/);
+  assert.isEmpty(posted);
+  store.setSync(THREAD, false);
+  const literal = "```text\n" + ascii + "\n```";
+  const command = "```\ncat a | sort\ncat b | sort\n```";
+  for (const message of [table, literal, command]) await post(message);
+  assert.deepStrictEqual(
+    posted.map((reply) => reply.text),
+    [table, literal, command],
+  );
+});
 
 it("posts the final message once a silent thread goes idle with nothing posted since the request", async () => {
   const db = freshDatabase();
