@@ -93,7 +93,13 @@ it("queues with source address, preserves opaque IDs and sends no chat post", as
     assert.equal(sent.environment, "sprite");
     assert.equal(sent.args.mode, "queue");
     assert.equal(sent.args.threadId, "mcp:launch:foo%3Abar");
-    assert.include(String(sent.args.message), "t3-thread://v2/fly/source");
+    assert.equal(sent.args.message, "[Sender](t3-thread://v2/fly/source)\n\nhello");
+    const thread = "thread:delegated-task:fix%3Amail";
+    const message = "First line\n\nSecond line";
+    await f.send({ thread, to: "t3-thread://v2/fly/target", message });
+    const local = f.calls.at(-1)!;
+    assert.isUndefined(local.environment);
+    assert.equal(local.args.message, `[Sender](t3-thread://v2/fly/${thread})\n\n${message}`);
     assert.notInclude(String(sent.args.message), proof);
   } finally {
     await f.cleanup();
@@ -124,8 +130,12 @@ it("stages bytes only for the named destination and checks integrity in both dir
   try {
     await fs.writeFile(join(f.outbox, id, "0"), data);
     await rejects(f.send({ files: [{ ...file, sha256: "bad" }] }), /changed/);
-    await f.send({ files: [file], to: "t3-thread://v2/fly/target" });
-    const ref = String(f.calls.at(-1)?.args.message).match(/file ([a-f0-9]{48})/)![1]!;
+    await f.send({ files: [file], message: "", to: "t3-thread://v2/fly/target" });
+    const ref = (await fs.readdir(f.inbox))[0]!;
+    assert.equal(
+      f.calls.at(-1)?.args.message,
+      `[Sender](t3-thread://v2/fly/source)\n\nclip.mp4 · thread_receive ${ref}`,
+    );
     await rejects(f.send({ action: "receive", file: ref }), /different thread/);
     const get = () => f.send({ thread: "target", action: "receive", file: ref });
     const result = await get();

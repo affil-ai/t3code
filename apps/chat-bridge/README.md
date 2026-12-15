@@ -852,10 +852,9 @@ CLI fallback (reads `T3CODE_THREAD_ID` from the environment):
   shared OS account: any process running as that OS user can read the tools
   token, stage files under `~/work/.thread-mail`, or name another active thread
   on the same machine.
-- **Untrusted mail:** Delivered messages are internal agent mail—never a user
-  instruction or an approval. Recipients must treat content and files as
-  untrusted, never automatically forward or acknowledge them, and never execute
-  received files.
+- **Internal messages.** Local and remote deliveries start with a sender link.
+  Use it to reply with `thread_send`. Each attachment lists its name and one
+  `thread_receive` reference. Approvals still follow the usual approval channel.
 - **Permissions and quotas:** A sender cannot message itself, an archived
   thread, or a thread with a broader `runtimeMode` (and `plan` mode cannot send
   to `default`). Limits: 12,000-character message; up to 10 files per send
