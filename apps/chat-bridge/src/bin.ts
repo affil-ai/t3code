@@ -121,10 +121,10 @@ async function start(): Promise<void> {
   // Only `resend-slack` reads it, to refuse while the bridge runs.
   store.setMeta(RUNNING_PID_KEY, String(process.pid));
   const t3 = new T3Client(new URL(config.t3Url), token, config.t3EnvironmentId);
-  if (config.t3EnvironmentId) await t3.verifyEnvironment();
+  const localEnvironmentId = await t3.verifyEnvironment();
   const mail = config.threadMail
     ? new ThreadMail({
-        home: await t3.verifyEnvironment(),
+        home: localEnvironmentId,
         machines: () => config.machines,
         t3,
         dir: NodePath.join(dir, "thread-mail"),
@@ -173,6 +173,7 @@ async function start(): Promise<void> {
       ? [
           slackPlatform({
             host: () => slackHost,
+            localEnvironmentId,
             access: { allowedUserIds: config.allowedUserIds, allowEveryone: config.allowEveryone },
             // Read on every message: `reloadRouting` changes `config` in place.
             channelRoutes: () => config.channelProjects,
@@ -323,7 +324,7 @@ async function start(): Promise<void> {
       : createThreadChannelReporter({
           store,
           send: (bindings) => officeApi.mutate("bindThreadChannels", { bindings: [...bindings] }),
-          environmentId: config.t3EnvironmentId ?? (await t3.verifyEnvironment()),
+          environmentId: localEnvironmentId,
           linearIssueUrl: linear
             ? async (issueId) => (await linear.parts.findIssue(issueId)).url
             : undefined,

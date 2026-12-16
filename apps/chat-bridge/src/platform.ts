@@ -288,6 +288,13 @@ export interface ChatPlatform {
    * agent at work.
    */
   readonly quiet?: (chatThreadKey: string) => Promise<void>;
+  /** Only for a new chat launch, never an attachment, resume or follow-up. */
+  readonly threadStarted?: (
+    chatThreadKey: string,
+    threadId: string,
+    environmentId: string | undefined,
+    authorId: string,
+  ) => Promise<void>;
   /** Called once a conversation is bound, so the platform can follow it. */
   readonly bound?: (chatThreadKey: string) => Promise<void>;
   /** The first turn, which starts the T3 thread, carries `ACKNOWLEDGE_FIRST`; follow-ups don't. */

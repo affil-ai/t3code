@@ -641,3 +641,47 @@ it("doesn't count Slackbot as a person", async () => {
     await api.close();
   }
 });
+
+it("posts the stock hosted T3 link inside the original internal Slack thread", async () => {
+  const { api, host } = await hostOn({
+    "auth.test": () => ({ ok: true, team_id: "T1", user_id: "UBOT" }),
+    "users.info": (args) => ({
+      ok: true,
+      user: { id: args.user, team_id: "T1", is_restricted: args.user === "UGUEST" },
+    }),
+    "conversations.info": (args) => ({
+      ok: true,
+      channel: { is_member: true, is_ext_shared: args.channel === "CEXTERNAL" },
+    }),
+    "chat.postMessage": () => ({ ok: true, channel: "C1", ts: "300.1" }),
+  });
+  try {
+    const launch = slackPlatform({
+      localEnvironmentId: "fly",
+      host: () => host,
+      access: { allowedUserIds: [] },
+      channelRoutes: [],
+    }).threadStarted!;
+    await launch("slack:C1:100.1", "mcp:launch:a%3Ab", "sprite", "U1");
+    await launch("slack:C1:100.2", "thread.2", undefined, "U1");
+    await launch("slack:CEXTERNAL:100.3", "private", "sprite", "U1");
+    await launch("slack:D1:100.4", "dm", "sprite", "U1");
+    await launch("slack:D2:100.5", "private", "sprite", "UGUEST");
+    const posts = api.calls.filter((call) => call.method === "chat.postMessage");
+    assert.lengthOf(posts, 3);
+    assert.equal(posts[2]!.args.channel, "D1");
+    const first = posts[0]!.args;
+    assert.equal(first.channel, "C1");
+    assert.equal(first.thread_ts, "100.1");
+    const block = JSON.parse(first.blocks!)[0];
+    assert.equal(block.text.text, "*Office chat started*");
+    assert.equal(block.accessory.text.text, "Open in T3 Code");
+    assert.equal(block.accessory.url, "https://app.t3.codes/threads/sprite/mcp%3Alaunch%3Aa%253Ab");
+    assert.equal(
+      JSON.parse(posts[1]!.args.blocks!)[0].accessory.url,
+      "https://app.t3.codes/threads/fly/thread%2E2",
+    );
+  } finally {
+    await api.close();
+  }
+});

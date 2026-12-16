@@ -1092,12 +1092,14 @@ it.each([
   "links $producer conversations with sync $sync, preserving origin routing and staff follow-ups",
   async ({ producer, sync }) => {
     const posts: OutboundMessage[] = [];
+    const notices: string[] = [];
     const steps: string[] = [];
     const roots: string[] = [];
     const states: string[] = [];
     const plans: unknown[] = [];
     const slack: ChatPlatform = {
       id: "slack",
+      threadStarted: async (key, id) => void notices.push(`${key}/${id}`),
       name: "Slack",
       place: "Slack thread",
       access: { allowedUserIds: ["staff-1"] },
@@ -1129,6 +1131,7 @@ it.each([
     });
     await h.send(support);
     assert.deepEqual(roots, ["C-SUPPORT:New case"]);
+    assert.deepEqual(notices, sync ? ["slack:C-SUPPORT:123.456/thread-1"] : []);
     assert.deepInclude(h.office.calls, {
       name: "linkSlack",
       args: { eventId: "event-1", chatThreadKey: "slack:C-SUPPORT:123.456" },

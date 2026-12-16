@@ -722,13 +722,8 @@ export class Bridge {
     return saved === undefined ? undefined : (JSON.parse(saved) as ThreadRoute);
   }
 
-  /**
-   * Where the chat this message starts runs: the resolved route, a pooled one placed on its
-   * least loaded machine, saved with the message before anything is launched. A hand-off can
-   * be retried after T3 accepted a launch whose answer was lost; T3's retry key returns that
-   * thread only on the machine that has it, so every retry reads the saved route
-   * (`savedLaunchRoute`) whatever the routes or the machines' load are by then.
-   */
+  /** Save placement before launch. A retry after a lost response can recover
+   * the original thread only on the machine that accepted its request ID. */
   private async launchRoute(resolved: ThreadRoute, eventId: string): Promise<ThreadRoute> {
     const { pool, ...plain } = resolved;
     const route =
@@ -942,14 +937,8 @@ export class Bridge {
     return this.isAllowed(this.platform(event.chatThreadKey), event.author.userId);
   }
 
-  /**
-   * How long to hold a plain follow-up because its conversation's run is still preparing,
-   * queued or starting: T3 can't steer such a run and would make the message a run of its
-   * own, which waits behind the first and is never seen by it. Undefined when the message
-   * can go now: nothing runs, the run is past starting or over, or the hold has lasted
-   * `STEER_WAIT_MS`. The message stays in the inbox meanwhile, so the hold neither blocks
-   * other conversations nor is lost in a restart.
-   */
+  /** Hold a plain follow-up in the inbox until T3 can steer the starting run
+   * or STEER_WAIT_MS elapses. Returning undefined releases the message. */
   private async steerHold(event: InboundEvent): Promise<number | undefined> {
     const key = steerHoldKey(event.eventId);
     const binding = this.store.binding(event.chatThreadKey);
@@ -1370,11 +1359,8 @@ export class Bridge {
         this.store.setMeta(`answer_fired:${id}`, "1");
         this.store.deleteMeta(`answer_wanted:${chatThreadKey}`);
       });
-      // The agent has posted here for this request from a later run that is not the chat's
-      // (one its delegated work or another thread started). The chat run's final message is
-      // older than what the conversation already has and may contradict it, and that later
-      // run's final message is addressed to whoever started it, so neither is posted: the
-      // agent's own post stands as the answer.
+      // A later, externally started run already posted the answer. Neither the
+      // older final message nor the external run's private result belongs here.
       if (
         record?.request === id &&
         record.posts.some(
@@ -1562,12 +1548,8 @@ export class Bridge {
       if (event.addressed) await this.refuse(event);
       return { type: "ignored", reason: "not_allowed" };
     }
-    // The conversation's thread never started and never will: T3 would queue this message
-    // there for good. `answer` marks such a thread; one that failed under an older bridge, or
-    // that already holds a queued message, is recognised by an answer still owed. It is read
-    // again here, so a thread someone got running keeps its conversation. The conversation is
-    // unbound and the message starts a new thread, on the route the conversation has now.
-    // Saved with the message first, so a launch that fails is retried as a new chat too.
+    // Recheck a never-started thread before rerouting. Save the new launch
+    // and mute state before unbinding so a retry cannot join a dead queue.
     const savedStartOver =
       binding === undefined ? this.store.meta(startsOverKey(event.eventId)) : undefined;
     let startsOver = savedStartOver !== undefined;
@@ -1927,6 +1909,21 @@ export class Bridge {
         .catch((error: unknown) => {
           this.log(`Following ${key} failed: ${String(error)}`);
         });
+    }
+    // Announce only after the launch and dedupe record are durable. Quiet Office
+    // links are not recipients. A notice failure must never retry the launch.
+    for (const key of this.store.recipients(event.chatThreadKey)) {
+      if (this.store.binding(key)?.muted) continue;
+      try {
+        await this.platform(key).threadStarted?.(
+          key,
+          started.threadId,
+          route.environmentId,
+          event.author.userId,
+        );
+      } catch {
+        this.log(`Could not post the thread link for ${key}.`);
+      }
     }
     await this.mirror(event);
     // T3 can write a summary title; the request's first sentence stands until it does.

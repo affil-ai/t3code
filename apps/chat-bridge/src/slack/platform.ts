@@ -62,7 +62,16 @@ export function slackWorkNote(chatThreadKey: string, chatKey: string): string {
 const live = <T>(value: T | (() => T)): T =>
   typeof value === "function" ? (value as () => T)() : value;
 
+// Match stock T3 hostedThreadLink. IDs may already contain literal percent escapes.
+function hostedSegment(id: string): string {
+  return encodeURIComponent(id).replace(
+    /[.!~*'()]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
 export function slackPlatform(options: {
+  readonly localEnvironmentId?: string;
   readonly host: () => SlackChatHost | undefined;
   readonly access: Access;
   /** Routes may be given as functions, read on every message, so a reloaded config applies without a restart. */
@@ -129,6 +138,34 @@ export function slackPlatform(options: {
       : {}),
     feedbackTarget: (event) => connected().feedbackTarget(event),
     bound: (chatThreadKey) => connected().follow(chatThreadKey),
+    threadStarted: async (chatThreadKey, threadId, remote, authorId) => {
+      const environment = remote ?? options.localEnvironmentId;
+      if (!environment) return;
+      const channel = chatThreadKey.split(":")[1] ?? "";
+      const host = connected();
+      // Skip Slack Connect channels and DMs from guests or external users.
+      const internal = channel.startsWith("D")
+        ? await host.isWorkspaceMember(authorId)
+        : await host.isMemberChannel(channel);
+      if (!internal) return;
+      const url = `https://app.t3.codes/threads/${hostedSegment(environment)}/${hostedSegment(threadId)}`;
+      await host.postBlocks({
+        chatThreadKey,
+        text: "Office chat started. Open in T3 Code",
+        blocks: [
+          {
+            type: "section",
+            text: { type: "mrkdwn", text: "*Office chat started*" },
+            accessory: {
+              type: "button",
+              action_id: "open_t3_thread",
+              text: { type: "plain_text", text: "Open in T3 Code" },
+              url,
+            },
+          },
+        ],
+      });
+    },
     silentByDefault: true,
     backgroundStatus: true,
     startConversation: (channel, text, replyTo) => connected().startThread(channel, text, replyTo),

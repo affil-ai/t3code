@@ -554,6 +554,27 @@ const event = (ts: string, overrides: Partial<InboundEvent> = {}): InboundEvent 
   ...overrides,
 });
 
+it("announces only a fresh launch on its selected machine, even if Slack fails", async () => {
+  const notices: string[] = [];
+  const { t3, bridge, posted } = harness(undefined, {
+    routes: [{ channelId: "C1", projectId: PROJECT, environmentId: "sprite" }],
+    slack: {
+      threadStarted: async (key, thread, machine) => {
+        notices.push(`${key}/${machine}/${thread}`);
+        throw new Error("Slack failed");
+      },
+    },
+  });
+  await bridge.receive(event("100.1"));
+  await bridge.receive(event("100.1"));
+  await bridge.receive(event("100.2", { kind: "follow_up" }));
+  t3.finish("run-1", "completed", "Done");
+  await bridge.idle();
+  assert.deepEqual(notices, ["slack:C1:100.1/sprite/thread-1"]);
+  assert.equal(t3.calls.filter((call) => call.tool === "t3_thread_launch").length, 1);
+  assert.equal(posted.at(-1)?.text, "Done");
+});
+
 it("starts a thread on a mention and posts its final answer", async () => {
   const { t3, bridge, store, posted } = harness();
   assert.deepStrictEqual(await bridge.receive(event("100.1")), {
