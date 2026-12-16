@@ -2877,6 +2877,33 @@ it("counts a relayed question as posted, and arms the fallback again on its answ
   }
 });
 
+it("asks for an explicit Slack answer on a direct follow-up without a mention", async () => {
+  const h = harness(undefined, SILENT);
+  const { t3, bridge, posted } = h;
+  t3.options.sendStartsRun = true;
+  await bridge.receive(event("100.1"));
+  await agentPost(h, "run-1", "done", "Audit complete.");
+  t3.finish("run-1", "completed", "Audit complete.");
+  await bridge.idle();
+
+  await bridge.receive(
+    event("100.2", { kind: "follow_up", addressed: false, text: "Verify the image checks" }),
+  );
+  const send = t3.calls.findLast((call) => call.tool === "t3_thread_send")!;
+  for (const note of [slackFirstTurnNote("key"), String(send.args.message)]) {
+    assert.include(note, "even without an @mention");
+    assert.include(note, "use chat_post");
+    assert.include(note, "side conversations");
+  }
+  await agentPost(h, "run-2", "answer", "Two pages used screenshots.");
+  t3.finish("run-2", "completed", "Verified the image checks.");
+  await bridge.idle();
+  assert.deepStrictEqual(
+    posted.map((reply) => reply.text),
+    ["Audit complete.", "Two pages used screenshots."],
+  );
+});
+
 it("arms the fallback only for messages that ask the agent, or reply after it asked", async () => {
   const h = harness(undefined, SILENT);
   const { t3, bridge, posted } = h;

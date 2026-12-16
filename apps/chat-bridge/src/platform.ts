@@ -100,7 +100,11 @@ export const isQuietReply = (text: string): boolean =>
  * The idle fallback in a `silentByDefault` conversation, told to the agent so a
  * decision to stay quiet ends in NO_REPLY rather than a note that gets posted.
  */
-export const FALLBACK_RULE = `A message that mentions you or is sent only to you counts as a request; if a request ends without its answer posted, the bridge posts your final message once (a post before you do the work, such as an acknowledgement, isn't the answer). When you decide a message needs no reply, make your whole final message exactly ${QUIET_REPLY} and nothing is posted.`;
+export const FALLBACK_RULE = [
+  "In Slack, use the conversation to tell when someone is asking you a follow-up, even without an @mention. If you answer a question or carry out a request, use chat_post to send the answer or result once before ending the turn. Stay quiet during side conversations between other people.",
+  "Do not rely on automatic posting. For a mention or direct message, the bridge posts your final message once if you haven't posted the answer. An acknowledgement before doing the work doesn't count as an answer.",
+  `When you decide a message needs no reply, make your whole final message exactly ${QUIET_REPLY} and nothing is posted.`,
+].join(" ");
 
 /**
  * How the agent stays quiet, and how to treat wake-ups from its subagents and background work.
