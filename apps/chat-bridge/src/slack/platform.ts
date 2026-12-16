@@ -7,6 +7,7 @@ import {
   postRules,
   type ThreadRoute,
 } from "../platform.ts";
+import type { SlackConfig } from "../config.ts";
 import type { InboundEvent } from "../bridge.ts";
 import type { SlackChatHost, SlackTransport } from "./host.ts";
 import { SLACK_REPLY_STYLE } from "./replyStyle.ts";
@@ -72,6 +73,7 @@ function hostedSegment(id: string): string {
 
 export function slackPlatform(options: {
   readonly localEnvironmentId?: string;
+  readonly threadConnections?: SlackConfig["threadConnections"];
   readonly host: () => SlackChatHost | undefined;
   readonly access: Access;
   /** Routes may be given as functions, read on every message, so a reloaded config applies without a restart. */
@@ -148,22 +150,46 @@ export function slackPlatform(options: {
         ? await host.isWorkspaceMember(authorId)
         : await host.isMemberChannel(channel);
       if (!internal) return;
-      const url = `https://app.t3.codes/threads/${hostedSegment(environment)}/${hostedSegment(threadId)}`;
+      const path = `${hostedSegment(environment)}/${hostedSegment(threadId)}`;
+      const button = (text: string, action_id: string, url: string) => ({
+        type: "button",
+        action_id,
+        text: { type: "plain_text", text },
+        url,
+      });
+      // The hosted web route pairs through a connection the reader already has.
+      // Keep the native desktop handoff for clients already paired to the owner.
+      const connections = options.threadConnections;
+      const linked =
+        remote && !channel.startsWith("D") && connections?.targets.includes(remote)
+          ? Object.entries(connections.via)
+              .filter(([via]) => via !== remote)
+              .map(([via, label], index) =>
+                button(
+                  `Via ${label}`,
+                  `open_t3_via_${index}`,
+                  `https://app.t3.codes/linked/${hostedSegment(via)}/${path}?connect=true`,
+                ),
+              )
+          : [];
+      const direct = button(
+        linked.length ? "Open directly" : "Open in T3 Code",
+        "open_t3_thread",
+        `https://app.t3.codes/threads/${path}`,
+      );
+      const title = "*Office chat started*";
       await host.postBlocks({
         chatThreadKey,
         text: "Office chat started. Open in T3 Code",
-        blocks: [
-          {
-            type: "section",
-            text: { type: "mrkdwn", text: "*Office chat started*" },
-            accessory: {
-              type: "button",
-              action_id: "open_t3_thread",
-              text: { type: "plain_text", text: "Open in T3 Code" },
-              url,
-            },
-          },
-        ],
+        blocks: linked.length
+          ? [
+              {
+                type: "section",
+                text: { type: "mrkdwn", text: `${title} · Open in T3 Code using your connection` },
+              },
+              { type: "actions", elements: [...linked, direct] },
+            ]
+          : [{ type: "section", text: { type: "mrkdwn", text: title }, accessory: direct }],
       });
     },
     silentByDefault: true,

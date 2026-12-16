@@ -1,6 +1,7 @@
 import type { Chat } from "chat";
 import { assert, it } from "vite-plus/test";
 
+import { parseConfig } from "../config.ts";
 import { fakeSlackApi } from "./fakeSlackApi.ts";
 import { slackEligibility, slackPlatform } from "./platform.ts";
 
@@ -642,7 +643,7 @@ it("doesn't count Slackbot as a person", async () => {
   }
 });
 
-it("posts the stock hosted T3 link inside the original internal Slack thread", async () => {
+it("offers linked routes only for configured internal channels and preserves direct opening", async () => {
   const { api, host } = await hostOn({
     "auth.test": () => ({ ok: true, team_id: "T1", user_id: "UBOT" }),
     "users.info": (args) => ({
@@ -667,8 +668,47 @@ it("posts the stock hosted T3 link inside the original internal Slack thread", a
     await launch("slack:CEXTERNAL:100.3", "private", "sprite", "U1");
     await launch("slack:D1:100.4", "dm", "sprite", "U1");
     await launch("slack:D2:100.5", "private", "sprite", "UGUEST");
+    const config = parseConfig({
+      t3Url: "http://localhost",
+      channelProjects: [],
+      allowedUserIds: [],
+      slack: {
+        threadConnections: {
+          targets: ["sprite", "web"],
+          via: { fly: "Fly 1", jenny: "Jenny", john: "John" },
+        },
+      },
+    });
+    const routed = slackPlatform({
+      host: () => host,
+      localEnvironmentId: "fly",
+      access: { allowedUserIds: [] },
+      channelRoutes: [],
+      threadConnections: config.slack.threadConnections,
+    }).threadStarted!;
+    await routed("slack:C1:200.1", "mcp:launch:a%3Ab", "sprite", "U1");
+    await routed("slack:C1:200.2", "web.1", "web", "U1");
+    await routed("slack:C1:200.3", "personal", "jenny", "U1");
+    await routed("slack:D1:200.4", "private", "sprite", "U1");
+    await routed("slack:CEXTERNAL:200.5", "external", "sprite", "U1");
     const posts = api.calls.filter((call) => call.method === "chat.postMessage");
-    assert.lengthOf(posts, 3);
+    assert.lengthOf(posts, 7);
+    const actions = JSON.parse(posts[3]!.args.blocks!)[1].elements;
+    assert.deepEqual(
+      actions.map((button: { url: string }) => button.url),
+      [
+        "https://app.t3.codes/linked/fly/sprite/mcp%3Alaunch%3Aa%253Ab?connect=true",
+        "https://app.t3.codes/linked/jenny/sprite/mcp%3Alaunch%3Aa%253Ab?connect=true",
+        "https://app.t3.codes/linked/john/sprite/mcp%3Alaunch%3Aa%253Ab?connect=true",
+        "https://app.t3.codes/threads/sprite/mcp%3Alaunch%3Aa%253Ab",
+      ],
+    );
+    assert.equal(new Set(actions.map((b: { action_id: string }) => b.action_id)).size, 4);
+    assert.equal(
+      JSON.parse(posts[4]!.args.blocks!)[1].elements[2].url,
+      "https://app.t3.codes/linked/john/web/web%2E1?connect=true",
+    );
+    for (const post of posts.slice(5)) assert.notInclude(post.args.blocks!, "/linked/");
     assert.equal(posts[2]!.args.channel, "D1");
     const first = posts[0]!.args;
     assert.equal(first.channel, "C1");

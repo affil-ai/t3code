@@ -174,6 +174,7 @@ async function start(): Promise<void> {
           slackPlatform({
             host: () => slackHost,
             localEnvironmentId,
+            threadConnections: config.slack.threadConnections,
             access: { allowedUserIds: config.allowedUserIds, allowEveryone: config.allowEveryone },
             // Read on every message: `reloadRouting` changes `config` in place.
             channelRoutes: () => config.channelProjects,
