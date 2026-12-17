@@ -424,6 +424,7 @@ export function connectSlackRelay(options: {
   readonly transport: "socket" | "office-relay";
   readonly source: SlackRelaySource;
   readonly store: SlackRelayStore;
+  readonly onInteraction?: (body: string) => Promise<boolean>;
   readonly chat: { readonly webhooks: Readonly<Record<string, SlackWebhookHandler | undefined>> };
   readonly log: (line: string) => void;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -437,7 +438,10 @@ export function connectSlackRelay(options: {
   return startSlackRelay({
     source: options.source,
     store: options.store,
-    handle: (row, redispatch) => handleRelayedRow(handler, row, redispatch),
+    handle: async (row, redispatch) => {
+      if (row.kind === "interaction" && (await options.onInteraction?.(row.rawBody))) return;
+      return handleRelayedRow(handler, row, redispatch);
+    },
     log: options.log,
     ...(options.sleep ? { sleep: options.sleep } : {}),
     ...(options.timeout ? { timeout: options.timeout } : {}),

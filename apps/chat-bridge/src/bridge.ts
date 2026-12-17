@@ -23,6 +23,7 @@ import {
 } from "./questions.ts";
 import {
   describeModel,
+  type ModelCommand,
   type ModelSelection,
   parseModelCommand,
   resolveModelCommand,
@@ -617,7 +618,7 @@ export class Bridge {
    */
   private readonly retired = new Set<string>();
   /** Each chat thread's inbox is worked through by one drain at a time, chained here. */
-  private readonly draining = new Map<string, Promise<Map<string, InboundOutcome>>>();
+  private readonly draining = new Map<string, Promise<void>>();
   /** When each chat thread's next retry is scheduled, in epoch ms. */
   private readonly retryAt = new Map<string, number>();
   private readonly timers = new Set<NodeJS.Timeout>();
@@ -817,6 +818,55 @@ export class Bridge {
     this.store.setFollowedModel(binding.chatThreadKey, chat);
   }
 
+  private async applyModel(
+    binding: Binding,
+    command: ModelCommand,
+    available?: () => boolean,
+    followed?: ModelSelection,
+  ) {
+    const current = await this.threads.modelSelection(binding.threadId);
+    const resolved = resolveModelCommand(command, current);
+    if ("error" in resolved) return resolved;
+    if (available && !available())
+      return { error: "This thread's connection changed. Open Switch model again." };
+    try {
+      await this.threads.setModel(binding.threadId, resolved.selection);
+    } catch (error) {
+      if (
+        !(
+          error instanceof T3ToolError &&
+          error.code === "invalid_request" &&
+          error.message.includes("has an active turn")
+        )
+      )
+        throw error;
+      return {
+        error: available
+          ? "This thread is still working. Try Switch model again when the turn finishes."
+          : "This thread is still working. Please resend your message when the current turn finishes. The model hasn't changed.",
+      };
+    }
+    if (available && !available())
+      return {
+        error: "The connection changed during the switch. Check the original thread's model.",
+      };
+    // Remembered even when the chat's model is unknown right now, so a later follow
+    // never mistakes this pick for a thread stuck on a former default.
+    this.store.markModelSwitched(binding.chatThreadKey);
+    // The chat's own selection stays the one followed, so the switch stands until it changes.
+    if (followed !== undefined) this.store.setFollowedModel(binding.chatThreadKey, followed);
+    // A linked conversation that follows its chat's model (Office, when the switch came
+    // from Slack) and has nothing recorded yet would otherwise compare its picker with
+    // the switched model and undo the switch. It last followed the model before it.
+    for (const linked of this.store.bindingsForThread(binding.threadId))
+      if (
+        linked.chatThreadKey !== binding.chatThreadKey &&
+        this.store.followedModel(linked.chatThreadKey) === undefined
+      )
+        this.store.setFollowedModel(linked.chatThreadKey, current);
+    return resolved;
+  }
+
   /**
    * Saves the event to the inbox, then works through its chat thread's inbox.
    * The outcome is the event's own, or `pending` when it is still waiting.
@@ -834,14 +884,56 @@ export class Bridge {
 
   /** Works through the chat thread's inbox after any drain already running there. */
   private drain(chatThreadKey: string): Promise<Map<string, InboundOutcome>> {
+    return this.serial(chatThreadKey, () => this.drainThread(chatThreadKey));
+  }
+
+  /** A picker submission shares the chat's queue with messages from Slack and Office. */
+  private serial<T>(chatThreadKey: string, work: () => Promise<T>): Promise<T> {
     const groupKey = this.conversationKeys(chatThreadKey)[0]!;
-    const previous = this.draining.get(groupKey) ?? Promise.resolve(new Map());
-    const next = previous.then(() => this.drainThread(chatThreadKey));
-    this.draining.set(groupKey, next);
-    void next.then(() => {
-      if (this.draining.get(groupKey) === next) this.draining.delete(groupKey);
-    });
-    return next;
+    const result = (this.draining.get(groupKey) ?? Promise.resolve()).then(work);
+    const clear = () => {
+      if (this.draining.get(groupKey) === tail) this.draining.delete(groupKey);
+    };
+    const tail = result.then(clear, clear);
+    this.draining.set(groupKey, tail);
+    return result;
+  }
+
+  /** Capture the destination before opening Slack's modal. A stale picker cannot launch or redirect work. */
+  modelPicker(chatThreadKey: string, userId: string) {
+    const binding = this.store.binding(chatThreadKey);
+    if (!binding || binding.muted || binding.channelId !== chatThreadKey.split(":")[1])
+      return undefined;
+    const environment = this.threads.environmentOf(binding.threadId);
+    const available = () => {
+      const live = this.store.binding(chatThreadKey);
+      return (
+        live?.chatKey === binding.chatKey &&
+        live.threadId === binding.threadId &&
+        !live.muted &&
+        this.threads.environmentOf(binding.threadId) === environment &&
+        this.store
+          .bindingsForThread(binding.threadId)
+          .filter((b) => b.chatThreadKey.startsWith("slack:")).length === 1
+      );
+    };
+    if (!available()) return undefined;
+    return (model: string) =>
+      this.serial(chatThreadKey, async () => {
+        if (!(await this.isAllowed(this.platform(chatThreadKey), userId)))
+          return "You don't have access to change this thread's model.";
+        if (!available()) return "This thread's connection changed. Open Switch model again.";
+        if (
+          this.asking(chatThreadKey) ||
+          this.conversationKeys(chatThreadKey).some((key) => this.store.inbox(key, 1).length) ||
+          (await this.threads.activeRun(binding.threadId))
+        )
+          return "This thread is still working. Try Switch model again when the turn finishes.";
+        const result = await this.applyModel(binding, { model, typed: "!" + model }, available);
+        return "error" in result
+          ? result.error
+          : "Switched to " + describeModel(result.selection) + " for this thread.";
+      });
   }
 
   /**
@@ -1646,44 +1738,16 @@ export class Bridge {
       const asking = this.asking(binding.chatThreadKey);
       if (asking !== undefined && !fromBot) return this.answerByText(binding, asking, event);
       if (switched.command !== undefined) {
-        const current = await this.threads.modelSelection(binding.threadId);
-        const resolved = resolveModelCommand(switched.command, current);
+        const resolved = await this.applyModel(
+          binding,
+          switched.command,
+          undefined,
+          event.followModel ? event.modelSelection : undefined,
+        );
         if ("error" in resolved) {
           await this.notify(event, resolved.error);
           return { type: "noted", threadId: binding.threadId };
         }
-        try {
-          await this.threads.setModel(binding.threadId, resolved.selection);
-        } catch (error) {
-          if (
-            !(
-              error instanceof T3ToolError &&
-              error.code === "invalid_request" &&
-              error.message.includes("has an active turn")
-            )
-          )
-            throw error;
-          await this.notify(
-            event,
-            "This thread is still working. Please resend your message when the current turn finishes. The model hasn't changed.",
-          );
-          return { type: "noted", threadId: binding.threadId };
-        }
-        // Remembered even when the chat's model is unknown right now, so a later follow
-        // never mistakes this pick for a thread stuck on a former default.
-        this.store.markModelSwitched(binding.chatThreadKey);
-        // The chat's own selection stays the one followed, so the switch stands until it changes.
-        if (event.followModel === true && event.modelSelection !== undefined)
-          this.store.setFollowedModel(binding.chatThreadKey, event.modelSelection);
-        // A linked conversation that follows its chat's model (Office, when the switch came
-        // from Slack) and has nothing recorded yet would otherwise compare its picker with
-        // the switched model and undo the switch. It last followed the model before it.
-        for (const linked of this.store.bindingsForThread(binding.threadId))
-          if (
-            linked.chatThreadKey !== binding.chatThreadKey &&
-            this.store.followedModel(linked.chatThreadKey) === undefined
-          )
-            this.store.setFollowedModel(linked.chatThreadKey, current);
         if (nothingElse) {
           await this.notify(event, `Switched to ${describeModel(resolved.selection)}.`);
           return { type: "noted", threadId: binding.threadId };

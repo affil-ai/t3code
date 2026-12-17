@@ -39,6 +39,7 @@ import { createChatState } from "./chatState.ts";
 import type { Chat } from "chat";
 import { createSlackHost, type SlackTransport } from "./slack/host.ts";
 import { fakeSlackApi } from "./slack/fakeSlackApi.ts";
+import { modelShortcut } from "./slack/modelShortcut.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
 import { startSlackThread } from "./slack/start.ts";
 import { callTool } from "./toolServer.ts";
@@ -3301,6 +3302,7 @@ async function relayedSlack(
       },
     },
     store: new BridgeStore(db),
+    onInteraction: modelShortcut(slackParts.adapter.webClient, bridge, () => {}),
     chat,
     log: () => {},
     sleep: options.sleep ?? (async () => {}),
@@ -4840,4 +4842,116 @@ it("doesn't forward a request to the old provider if T3 is busy", async () => {
   assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_send"));
   t3.finish("run-1", "completed", "Done.");
   await bridge.idle();
+});
+
+it("relays a Slack message shortcut and applies a private, single-use selection to the original Sprite", async () => {
+  const api = await fakeSlackApi({
+    "views.open": () => ({ ok: true, view: { id: "V1" } }),
+    "chat.postEphemeral": () => ({ ok: true }),
+  });
+  const { t3, went } = machineT3();
+  const { bridge, db, store } = harness(undefined, {
+    t3,
+    routes: [{ channelId: "C1", projectId: PROJECT, environmentId: "sprite" }],
+  });
+  const slack = await relayedSlack(bridge, db, { apiUrl: api.apiUrl });
+  try {
+    await bridge.receive(event("100.1"));
+    t3.finish("run-1", "completed", "Done.");
+    await bridge.idle();
+    const callback_id = "office_switch_model";
+    let id = 0;
+    const interact = async (payload: Record<string, unknown>) => {
+      slack.push([
+        {
+          id: "row-" + ++id,
+          kind: "interaction",
+          retryNum: 0,
+          contentType: "application/x-www-form-urlencoded",
+          rawBody: new URLSearchParams({
+            payload: JSON.stringify({ team: { id: "T1" }, user: { id: "U1" }, ...payload }),
+          }).toString(),
+        },
+      ]);
+      await slack.idle();
+    };
+    const open = async (ts: string, thread_ts?: string) => {
+      await interact({
+        type: "message_action",
+        callback_id,
+        channel: { id: "C1" },
+        trigger_id: "trigger",
+        message_ts: ts,
+        message: { ts, thread_ts },
+      });
+      const call = api.calls.at(-1)!;
+      assert.strictEqual(call.method, "views.open");
+      assert.strictEqual(call.args.trigger_id, "trigger");
+      return JSON.parse(call.args.view!);
+    };
+    const view = await open("100.3", "100.1");
+    assert.deepStrictEqual(
+      view.blocks[0].element.options.map((o: { value: string }) => o.value),
+      ["neon", "astra", "opus", "fable"],
+    );
+    assert.notInclude(JSON.stringify(view), store.binding("slack:C1:100.1")!.chatKey);
+    const submit = (value: string, user = "U1", team = "T1") =>
+      interact({
+        type: "view_submission",
+        user: { id: user },
+        team: { id: team },
+        view: {
+          callback_id,
+          private_metadata: view.private_metadata,
+          state: { values: { model: { pick: { selected_option: { value } } } } },
+        },
+      });
+    await submit("neon", "U2");
+    await submit("neon", "U1", "T2");
+    await submit("terra");
+    assert.isEmpty(went("t3_thread_configure"));
+    await submit("neon");
+    await submit("fable");
+    assert.deepStrictEqual(went("t3_thread_configure"), ["sprite", "sprite"]);
+    assert.deepStrictEqual(went("t3_thread_launch"), ["sprite"]);
+    assert.isEmpty(went("t3_thread_send"));
+    const set = t3.calls.find((c) => c.tool === "t3_thread_configure" && c.args.modelSelection);
+    assert.deepStrictEqual(set?.args, {
+      threadId: THREAD,
+      modelSelection: {
+        instanceId: "antigravity",
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      },
+    });
+    assert.isTrue(store.modelSwitched("slack:C1:100.1"));
+    const notice = api.calls.filter((c) => c.method === "chat.postEphemeral");
+    assert.lengthOf(notice, 1);
+    assert.include(notice[0]!.args, { channel: "C1", thread_ts: "100.1", user: "U1" });
+    assert.include(notice[0]!.args.text, "Gemini 4 Neon");
+    assert.isDefined((await open("100.1")).submit);
+    assert.isUndefined((await open("999.1")).submit);
+  } finally {
+    await slack.close();
+    await api.close();
+  }
+});
+
+it("refuses changed bindings, muted threads, unauthorized users and busy turns in the picker", async () => {
+  const { bridge, t3, store } = harness();
+  await bridge.receive(event("100.1"));
+  t3.finish("run-1", "completed", "Done.");
+  await bridge.idle();
+  const key = "slack:C1:100.1";
+  const select = bridge.modelPicker(key, "U1")!;
+  assert.include(await bridge.modelPicker(key, "U2")!("opus"), "access");
+  t3.options.activeRunId = "run-2";
+  assert.include(await select("neon"), "working");
+  store.setMuted(key, true);
+  assert.isUndefined(bridge.modelPicker(key, "U1"));
+  assert.include(await select("neon"), "changed");
+  store.setMuted(key, false);
+  store.setThreadEnvironment(THREAD, "elsewhere");
+  assert.include(await select("astra"), "changed");
+  assert.isFalse(t3.calls.some((c) => c.tool === "t3_thread_configure"));
 });

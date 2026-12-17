@@ -23,6 +23,7 @@ import { type LinearApi, issueKeyOf, linearPlatform, sessionIdOf } from "./linea
 import { authRetry, retryMethods, startInBackground } from "./linear/startup.ts";
 import { handlingLinearEvents } from "./linear/stop.ts";
 import { imessagePlatform } from "./imessage/platform.ts";
+import { modelShortcut } from "./slack/modelShortcut.ts";
 import { slackAppManifest } from "./slack/manifest.ts";
 import { type ChatPlatform, reactOn } from "./platform.ts";
 import {
@@ -630,12 +631,13 @@ async function start(): Promise<void> {
   scheduleWakes?.start();
   // Office's relay sends what Slack posted while the bridge was down first, then live traffic.
   const slackRelay =
-    slack && running && officeApi
+    slack && slackParts && running && officeApi
       ? connectSlackRelay({
           transport: config.slack.transport,
           source: officeApi,
           store,
           chat: running,
+          onInteraction: modelShortcut(slackParts.adapter.webClient, core, log),
           log,
         })
       : undefined;
