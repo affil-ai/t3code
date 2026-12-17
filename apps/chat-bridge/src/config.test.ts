@@ -137,14 +137,18 @@ it("uses Socket Mode for Slack unless told to read Office's relay", () => {
   assert.throws(() => parseConfig({ ...base, slack: { transport: "http" } }), /slack.transport/);
 });
 
-it("requires explicit destinations and valid Slack connection buttons", () => {
-  const base = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
-  for (const via of [{}, { "bad/id": "Fly 1" }, { fly: "" }, { fly: "x".repeat(71) }]) {
-    assert.throws(
-      () => parseConfig({ ...base, slack: { threadConnections: { targets: ["web"], via } } }),
-      /threadConnections/,
-    );
-  }
+it("ignores legacy Slack machine buttons without losing the other settings", () => {
+  const config = parseConfig({
+    t3Url: "http://x",
+    channelProjects: [],
+    allowedUserIds: [],
+    slack: {
+      transport: "office-relay",
+      threadConnections: { targets: ["web", "shared"], via: { fly: "Fly 1", other: "Other" } },
+    },
+  });
+  assert.strictEqual(config.slack.transport, "office-relay");
+  assert.notProperty(config.slack, "threadConnections");
 });
 
 it("reads former default models and rejects malformed ones", () => {

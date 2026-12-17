@@ -1,7 +1,6 @@
 import type { Chat } from "chat";
 import { assert, it } from "vite-plus/test";
 
-import { parseConfig } from "../config.ts";
 import { fakeSlackApi } from "./fakeSlackApi.ts";
 import { slackEligibility, slackPlatform } from "./platform.ts";
 
@@ -643,7 +642,7 @@ it("doesn't count Slackbot as a person", async () => {
   }
 });
 
-it("offers linked routes only for configured internal channels and preserves direct opening", async () => {
+it("shows exactly one Open in T3 Code button for internal threads, including shared Sprites", async () => {
   const { api, host } = await hostOn({
     "auth.test": () => ({ ok: true, team_id: "T1", user_id: "UBOT" }),
     "users.info": (args) => ({
@@ -668,59 +667,34 @@ it("offers linked routes only for configured internal channels and preserves dir
     await launch("slack:CEXTERNAL:100.3", "private", "sprite", "U1");
     await launch("slack:D1:100.4", "dm", "sprite", "U1");
     await launch("slack:D2:100.5", "private", "sprite", "UGUEST");
-    const config = parseConfig({
-      t3Url: "http://localhost",
-      channelProjects: [],
-      allowedUserIds: [],
-      slack: {
-        threadConnections: {
-          targets: ["sprite", "web"],
-          via: { fly: "Fly 1", jenny: "Jenny", john: "John" },
-        },
-      },
-    });
-    const routed = slackPlatform({
-      host: () => host,
-      localEnvironmentId: "fly",
-      access: { allowedUserIds: [] },
-      channelRoutes: [],
-      threadConnections: config.slack.threadConnections,
-    }).threadStarted!;
-    await routed("slack:C1:200.1", "mcp:launch:a%3Ab", "sprite", "U1");
-    await routed("slack:C1:200.2", "web.1", "web", "U1");
-    await routed("slack:C1:200.3", "personal", "jenny", "U1");
-    await routed("slack:D1:200.4", "private", "sprite", "U1");
-    await routed("slack:CEXTERNAL:200.5", "external", "sprite", "U1");
+    await launch("slack:C1:200.1", "web.1", "web", "U1");
+    await launch("slack:C1:200.2", "personal", "personal-sprite", "U1");
     const posts = api.calls.filter((call) => call.method === "chat.postMessage");
-    assert.lengthOf(posts, 7);
-    const actions = JSON.parse(posts[3]!.args.blocks!)[1].elements;
-    assert.deepEqual(
-      actions.map((button: { url: string }) => button.url),
-      [
-        "https://app.t3.codes/linked/fly/sprite/mcp%3Alaunch%3Aa%253Ab?connect=true",
-        "https://app.t3.codes/linked/jenny/sprite/mcp%3Alaunch%3Aa%253Ab?connect=true",
-        "https://app.t3.codes/linked/john/sprite/mcp%3Alaunch%3Aa%253Ab?connect=true",
-        "https://app.t3.codes/threads/sprite/mcp%3Alaunch%3Aa%253Ab",
-      ],
-    );
-    assert.equal(new Set(actions.map((b: { action_id: string }) => b.action_id)).size, 4);
-    assert.equal(
-      JSON.parse(posts[4]!.args.blocks!)[1].elements[2].url,
-      "https://app.t3.codes/linked/john/web/web%2E1?connect=true",
-    );
-    for (const post of posts.slice(5)) assert.notInclude(post.args.blocks!, "/linked/");
+    const paths = [
+      "sprite/mcp%3Alaunch%3Aa%253Ab",
+      "fly/thread%2E2",
+      "sprite/dm",
+      "web/web%2E1",
+      "personal-sprite/personal",
+    ];
+    assert.lengthOf(posts, paths.length);
+    for (const [index, post] of posts.entries()) {
+      const blocks = JSON.parse(post.args.blocks!);
+      assert.lengthOf(blocks, 1);
+      assert.equal(blocks[0].type, "section");
+      assert.equal(blocks[0].text.text, "*Office chat started*");
+      assert.deepEqual(blocks[0].accessory, {
+        url: `https://app.t3.codes/threads/${paths[index]}`,
+        type: "button",
+        action_id: "open_t3_thread",
+        text: { type: "plain_text", text: "Open in T3 Code" },
+      });
+      assert.notInclude(post.args.blocks!, "Via ");
+    }
     assert.equal(posts[2]!.args.channel, "D1");
     const first = posts[0]!.args;
     assert.equal(first.channel, "C1");
     assert.equal(first.thread_ts, "100.1");
-    const block = JSON.parse(first.blocks!)[0];
-    assert.equal(block.text.text, "*Office chat started*");
-    assert.equal(block.accessory.text.text, "Open in T3 Code");
-    assert.equal(block.accessory.url, "https://app.t3.codes/threads/sprite/mcp%3Alaunch%3Aa%253Ab");
-    assert.equal(
-      JSON.parse(posts[1]!.args.blocks!)[0].accessory.url,
-      "https://app.t3.codes/threads/fly/thread%2E2",
-    );
   } finally {
     await api.close();
   }

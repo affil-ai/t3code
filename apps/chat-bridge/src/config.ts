@@ -101,11 +101,6 @@ export interface BridgeConfig {
 }
 
 export interface SlackConfig {
-  /** Hosts that already link to each listed target and can pair a client on request. */
-  readonly threadConnections?: {
-    readonly targets: ReadonlyArray<string>;
-    readonly via: Readonly<Record<string, string>>;
-  };
   /**
    * `socket` (the default): the bridge's own Socket Mode connection, with
    * SLACK_APP_TOKEN. `office-relay`: Office keeps the Slack app's Request URLs,
@@ -372,28 +367,6 @@ function parseLinear(raw: unknown): LinearConfig | undefined {
   };
 }
 
-function parseThreadConnections(raw: unknown): NonNullable<SlackConfig["threadConnections"]> {
-  if (!isRecord(raw) || !isRecord(raw.via))
-    return fail("slack.threadConnections requires targets and a via map.");
-  const targets = stringList(raw.targets, "slack.threadConnections.targets");
-  const entries = Object.entries(raw.via);
-  if (!targets.length || !entries.length || entries.length > 24)
-    return fail("slack.threadConnections needs targets and 1–24 connections.");
-  const via = Object.fromEntries(
-    entries.map(([id, label]) => {
-      if (
-        !/^[a-zA-Z0-9_-]+$/.test(id) ||
-        typeof label !== "string" ||
-        !label.trim() ||
-        label.length > 70
-      )
-        return fail("Invalid slack.threadConnections environment ID or button label.");
-      return [id, label.trim()] as const;
-    }),
-  );
-  return { targets, via };
-}
-
 function parseSlack(raw: unknown, pools: Pools = {}): SlackConfig {
   if (raw === undefined) return { transport: "socket", deliverBots: [], adoptOwnThreads: false };
   if (!isRecord(raw)) return fail("slack must be an object.");
@@ -405,9 +378,6 @@ function parseSlack(raw: unknown, pools: Pools = {}): SlackConfig {
     deliverBots:
       raw.deliverBots === undefined ? [] : stringList(raw.deliverBots, "slack.deliverBots"),
     adoptOwnThreads: raw.adoptOwnThreads === true,
-    ...(raw.threadConnections === undefined
-      ? {}
-      : { threadConnections: parseThreadConnections(raw.threadConnections) }),
     ...(raw.memberChannels === undefined
       ? {}
       : {
