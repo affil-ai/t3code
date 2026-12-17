@@ -452,6 +452,7 @@ async function start(): Promise<void> {
   const tools = await startToolServer(
     {
       bindingByChatKey: (chatKey) => store.bindingByChatKey(chatKey),
+      slackLookup: slack ? { host: slack, store, localEnvironmentId, t3 } : undefined,
       workspaceRoots: (threadId) => threads.workspaceRoots(threadId),
       machineFile: (threadId) => {
         const environmentId = threads.environmentOf(threadId);

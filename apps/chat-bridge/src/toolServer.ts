@@ -32,6 +32,7 @@ import {
 import { MachineFileError } from "./machineFiles.ts";
 import type { Binding } from "./store.ts";
 import { SLACK_ACKNOWLEDGE } from "./slack/platform.ts";
+import { resolveSlackThread, type SlackLookup } from "./slack/resolveThread.ts";
 import { SLACK_REPLY_STYLE } from "./slack/replyStyle.ts";
 
 const MAX_FILES = 10;
@@ -43,6 +44,7 @@ const MESSAGE_ID = /^[\w.:-]{1,100}$/;
 const EMOJI = /^:?[a-z0-9_+'-]+:?$/;
 
 export interface ToolDeps {
+  readonly slackLookup?: SlackLookup | undefined;
   readonly bindingByChatKey: (chatKey: string) => Binding | undefined;
   /** Folders the thread may share files from. */
   readonly workspaceRoots: (threadId: string) => Promise<ReadonlyArray<string>>;
@@ -183,6 +185,30 @@ const ORCHESTRATOR_ASK_TOOL = {
   },
 };
 
+const RESOLVE_SLACK_THREAD = {
+  name: "slack_resolve_thread",
+  description:
+    "Find the exact T3 environment and thread bound to an Affil Slack parent or reply URL. Use before contacting a Slack-linked agent. Verify expectedThread immediately before sending. Never choose by title. Does not send or grant access.",
+  annotations: { readOnlyHint: true },
+  inputSchema: {
+    type: "object" as const,
+    properties: {
+      permalink: {
+        type: "string",
+        description:
+          "Original https://affilai.slack.com/archives/... link, including thread_ts for a reply.",
+      },
+      expectedThread: {
+        type: "string",
+        description:
+          "Full t3-thread://v2/<environmentId>/<threadId> link to verify. A mismatch fails.",
+      },
+    },
+    required: ["permalink"],
+    additionalProperties: false,
+  },
+};
+
 const SLACK_START_TOOL = {
   name: "slack_start",
   description:
@@ -262,6 +288,11 @@ const TOOLS = [
       type: "object" as const,
       properties: {
         chatKey: { type: "string", description: "The chat key from the chat message." },
+        slackPermalink: {
+          type: "string",
+          description:
+            "For a Slack handoff, pass the original permalink. Rejects a different Slack destination.",
+        },
         kind: { type: "string", enum: [...POST_KINDS], description: "What the post is for." },
         text: { type: "string", maxLength: MAX_TEXT },
         files: {
@@ -452,6 +483,15 @@ export async function callTool(
       if (deps.startLinear === undefined) return text("Linear isn't set up on this bridge.", true);
       return text(await deps.startLinear(linearStartRequest(args)));
     }
+    if (name === "slack_resolve_thread") {
+      if (!deps.slackLookup) return text("Slack lookup is unavailable.", true);
+      const route = await resolveSlackThread(
+        deps.slackLookup,
+        stringArg(args, "permalink") ?? "",
+        stringArg(args, "expectedThread"),
+      );
+      return text(JSON.stringify(route));
+    }
     if (name === "slack_start") {
       if (deps.startSlack === undefined) return text("Slack isn't set up on this bridge.", true);
       return text(await deps.startSlack(slackStartRequest(args)));
@@ -512,6 +552,15 @@ export async function callTool(
             throw error;
           }
         }
+      }
+      if (args.slackPermalink !== undefined) {
+        if (!deps.slackLookup) return text("Slack lookup is unavailable. Nothing posted.", true);
+        await resolveSlackThread(
+          deps.slackLookup,
+          stringArg(args, "slackPermalink") ?? "",
+          undefined,
+          binding,
+        );
       }
       // Posted as before whatever its kind: on Linear and Office the run's final message stays the answer.
       await deps.post({
@@ -589,6 +638,7 @@ export async function callTool(
 const INSTRUCTIONS = [
   "Some threads take their messages from a chat, such as a Slack thread, an iMessage conversation, a Linear agent session or an Office chat. Their turns start with the chat message and carry a chat key, which every chat tool takes.",
   `In Slack and iMessage, only chat_post reaches the chat. Post with a kind: question when you need a person to decide or tell you something, blocked when you can't go on until someone acts, done with the result once the request is finished, answer for a direct reply to something a person asked you. Between those, work silently, and post a result once you have it in place of a promise to report later. Read every message; post only for those addressed to you that need your answer. ${FALLBACK_RULE}`,
+  "For cross-thread Slack handoffs, use slack_resolve_thread with the original permalink and verify expectedThread before sending. Include the original link. The receiving agent verifies its own link and passes slackPermalink to chat_post. Stop on a failed check. Never route by title.",
   `In a Slack thread: ${SLACK_ACKNOWLEDGE} In a Slack thread, or a chat linked to one: ${SLACK_REPLY_STYLE}`,
   `In Linear and Office, your final message in each run is posted to the chat. ${QUIET_RULES}`,
   "The thread's first turn says how its chat works: how to mention people, and which of these tools it supports.",
@@ -602,6 +652,7 @@ function mcpServer(deps: ToolDeps): Server {
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
       ...TOOLS,
+      ...(deps.slackLookup ? [RESOLVE_SLACK_THREAD] : []),
       ...(deps.startLinear === undefined ? [] : [LINEAR_START_TOOL]),
       ...(deps.startSlack === undefined ? [] : [SLACK_START_TOOL]),
       ...(deps.askOrchestrator === undefined ? [] : [ORCHESTRATOR_ASK_TOOL]),

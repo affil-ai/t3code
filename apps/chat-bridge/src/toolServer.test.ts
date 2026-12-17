@@ -508,8 +508,176 @@ it("sends a chat's request to the orchestrator once", async () => {
     text: "Deploy?",
   });
   assert.isUndefined(own.isError);
-  assert.deepStrictEqual(asked[1], { threadId: "mcp:abc", text: "Deploy?", environmentId: "env-1" });
+  assert.deepStrictEqual(asked[1], {
+    threadId: "mcp:abc",
+    text: "Deploy?",
+    environmentId: "env-1",
+  });
   const neither = await callTool(withOrchestrator, "orchestrator_ask", { text: "x" });
   assert.isTrue(neither.isError);
   assert.lengthOf(asked, 2);
+});
+
+const parent = "https://affilai.slack.com/archives/C123/p1700000000000001";
+const reply =
+  "https://affilai.slack.com/archives/C123/p1700000000000002?thread_ts=1700000000.000001&cid=C123";
+const key = "slack:C123:1700000000.000001";
+function lookupHarness() {
+  const { deps, posts } = harness();
+  const binding = {
+    ...deps.bindingByChatKey("key-1")!,
+    channelId: "C123",
+    chatThreadKey: key,
+    threadId: "mcp:launch:a%3Ab",
+  };
+  const reads: Array<string | undefined> = [];
+  const lookup: NonNullable<ToolDeps["slackLookup"]> = {
+    host: {
+      isMemberChannel: async (channel) => channel === "C123",
+      messageRoot: async () => "1700000000.000001",
+    },
+    store: {
+      binding: (address) => (address === key ? binding : undefined),
+      threadEnvironment: () => "web",
+      recipients: () => [key],
+    },
+    t3: {
+      async call<T>(
+        tool: string,
+        args: Record<string, unknown>,
+        options?: { environmentId?: string | undefined },
+      ) {
+        assert.equal(tool, "t3_thread_read");
+        reads.push(options?.environmentId);
+        return { thread: { threadId: args.threadId, archived: false } } as T;
+      },
+    },
+    localEnvironmentId: "fly",
+  };
+  const tools = {
+    ...deps,
+    slackLookup: lookup,
+    bindingByChatKey: (chat: string) => (chat === "key-1" ? binding : undefined),
+  };
+  return { tools, lookup, reads, posts, binding };
+}
+
+it("resolves parents and replies to the same exact T3 thread without sharing chat keys", async () => {
+  const { tools, lookup, reads, posts, binding } = lookupHarness();
+  for (const permalink of [parent, reply, reply.split("?")[0]]) {
+    const result = await callTool(tools, "slack_resolve_thread", { permalink });
+    assert.isUndefined(result.isError);
+    assert.deepEqual(JSON.parse(textOf(result)), {
+      channelId: "C123",
+      threadTs: "1700000000.000001",
+      threadId: binding.threadId,
+      environmentId: "web",
+      link: "t3-thread://v2/web/mcp:launch:a%3Ab",
+    });
+  }
+  const local = {
+    ...tools,
+    slackLookup: { ...lookup, store: { ...lookup.store, threadEnvironment: () => undefined } },
+  };
+  assert.isUndefined(
+    (
+      await callTool(local, "slack_resolve_thread", {
+        permalink: parent,
+        expectedThread: "t3-thread://v2/fly/mcp:launch:a%3Ab",
+      })
+    ).isError,
+  );
+  assert.deepEqual(reads, ["web", "web", "web", undefined]);
+  assert.lengthOf(posts, 0);
+});
+
+it("rejects mismatched recipients, ambiguous links, external channels and invalid Slack roots", async () => {
+  const { tools, reads, posts } = lookupHarness();
+  for (const permalink of [
+    reply.replace("affilai.", "another."),
+    reply.replace("C123", "D123"),
+    reply + "&thread_ts=1700000000.000001",
+    reply.replace("cid=C123", "cid=C456"),
+    reply.replace("000001", "000099"),
+    reply + "&message_ts=123",
+    parent.replace("C123", "C456"),
+    "Yahoo Finance",
+  ]) {
+    assert.isTrue((await callTool(tools, "slack_resolve_thread", { permalink })).isError);
+  }
+  for (const expectedThread of [
+    "t3-thread://v2/shared/mcp:launch:a%3Ab",
+    "t3-thread://v2/web/another",
+    null,
+    "",
+  ]) {
+    assert.isTrue(
+      (await callTool(tools, "slack_resolve_thread", { permalink: reply, expectedThread })).isError,
+    );
+  }
+  assert.lengthOf(reads, 0);
+  assert.lengthOf(posts, 0);
+});
+
+it("stops on an unbound, muted, stale, unreachable, archived or concurrently moved route", async () => {
+  const { tools, lookup, binding } = lookupHarness();
+  let remote = "web";
+  const failures = [
+    { ...lookup, host: { ...lookup.host, messageRoot: async () => undefined } },
+    { ...lookup, store: { ...lookup.store, binding: () => undefined } },
+    { ...lookup, store: { ...lookup.store, binding: () => ({ ...binding, muted: true }) } },
+    {
+      ...lookup,
+      t3: {
+        call: async () => {
+          throw Error("unreachable");
+        },
+      },
+    },
+    {
+      ...lookup,
+      t3: {
+        call: async <T>() => ({ thread: { threadId: binding.threadId, archived: true } }) as T,
+      },
+    },
+    {
+      ...lookup,
+      t3: { call: async <T>() => ({ thread: { threadId: "elsewhere", archived: false } }) as T },
+    },
+    {
+      ...lookup,
+      store: { ...lookup.store, threadEnvironment: () => remote },
+      t3: {
+        call: async <T>() => {
+          remote = "shared";
+          return { thread: { threadId: binding.threadId, archived: false } } as T;
+        },
+      },
+    },
+  ];
+  for (const slackLookup of failures) {
+    const result = await callTool({ ...tools, slackLookup }, "slack_resolve_thread", {
+      permalink: parent,
+    });
+    assert.isTrue(result.isError);
+    assert.notInclude(textOf(result), binding.chatKey);
+  }
+});
+
+it("checks the actual Slack destination before a handoff post and refuses cross-posts", async () => {
+  const { tools, lookup, binding, posts } = lookupHarness();
+  const args = { chatKey: binding.chatKey, kind: "answer", text: "result", slackPermalink: reply };
+  for (const targets of [
+    [],
+    ["slack:C123:1700000000.000003"],
+    [key, "slack:C999:1700000000.000003"],
+  ]) {
+    const slackLookup = { ...lookup, store: { ...lookup.store, recipients: () => targets } };
+    assert.isTrue((await callTool({ ...tools, slackLookup }, "chat_post", args)).isError);
+  }
+  const wrong = { ...tools, bindingByChatKey: () => ({ ...binding, threadId: "different" }) };
+  assert.isTrue((await callTool(wrong, "chat_post", args)).isError);
+  assert.lengthOf(posts, 0);
+  assert.isUndefined((await callTool(tools, "chat_post", args)).isError);
+  assert.lengthOf(posts, 1);
 });

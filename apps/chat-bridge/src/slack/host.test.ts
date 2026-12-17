@@ -699,3 +699,23 @@ it("shows exactly one Open in T3 Code button for internal threads, including sha
     await api.close();
   }
 });
+
+it("checks an exact reply against its parent even when a bot posted it", async () => {
+  const root = "1700000000.000111";
+  const reply = "1700000000.000222";
+  const { api, host } = await hostOn({
+    "conversations.replies": () => ({
+      ok: true,
+      messages: [{ ts: root }, { ts: reply, thread_ts: root, bot_id: "BTEST" }],
+    }),
+  });
+  try {
+    assert.equal(await host.messageRoot("C123", reply, root), root);
+    assert.equal(await host.messageRoot("C123", root), root);
+    assert.isUndefined(await host.messageRoot("C123", "1700000000.000333", root));
+    const call = api.calls.find((x) => x.method === "conversations.replies")!;
+    assert.deepInclude(call.args, { channel: "C123", ts: root, oldest: reply, latest: reply });
+  } finally {
+    await api.close();
+  }
+});

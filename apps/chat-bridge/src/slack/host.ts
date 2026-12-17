@@ -145,6 +145,12 @@ export interface SlackChatHost {
    * is logged and skipped. Absent with Office's relay, which keeps every event.
    */
   readonly missedEvents: ((request: MissedRequest) => Promise<Array<InboundEvent>>) | undefined;
+  /** Resolve a permalink from the message Slack returns, including bot-authored replies. */
+  readonly messageRoot: (
+    channel: string,
+    ts: string,
+    parent?: string,
+  ) => Promise<string | undefined>;
   /**
    * One message read back from Slack as the event it would have arrived as,
    * for `resend-slack`; undefined when Slack has no such message or it is a bot's.
@@ -790,19 +796,22 @@ export function createSlackHost(options: SlackChatHostOptions): {
     return events.toSorted((a, b) => Number(a.messageId) - Number(b.messageId));
   };
 
-  const messageEvent = async (channel: string, ts: string) => {
+  const rawMessage = async (channel: string, ts: string, parent = ts) => {
     // With `ts` as both bounds Slack returns the message, and its thread's parent when it is a reply.
     const result = await slack.webClient.conversations.replies({
       channel,
-      ts,
+      ts: parent,
       oldest: ts,
       latest: ts,
       inclusive: true,
       limit: 2,
     });
-    const raw = ((result.messages ?? []) as Array<SlackRawMessage & { thread_ts?: string }>).find(
+    return ((result.messages ?? []) as Array<SlackRawMessage & { thread_ts?: string }>).find(
       (message) => message.ts === ts,
     );
+  };
+  const messageEvent = async (channel: string, ts: string) => {
+    const raw = await rawMessage(channel, ts);
     if (raw === undefined) return undefined;
     const message = await parsed(channel, raw);
     // Routed as a live delivery would be: a mention or direct message is addressed, and may start a thread.
@@ -1105,6 +1114,10 @@ export function createSlackHost(options: SlackChatHostOptions): {
         await chat.thread(chatThreadKey).subscribe();
       },
       missedEvents: transport.kind === "office-relay" ? undefined : missedEvents,
+      messageRoot: async (channel, ts, parent) => {
+        const raw = await rawMessage(channel, ts, parent);
+        return raw?.thread_ts ?? raw?.ts;
+      },
       messageEvent,
     };
   };
