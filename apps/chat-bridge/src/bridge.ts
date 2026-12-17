@@ -43,6 +43,7 @@ import {
   RetryAfter,
   type ThreadRoute,
 } from "./platform.ts";
+import { T3ToolError } from "./t3Client.ts";
 import { RunFeed } from "./runFeed.ts";
 import { checkSlackTable, slackReplyNote } from "./slack/replyStyle.ts";
 import type {
@@ -1633,7 +1634,7 @@ export class Bridge {
     if (command !== undefined) return this.control(event, binding, command);
 
     // `!opus`, `!sol-high` or `!high` picks the model; the rest of the message is the request.
-    const switched = parseModelCommand(event.text);
+    const switched = fromBot ? { text: event.text } : parseModelCommand(event.text);
     if (switched.command !== undefined) event = { ...event, text: switched.text };
     const nothingElse = event.text === "" && event.files.length === 0;
 
@@ -1651,7 +1652,23 @@ export class Bridge {
           await this.notify(event, resolved.error);
           return { type: "noted", threadId: binding.threadId };
         }
-        await this.threads.setModel(binding.threadId, resolved.selection);
+        try {
+          await this.threads.setModel(binding.threadId, resolved.selection);
+        } catch (error) {
+          if (
+            !(
+              error instanceof T3ToolError &&
+              error.code === "invalid_request" &&
+              error.message.includes("has an active turn")
+            )
+          )
+            throw error;
+          await this.notify(
+            event,
+            "This thread is still working. Please resend your message when the current turn finishes. The model hasn't changed.",
+          );
+          return { type: "noted", threadId: binding.threadId };
+        }
         // Remembered even when the chat's model is unknown right now, so a later follow
         // never mistakes this pick for a thread stuck on a former default.
         this.store.markModelSwitched(binding.chatThreadKey);

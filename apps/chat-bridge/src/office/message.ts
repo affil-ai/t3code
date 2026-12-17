@@ -103,6 +103,7 @@ export function requestNote(request: PreparedRequest): string {
 /** Retired model names, with the model each chat moved to. */
 const RETIRED_MODELS: Readonly<Record<string, string>> = {
   "claude-opus-5.5": "claude-opus-5-5",
+  "claude-fable-5.2": "claude-fable-5-2",
   "claude-fable-5.1": "claude-fable-5-1",
   "claude-opus-5": "claude-opus-5-5",
   "claude-fable-5": "claude-fable-5-1",
@@ -115,6 +116,17 @@ const RETIRED_MODELS: Readonly<Record<string, string>> = {
 
 /** Stock models outside the `!model` names, with the effort Office starts them at. */
 const OTHER_MODELS: Readonly<Record<string, ModelSelection>> = {
+  // Preserve versioned Office picker selections when the short command names advance.
+  "gpt-6-astra": {
+    instanceId: "codex",
+    model: "gpt-6-astra",
+    options: [{ id: "reasoningEffort", value: "medium" }],
+  },
+  "claude-fable-5-1": {
+    instanceId: "claudeAgent",
+    model: "claude-fable-5-1",
+    options: [{ id: "effort", value: "medium" }],
+  },
   "gpt-6-luna": {
     instanceId: "codex",
     model: "gpt-6-luna",

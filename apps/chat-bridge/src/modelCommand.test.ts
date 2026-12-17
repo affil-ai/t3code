@@ -40,7 +40,7 @@ it("leaves unknown words, bad efforts and code alone", () => {
   }
 });
 
-it("puts GPT models on Codex and the rest on Claude, each at its own effort", () => {
+it("puts GPT models on Codex and Opus and GLM on Claude, each at its own effort", () => {
   assert.deepStrictEqual(resolveModelCommand({ model: "sol", typed: "!sol" }, opus), {
     selection: {
       instanceId: "codex",
@@ -67,4 +67,21 @@ it("changes only the effort for an effort alone", () => {
     error: "GLM 5.3 has no effort setting.",
   });
   assert.strictEqual(describeModel(opus), "Claude Opus 5.5, medium effort");
+});
+
+it("keeps non-effort settings and rejects unsupported Neon effort", () => {
+  const tier = { id: "serviceTier", value: "default" };
+  const current = {
+    instanceId: "codex",
+    model: "gpt-6.3-astra",
+    options: [tier, { id: "reasoningEffort", value: "medium" }],
+  };
+  assert.deepStrictEqual(resolveModelCommand({ typed: "!high", effort: "high" }, current), {
+    selection: { ...current, options: [tier, { id: "reasoningEffort", value: "high" }] },
+  });
+  assert.property(
+    resolveModelCommand({ typed: "!neon-max", model: "neon", effort: "max" }, current),
+    "error",
+  );
+  assert.deepStrictEqual(parseModelCommand("!constructor"), { text: "!constructor" });
 });

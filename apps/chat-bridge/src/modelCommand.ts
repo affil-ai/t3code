@@ -1,6 +1,6 @@
 /**
  * Office's model switch (`!opus`, `!sol-high`, `!high`), anywhere in a message.
- * A thread can change provider: GPT models run on Codex, every other model on Claude.
+ * Each name selects a provider as well as a model.
  */
 
 /** A T3 model selection, as `t3_thread_launch` and `t3_thread_configure` take it. */
@@ -20,6 +20,12 @@ interface ModelEntry {
 
 /** The names people type, and the effort each starts at. */
 export const MODELS: Readonly<Record<string, ModelEntry>> = {
+  neon: {
+    instanceId: "antigravity",
+    model: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    effort: "high",
+  },
   opus: {
     instanceId: "claudeAgent",
     model: "claude-opus-5-5",
@@ -28,11 +34,11 @@ export const MODELS: Readonly<Record<string, ModelEntry>> = {
   },
   fable: {
     instanceId: "claudeAgent",
-    model: "claude-fable-5-1",
-    label: "Claude Fable 5.1",
+    model: "claude-fable-5-2",
+    label: "Claude Fable 5.2",
     effort: "medium",
   },
-  astra: { instanceId: "codex", model: "gpt-6-astra", label: "GPT-6 Astra", effort: "medium" },
+  astra: { instanceId: "codex", model: "gpt-6.3-astra", label: "GPT-6.3 Astra", effort: "medium" },
   sol: { instanceId: "codex", model: "gpt-6.1-sol", label: "GPT-6.1 Sol", effort: "high" },
   terra: { instanceId: "codex", model: "gpt-6.1-terra", label: "GPT-6.1 Terra", effort: "high" },
   glm: { instanceId: "claudeAgent", model: "z-ai/glm-5.3", label: "GLM 5.3" },
@@ -44,6 +50,7 @@ export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 const EFFORT_OPTION: Readonly<Record<string, string>> = {
   claudeAgent: "effort",
   codex: "reasoningEffort",
+  antigravity: "thought_level",
 };
 
 export interface ModelCommand {
@@ -75,18 +82,18 @@ export function parseModelCommand(text: string): {
   for (const match of text.matchAll(COMMAND)) {
     const word = match[1]!.toLowerCase();
     const suffix = match[2]?.toLowerCase();
-    const known =
-      word in MODELS ? suffix === undefined || isEffort(suffix) : !suffix && isEffort(word);
+    const known = Object.hasOwn(MODELS, word)
+      ? suffix === undefined || isEffort(suffix)
+      : !suffix && isEffort(word);
     if (!known || insideCode(text, match.index)) continue;
     const before = text.slice(0, match.index).replace(/[^\S\r\n]+$/, "");
     const after = text.slice(match.index + match[0].length).replace(/^[^\S\r\n]+/, "");
     const joined = before && after && !/\n$/.test(before) && !/^\n/.test(after) ? " " : "";
     return {
       text: (before + joined + after).trim(),
-      command:
-        word in MODELS
-          ? { model: word, effort: suffix, typed: match[0] }
-          : { effort: word, typed: match[0] },
+      command: Object.hasOwn(MODELS, word)
+        ? { model: word, effort: suffix, typed: match[0] }
+        : { effort: word, typed: match[0] },
     };
   }
   return { text };
@@ -108,15 +115,6 @@ export function effortOf(selection: ModelSelection): string | undefined {
   const id = EFFORT_OPTION[selection.instanceId];
   const value = selection.options?.find((option) => option.id === id)?.value;
   return typeof value === "string" ? value : undefined;
-}
-
-function withEffort(instanceId: string, model: string, effort: string | undefined): ModelSelection {
-  const id = EFFORT_OPTION[instanceId];
-  return {
-    instanceId,
-    model,
-    ...(effort === undefined || id === undefined ? {} : { options: [{ id, value: effort }] }),
-  };
 }
 
 const entryFor = (selection: ModelSelection) =>
@@ -142,5 +140,14 @@ export function resolveModelCommand(
   if (command.effort !== undefined && entry !== undefined && entry.effort === undefined) {
     return { error: `${entry.label} has no effort setting.` };
   }
-  return { selection: withEffort(instanceId, model, command.effort ?? entry?.effort) };
+  const id = EFFORT_OPTION[instanceId];
+  const effort = command.effort ?? entry?.effort;
+  if (instanceId === "antigravity" && effort === "max") {
+    return { error: "Gemini 4 Neon supports low, medium, high or xhigh." };
+  }
+  const options =
+    command.model === undefined ? (current.options ?? []).filter((option) => option.id !== id) : [];
+  if (id && effort) options.push({ id, value: effort });
+  if (command.model === "astra") options.push({ id: "serviceTier", value: "default" });
+  return { selection: { instanceId, model, ...(options.length ? { options } : {}) } };
 }

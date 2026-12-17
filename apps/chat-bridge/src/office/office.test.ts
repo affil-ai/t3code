@@ -1873,7 +1873,17 @@ it.each([
   ["team/gpt-6-astra", ASTRA],
   ["ops/gpt-6-astra", ASTRA],
   ["guest/gpt-6-astra", ASTRA],
-  ["astra", ASTRA],
+  [
+    "astra",
+    {
+      instanceId: "codex",
+      model: "gpt-6.3-astra",
+      options: [
+        { id: "reasoningEffort", value: "medium" },
+        { id: "serviceTier", value: "default" },
+      ],
+    },
+  ],
   ["claude_gpt/gpt-6.1-sol", SOL],
   ["codex_proxy/gpt-6.1-sol", SOL],
   ["ops2/gpt-6.1-sol", SOL],

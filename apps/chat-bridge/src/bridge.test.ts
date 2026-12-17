@@ -50,7 +50,7 @@ import {
 } from "./slack/relay.ts";
 import { MachinePools, type MachineLoad } from "./pool.ts";
 import { BridgeStore, ensureSchema } from "./store.ts";
-import type { T3Tools } from "./t3Client.ts";
+import { T3ToolError, type T3Tools } from "./t3Client.ts";
 import { type RunStatus, T3Threads } from "./threads.ts";
 
 /** Slack's wording, for helpers that format text without a connection. */
@@ -110,6 +110,7 @@ function fakeT3() {
     }>;
     /** T3 accepts the next attachment send, and its reply is lost on the way back. */
     loseAttachmentReply?: boolean;
+    busyModel?: boolean;
     /**
      * Reads return only the items after `afterPosition`, as T3's do. Off by default:
      * answers are listed before `later`, so most tests' positions move as runs answer.
@@ -267,6 +268,8 @@ function fakeT3() {
           }
           case "t3_thread_configure":
             if (args.modelSelection !== undefined) {
+              if (options.busyModel)
+                throw new T3ToolError(tool, "Thread has an active turn.", "invalid_request");
               modelSelection = args.modelSelection as Record<string, unknown>;
               return { sequence: 1 };
             }
@@ -1714,10 +1717,13 @@ it("switches a thread's model, provider included, from a follow-up", async () =>
   );
   assert.deepStrictEqual(configured.at(-1)?.args.modelSelection, {
     instanceId: "codex",
-    model: "gpt-6-astra",
-    options: [{ id: "reasoningEffort", value: "low" }],
+    model: "gpt-6.3-astra",
+    options: [
+      { id: "reasoningEffort", value: "low" },
+      { id: "serviceTier", value: "default" },
+    ],
   });
-  assert.strictEqual(posted.at(-1)?.text, "Switched to GPT-6 Astra, low effort.");
+  assert.strictEqual(posted.at(-1)?.text, "Switched to GPT-6.3 Astra, low effort.");
   // A switch with a request sends the request on the new model.
   await bridge.receive(event("100.3", { kind: "follow_up", text: "!high now the docs" }));
   const sent = t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!;
@@ -4792,4 +4798,46 @@ it("offers incoming Slack files to the bound Sprite on launch and follow-up", as
     assert.isUndefined(args.attachments);
   }
   bridge.stop();
+});
+
+it("launches on Neon and switches the same Slack thread without starting a turn", async () => {
+  const { bridge, t3, posted } = harness();
+  await bridge.receive(event("100.1", { text: "!neon check this" }));
+  const launch = t3.calls.find((call) => call.tool === "t3_thread_launch")!;
+  assert.deepStrictEqual(launch.args.modelSelection, {
+    instanceId: "antigravity",
+    model: "gemini-4-neon",
+    options: [{ id: "thought_level", value: "high" }],
+  });
+  assert.notInclude(String(launch.args.message), "!neon");
+  t3.finish("run-1", "completed", "Done.");
+  await bridge.idle();
+  for (const [index, [name, instanceId, model]] of [
+    ["fable", "claudeAgent", "claude-fable-5-2"],
+    ["opus", "claudeAgent", "claude-opus-5-5"],
+    ["astra", "codex", "gpt-6.3-astra"],
+    ["neon", "antigravity", "gemini-4-neon"],
+  ].entries()) {
+    await bridge.receive(
+      event("100." + (index + 2), { kind: "follow_up", addressed: false, text: "!" + name }),
+    );
+    const change = t3.calls
+      .filter((call) => call.tool === "t3_thread_configure" && call.args.modelSelection)
+      .at(-1)!;
+    assert.strictEqual(change.args.threadId, THREAD);
+    assert.include(change.args.modelSelection, { instanceId, model });
+    assert.match(posted.at(-1)!.text, /Switched to/);
+  }
+  assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_send"));
+});
+
+it("doesn't forward a request to the old provider if T3 is busy", async () => {
+  const { bridge, t3, posted } = harness();
+  await bridge.receive(event("100.1"));
+  t3.options.busyModel = true;
+  await bridge.receive(event("100.2", { kind: "follow_up", text: "!neon do this" }));
+  assert.include(posted.at(-1)!.text, "still working");
+  assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_send"));
+  t3.finish("run-1", "completed", "Done.");
+  await bridge.idle();
 });
