@@ -45,6 +45,7 @@ import {
   type ThreadRoute,
 } from "./platform.ts";
 import { T3ToolError } from "./t3Client.ts";
+import { slackRequestTag, VISIBLE_REPLY_RULE } from "./slack/visibleReply.ts";
 import { RunFeed } from "./runFeed.ts";
 import { checkSlackTable, slackReplyNote } from "./slack/replyStyle.ts";
 import type {
@@ -507,6 +508,12 @@ function turnText(
   if (!first && workRunning) lines.push(WORK_RUNNING_NOTE);
   const slack = slackReplyNote({ enteredThrough: event.chatThreadKey, first, destinations });
   if (slack !== undefined) lines.push(slack);
+  if (platform.id === "slack" && event.author.isBot !== true) {
+    lines.push(
+      VISIBLE_REPLY_RULE,
+      "Slack delivery reference: " + slackRequestTag(chatKey, event.eventId),
+    );
+  }
   return lines.join("\n");
 }
 
@@ -1397,8 +1404,24 @@ export class Bridge {
   }
 
   /** A chat message started, joined or answered this run, so the idle fallback may post its final message. */
-  private markChatRun(runId: string): void {
+  private markChatRun(runId: string, event?: InboundEvent, chatKey?: string): void {
+    if (
+      event &&
+      chatKey &&
+      event.chatThreadKey.startsWith("slack:") &&
+      event.author.isBot !== true
+    ) {
+      this.store.setMeta(
+        "slack_request:" + runId,
+        JSON.stringify([event.chatThreadKey, slackRequestTag(chatKey, event.eventId)]),
+      );
+    }
     this.store.setMeta(`chat_run:${runId}`, "1");
+  }
+
+  private isSlackRun(runId: string, chatThreadKey: string): boolean {
+    const saved = this.store.meta("slack_request:" + runId);
+    return saved !== undefined && JSON.parse(saved)[0] === chatThreadKey;
   }
 
   private isChatRun(runId: string): boolean {
@@ -1737,6 +1760,12 @@ export class Bridge {
       }
       const asking = this.asking(binding.chatThreadKey);
       if (asking !== undefined && !fromBot) return this.answerByText(binding, asking, event);
+      const active =
+        platform.id === "slack" ? await this.threads.activeRun(binding.threadId) : undefined;
+      const queue = active !== undefined && !this.isSlackRun(active, binding.chatThreadKey);
+      // Stock T3 attachment sends always steer. Hold the event in our durable inbox instead.
+      if (queue && event.files.length && this.threads.environmentOf(binding.threadId) === undefined)
+        throw new RetryAfter(5000, "Waiting for a private turn to finish before attaching files.");
       if (switched.command !== undefined) {
         const resolved = await this.applyModel(
           binding,
@@ -1773,6 +1802,7 @@ export class Bridge {
       // `background` holds the thread while its follow sees delegated work still going.
       const workRunning = [...this.background.values()].includes(binding.threadId);
       const sent = await this.threads.send({
+        ...(queue ? { queue: true } : {}),
         threadId: binding.threadId,
         text: turnText(
           platform,
@@ -1799,8 +1829,17 @@ export class Bridge {
         await this.dispatch(dispatch);
       }
       this.store.dropContext(kept.map((message) => message.eventId));
-      // A steered message can join a run someone started in T3; its answer is owed here too.
-      this.markChatRun(sent.runId);
+      // A desktop turn can start during dispatch. Never authorize its private final message.
+      if (
+        platform.id === "slack" &&
+        (sent.delivery === "steered" || sent.delivery === "sent") &&
+        !this.isSlackRun(sent.runId, binding.chatThreadKey)
+      ) {
+        this.store.deleteMeta("answer_wanted:" + binding.chatThreadKey);
+        this.log("Slack delivery raced a private turn. Automatic reply suppressed.");
+      } else {
+        this.markChatRun(sent.runId, event, binding.chatKey);
+      }
       this.owe({
         runId: sent.runId,
         threadId: binding.threadId,
@@ -1976,7 +2015,7 @@ export class Bridge {
         for (const each of this.store.bindingsForThread(started.threadId))
           this.store.markModelSwitched(each.chatThreadKey);
       if (owed !== undefined) {
-        this.markChatRun(owed.runId);
+        this.markChatRun(owed.runId, event, chatKey);
         for (const chatThreadKey of this.store.recipients(event.chatThreadKey))
           this.store.oweReply({ ...owed, chatThreadKey });
       }

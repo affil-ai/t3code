@@ -31,6 +31,7 @@ import {
 } from "./platform.ts";
 import { MachineFileError } from "./machineFiles.ts";
 import type { Binding } from "./store.ts";
+import { VISIBLE_REPLY_RULE } from "./slack/visibleReply.ts";
 import { SLACK_ACKNOWLEDGE } from "./slack/platform.ts";
 import { resolveSlackThread, type SlackLookup } from "./slack/resolveThread.ts";
 import { SLACK_REPLY_STYLE } from "./slack/replyStyle.ts";
@@ -64,6 +65,11 @@ export interface ToolDeps {
         | undefined)
     | undefined;
   readonly post: (message: OutboundMessage) => Promise<void>;
+  readonly postVisible?: (
+    binding: Binding,
+    requested: string,
+    message: OutboundMessage,
+  ) => Promise<string>;
   /** Reacts, or says why it didn't: a note for the agent in place of "Reacted". */
   readonly react: (reaction: Reaction) => Promise<string | undefined>;
   /**
@@ -294,6 +300,11 @@ const TOOLS = [
             "For a Slack handoff, pass the original permalink. Rejects a different Slack destination.",
         },
         kind: { type: "string", enum: [...POST_KINDS], description: "What the post is for." },
+        fromItemId: {
+          type: "string",
+          description:
+            'Slack only. Use "latest" or the exact ID of the public send_to_user item just displayed under **Slack reply** in this turn. Replaces text.',
+        },
         text: { type: "string", maxLength: MAX_TEXT },
         files: {
           type: "array",
@@ -528,7 +539,14 @@ export async function callTool(
       const requested = Array.isArray(args.files)
         ? (args.files as Array<Record<string, unknown>>)
         : [];
-      if (message === "" && requested.length === 0) return text("Pass text, files, or both.", true);
+      const visible = stringArg(args, "fromItemId")?.trim();
+      if (
+        args.fromItemId !== undefined &&
+        (!visible || message || !deps.postVisible || !binding.chatThreadKey.startsWith("slack:"))
+      )
+        return text("fromItemId requires a Slack reply and no text.", true);
+      if (!visible && message === "" && requested.length === 0)
+        return text("Pass text, files, or both.", true);
       if (message.length > MAX_TEXT)
         return text(`text is longer than ${MAX_TEXT} characters.`, true);
       if (requested.length > MAX_FILES)
@@ -563,16 +581,20 @@ export async function callTool(
         );
       }
       // Posted as before whatever its kind: on Linear and Office the run's final message stays the answer.
-      await deps.post({
+      const outgoing: OutboundMessage = {
         eventId: `tool:${binding.threadId}:${invocationId}`,
         chatThreadKey: binding.chatThreadKey,
         text: message,
         files,
         kind: "update",
         postKind: args.kind as PostKind,
-      });
+      };
+      const receipt = visible
+        ? await deps.postVisible!(binding, visible, outgoing)
+        : await deps.post(outgoing);
       if (args.kind === "done" || args.kind === "answer")
         deps.acknowledged.delete(binding.chatThreadKey);
+      if (receipt) return text(receipt);
       return text(
         files.length === 0 ? "Posted." : `Posted ${files.map((file) => file.filename).join(", ")}.`,
       );
@@ -638,6 +660,7 @@ export async function callTool(
 const INSTRUCTIONS = [
   "Some threads take their messages from a chat, such as a Slack thread, an iMessage conversation, a Linear agent session or an Office chat. Their turns start with the chat message and carry a chat key, which every chat tool takes.",
   `In Slack and iMessage, only chat_post reaches the chat. Post with a kind: question when you need a person to decide or tell you something, blocked when you can't go on until someone acts, done with the result once the request is finished, answer for a direct reply to something a person asked you. Between those, work silently, and post a result once you have it in place of a promise to report later. Read every message; post only for those addressed to you that need your answer. ${FALLBACK_RULE}`,
+  VISIBLE_REPLY_RULE,
   "For cross-thread Slack handoffs, use slack_resolve_thread with the original permalink and verify expectedThread before sending. Include the original link. The receiving agent verifies its own link and passes slackPermalink to chat_post. Stop on a failed check. Never route by title.",
   `In a Slack thread: ${SLACK_ACKNOWLEDGE} In a Slack thread, or a chat linked to one: ${SLACK_REPLY_STYLE}`,
   `In Linear and Office, your final message in each run is posted to the chat. ${QUIET_RULES}`,

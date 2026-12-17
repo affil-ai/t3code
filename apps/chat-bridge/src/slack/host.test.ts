@@ -642,7 +642,7 @@ it("doesn't count Slackbot as a person", async () => {
   }
 });
 
-it("shows exactly one Open in T3 Code button for internal threads, including shared Sprites", async () => {
+it("puts one Open in T3 Code button below the agent notice for internal threads", async () => {
   const { api, host } = await hostOn({
     "auth.test": () => ({ ok: true, team_id: "T1", user_id: "UBOT" }),
     "users.info": (args) => ({
@@ -680,10 +680,15 @@ it("shows exactly one Open in T3 Code button for internal threads, including sha
     assert.lengthOf(posts, paths.length);
     for (const [index, post] of posts.entries()) {
       const blocks = JSON.parse(post.args.blocks!);
-      assert.lengthOf(blocks, 1);
-      assert.equal(blocks[0].type, "section");
-      assert.equal(blocks[0].text.text, "*Office chat started*");
-      assert.deepEqual(blocks[0].accessory, {
+      assert.equal(post.args.text, "Office agent started. Open in T3 Code");
+      assert.lengthOf(blocks, 2);
+      assert.deepEqual(blocks[0], {
+        type: "section",
+        text: { type: "mrkdwn", text: "*Office agent started*" },
+      });
+      assert.equal(blocks[1].type, "actions");
+      assert.lengthOf(blocks[1].elements, 1);
+      assert.deepEqual(blocks[1].elements[0], {
         url: `https://app.t3.codes/threads/${paths[index]}`,
         type: "button",
         action_id: "open_t3_thread",

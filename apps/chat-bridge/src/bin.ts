@@ -23,6 +23,7 @@ import { type LinearApi, issueKeyOf, linearPlatform, sessionIdOf } from "./linea
 import { authRetry, retryMethods, startInBackground } from "./linear/startup.ts";
 import { handlingLinearEvents } from "./linear/stop.ts";
 import { imessagePlatform } from "./imessage/platform.ts";
+import { postVisibleReply } from "./slack/visibleReply.ts";
 import { modelShortcut } from "./slack/modelShortcut.ts";
 import { slackAppManifest } from "./slack/manifest.ts";
 import { type ChatPlatform, reactOn } from "./platform.ts";
@@ -470,6 +471,10 @@ async function start(): Promise<void> {
         return (roots, file, maxBytes) => readMachineFile(machine, roots, file, maxBytes);
       },
       post: (message) => core.postFromAgent(message),
+      postVisible: (binding, requested, message) =>
+        postVisibleReply(store, threads, binding, requested, message, (out) =>
+          core.postFromAgent(out),
+        ),
       react: (reaction) => reactOn(platforms, reaction),
       acknowledged: new Set(),
       setStatus: (chatThreadKey, status) => core.setStatus(chatThreadKey, status),

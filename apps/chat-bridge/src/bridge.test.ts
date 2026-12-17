@@ -31,6 +31,7 @@ import {
   type ThreadRoute,
 } from "./platform.ts";
 import { NO_REACT_TO_STARTER, slackFirstTurnNote, slackPlatform } from "./slack/platform.ts";
+import { postVisibleReply } from "./slack/visibleReply.ts";
 import { SLACK_REPLY_STYLE } from "./slack/replyStyle.ts";
 import { imessagePlatform } from "./imessage/platform.ts";
 import type { ImessageAdapter } from "./imessage/adapter.ts";
@@ -202,7 +203,8 @@ function fakeT3() {
             return { threadId: THREAD, runId, status: "running" };
           }
           case "t3_thread_send":
-            if (args.mode !== "auto") throw new Error("the bridge always sends with auto");
+            if (args.mode === "queue") return { runId: `run-${++runs}`, delivery: "queued" };
+            if (args.mode !== "auto") throw new Error("unexpected mode");
             // T3 steers the run in flight, or starts one if it has just ended.
             if (options.sendStartsRun === true)
               return { runId: `run-${++runs}`, delivery: "started" };
@@ -4954,4 +4956,80 @@ it("refuses changed bindings, muted threads, unauthorized users and busy turns i
   store.setThreadEnvironment(THREAD, "elsewhere");
   assert.include(await select("astra"), "changed");
   assert.isFalse(t3.calls.some((c) => c.tool === "t3_thread_configure"));
+});
+
+it("queues a Slack message behind a private turn and binds its visible reply to the queued run", async () => {
+  const { bridge, store, t3 } = harness();
+  await bridge.receive(event("100.1"));
+  t3.finish("run-1", "completed", "Done.");
+  await bridge.idle();
+  t3.options.activeRunId = "private-turn";
+  const result = await bridge.receive(
+    event("100.2", { text: "Where's the review?", kind: "follow_up" }),
+  );
+  assert.deepInclude(result, { delivery: "queued" });
+  const sent = t3.calls.findLast((c) => c.tool === "t3_thread_send")!;
+  assert.equal(sent.args.mode, "queue");
+  const [key, reference] = JSON.parse(store.meta("slack_request:run-2")!);
+  assert.equal(key, "slack:C1:100.1");
+  assert.include(String(sent.args.message), 'fromItemId "latest"');
+  assert.isTrue(String(sent.args.message).endsWith("Slack delivery reference: " + reference));
+  assert.isUndefined(store.meta("chat_run:private-turn"));
+  t3.finish("run-2", "completed", "Reviewed.");
+  await bridge.idle();
+});
+
+it("sends a visible public answer once and never forwards the private wrap-up", async () => {
+  const { t3, bridge, store, posted } = harness(undefined, SILENT);
+  await bridge.receive(event("100.1"));
+  const message = "**Slack reply**\n\nYour preview is ready.";
+  const launch = t3.calls.find((c) => c.tool === "t3_thread_launch")!;
+  const binding = store.binding("slack:C1:100.1")!;
+  const threads = new T3Threads(t3.tools, {}, undefined, store);
+  t3.options.activeRunId = "run-1";
+  t3.activity.push(
+    {
+      type: "user_message",
+      creationSource: "mcp",
+      runId: "run-1",
+      status: "completed",
+      itemId: "prompt",
+      text: launch.args.message,
+    },
+    {
+      type: "dynamic_tool",
+      runId: "run-1",
+      status: "completed",
+      itemId: "display",
+      text: JSON.stringify({
+        toolName: "t3-code.send_to_user",
+        input: { message },
+        output: { sentMessage: message },
+      }),
+    },
+  );
+  const send = () =>
+    postVisibleReply(
+      store,
+      threads,
+      binding,
+      "latest",
+      {
+        eventId: "test",
+        chatThreadKey: binding.chatThreadKey,
+        postKind: "answer",
+        kind: "update",
+        text: "",
+        files: [],
+      },
+      (out) => bridge.postFromAgent(out),
+    );
+  await send();
+  await send();
+  t3.finish("run-1", "completed", "private wrap-up");
+  await bridge.idle();
+  assert.deepEqual(
+    posted.map((p) => p.text),
+    ["Your preview is ready."],
+  );
 });

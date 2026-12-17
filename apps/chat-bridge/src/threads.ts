@@ -1,6 +1,7 @@
 /**
  * The T3 thread operations the bridge needs, as calls to T3's MCP tools.
  */
+import { displayedReply } from "./slack/visibleReply.ts";
 import type { ModelSelection } from "./modelCommand.ts";
 import type { ActivityItem } from "./activity.ts";
 import type { Answer, Question } from "./questions.ts";
@@ -86,6 +87,7 @@ interface ReadItem {
   readonly title?: string | null | undefined;
   readonly text: string | null;
   readonly textTruncated?: boolean | undefined;
+  readonly creationSource?: string;
   readonly nextTextOffset?: number | null;
 }
 
@@ -238,15 +240,9 @@ export class T3Threads {
     return { threadId: result.threadId, runId: result.runId };
   }
 
-  /**
-   * Sends a follow-up. `steer` joins the run in flight, or starts one when the
-   * thread is idle; `queue` runs after it. A message with files is sent the
-   * way T3 sends attachments, which steers as `auto` does. `requestId` makes a
-   * retried send without files return the message the first one made. T3's
-   * attachment send takes no retry key and refuses unknown arguments, so a send
-   * with files carries none.
-   */
+  /** T3 only supports queueing and retry keys on sends without attachments. */
   async send(input: {
+    readonly queue?: boolean;
     readonly threadId: string;
     readonly text: string;
     readonly attachments: ReadonlyArray<T3Attachment>;
@@ -258,7 +254,7 @@ export class T3Threads {
         message: input.text,
         // `auto` steers the run in flight, or starts one when the thread is idle. T3
         // decides when it dispatches, so a run that ends at that moment can't refuse it.
-        mode: "auto",
+        mode: input.queue ? "queue" : "auto",
         clientRequestId: input.requestId,
       });
     }
@@ -441,6 +437,54 @@ export class T3Threads {
 
     const text = (await this.itemText(threadId, answer.itemId)).trim();
     return text === "" ? undefined : text;
+  }
+
+  /** A public message must follow the exact bridge request in the current run.
+   * Read from the newest page backwards. Never fall back to an older draft. */
+  async latestVisibleReply(threadId: string, runId: string, tag: string) {
+    let beforePosition: number | undefined;
+    let reply: { itemId: string; text: string } | undefined;
+    for (let n = 0; n < 10; n++) {
+      const page: ReadResult = await this.call<ReadResult>("t3_thread_read", {
+        threadId,
+        view: "activity",
+        limit: 100,
+        runLimit: 1,
+        maxCharsPerItem: 160,
+        ...(beforePosition === undefined ? {} : { beforePosition }),
+      });
+      for (const item of page.items.toReversed()) {
+        if (item.runId !== runId) continue;
+        if (item.type === "user_message") {
+          if (!reply || item.creationSource !== "mcp") return undefined;
+          const prompt = item.textTruncated
+            ? await this.itemText(threadId, item.itemId)
+            : item.text;
+          return prompt?.trimEnd().endsWith("Slack delivery reference: " + tag) ? reply : undefined;
+        }
+        if (
+          reply ||
+          item.type !== "dynamic_tool" ||
+          !item.text?.split('"input"')[0]?.includes("send_to_user")
+        )
+          continue;
+        if (item.status !== "completed") return undefined;
+        const text = displayedReply(
+          item.textTruncated ? await this.itemText(threadId, item.itemId) : item.text,
+        );
+        if (!text) return undefined;
+        reply = { itemId: item.itemId, text };
+      }
+      // hasMore describes newer items. beforePosition pages toward older items.
+      if (
+        !page.items.length ||
+        page.items[0]!.position === 0 ||
+        page.items[0]!.position === beforePosition
+      )
+        break;
+      beforePosition = page.items[0]!.position;
+    }
+    return undefined;
   }
 
   /** One item's text, up to 50,000 characters. */

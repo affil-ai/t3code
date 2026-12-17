@@ -151,17 +151,22 @@ export function slackPlatform(options: {
       const url = `https://app.t3.codes/threads/${hostedSegment(environment)}/${hostedSegment(threadId)}`;
       await host.postBlocks({
         chatThreadKey,
-        text: "Office chat started. Open in T3 Code",
+        text: "Office agent started. Open in T3 Code",
         blocks: [
           {
             type: "section",
-            text: { type: "mrkdwn", text: "*Office chat started*" },
-            accessory: {
-              type: "button",
-              action_id: "open_t3_thread",
-              text: { type: "plain_text", text: "Open in T3 Code" },
-              url,
-            },
+            text: { type: "mrkdwn", text: "*Office agent started*" },
+          },
+          {
+            type: "actions",
+            elements: [
+              {
+                type: "button",
+                action_id: "open_t3_thread",
+                text: { type: "plain_text", text: "Open in T3 Code" },
+                url,
+              },
+            ],
           },
         ],
       });
