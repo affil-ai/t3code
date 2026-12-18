@@ -82,6 +82,18 @@ export interface ScheduleWake {
   readonly skipped: boolean;
 }
 
+/** The pull requests a reply the bridge posted in Slack named, kept until Office has them. */
+export interface SlackReplyReceipt {
+  /** The post's delivery identity and conversation, so a post saved twice is reported once. */
+  readonly key: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly chatThreadKey: string;
+  readonly pullRequests: ReadonlyArray<{ readonly repo: string; readonly number: number }>;
+  /** Epoch ms. */
+  readonly postedAt: number;
+}
+
 /** A Slack message saved before the bridge acts on it, so a crash or a T3 failure cannot lose it. */
 export interface InboxEntry {
   readonly eventId: string;
@@ -242,6 +254,19 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
       skipped INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (environment_id, scheduled_task_id)
     );
+    -- Pull requests named in the bridge's confirmed Slack replies, as JSON [{repo, number}], until
+    -- Office takes them; never the reply's text. See office/slackReplies.ts.
+    CREATE TABLE IF NOT EXISTS slack_reply_receipt (
+      receipt_key TEXT PRIMARY KEY,
+      environment_id TEXT NOT NULL,
+      thread_id TEXT NOT NULL,
+      chat_thread_key TEXT NOT NULL,
+      pull_requests TEXT NOT NULL,
+      posted_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS slack_reply_receipt_due ON slack_reply_receipt (retry_at);
   `);
   // Databases made before threads could be muted, or replies knew who asked.
   addColumn(db, "binding", "muted", "INTEGER NOT NULL DEFAULT 0");
@@ -1312,6 +1337,64 @@ export class BridgeStore {
           "UPDATE owed_reply SET posted_at = NULL, claimed = 0 WHERE run_id = ? AND chat_thread_key = ?",
         )
         .run(runId, chatThreadKey);
+  }
+
+  /** Saves a receipt, due at once; false when one with its key is still waiting. */
+  addSlackReplyReceipt(receipt: SlackReplyReceipt): boolean {
+    const saved = this.db
+      .prepare(
+        `INSERT INTO slack_reply_receipt
+          (receipt_key, environment_id, thread_id, chat_thread_key, pull_requests, posted_at, retry_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (receipt_key) DO NOTHING`,
+      )
+      .run(
+        receipt.key,
+        receipt.environmentId,
+        receipt.threadId,
+        receipt.chatThreadKey,
+        JSON.stringify(receipt.pullRequests),
+        receipt.postedAt,
+        receipt.postedAt,
+      );
+    return Number(saved.changes) > 0;
+  }
+
+  /** Receipts due at `now`, oldest due first, with their failed tries. */
+  dueSlackReplyReceipts(
+    now: number,
+    limit: number,
+  ): Array<SlackReplyReceipt & { readonly attempts: number }> {
+    return this.db
+      .prepare(
+        "SELECT * FROM slack_reply_receipt WHERE retry_at <= ? ORDER BY retry_at, rowid LIMIT ?",
+      )
+      .all(now, limit)
+      .map((row) => ({
+        key: String(row.receipt_key),
+        environmentId: String(row.environment_id),
+        threadId: String(row.thread_id),
+        chatThreadKey: String(row.chat_thread_key),
+        pullRequests: JSON.parse(String(row.pull_requests)) as SlackReplyReceipt["pullRequests"],
+        postedAt: Number(row.posted_at),
+        attempts: Number(row.attempts),
+      }));
+  }
+
+  /** When the next receipt is due, if one is waiting. */
+  nextSlackReplyReceiptAt(): number | undefined {
+    const at = this.db.prepare("SELECT MIN(retry_at) AS at FROM slack_reply_receipt").get()?.at;
+    return at === null || at === undefined ? undefined : Number(at);
+  }
+
+  retrySlackReplyReceipt(key: string, attempts: number, retryAt: number): void {
+    this.db
+      .prepare("UPDATE slack_reply_receipt SET attempts = ?, retry_at = ? WHERE receipt_key = ?")
+      .run(attempts, retryAt, key);
+  }
+
+  finishSlackReplyReceipt(key: string): void {
+    this.db.prepare("DELETE FROM slack_reply_receipt WHERE receipt_key = ?").run(key);
   }
 }
 

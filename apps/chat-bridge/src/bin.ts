@@ -43,6 +43,7 @@ import { ThreadMail } from "./threadMail.ts";
 import { T3Threads } from "./threads.ts";
 import { OfficeClient } from "./office/client.ts";
 import { createThreadChannelReporter } from "./office/threadChannels.ts";
+import { createSlackReplyReporter } from "./office/slackReplies.ts";
 import { createOfficeChannel } from "./office/platform.ts";
 import { runOfficeImport } from "./office/importCommand.ts";
 import {
@@ -183,6 +184,8 @@ async function start(): Promise<void> {
             directRoute: () => dmRoute(config),
             adoptOwnThreads: config.slack.adoptOwnThreads,
             eligibility: slackEligibility(slackTransport),
+            // Set below, before Slack connects.
+            onPosted: (message) => slackReplies?.posted(message),
           }),
         ]
       : [];
@@ -333,6 +336,17 @@ async function start(): Promise<void> {
           log,
         });
   store.onBindingSaved = threadChannels?.notify;
+  // Office links the PRs the bridge's Slack replies name, even when its own Slack event came too early.
+  const slackReplies =
+    officeApi === undefined
+      ? undefined
+      : createSlackReplyReporter({
+          store,
+          send: (reply) => officeApi.mutate("reportSlackReply", reply),
+          reportBindings: () => threadChannels?.sync() ?? Promise.resolve(),
+          environmentId: localEnvironmentId,
+          log,
+        });
   const officeChannel =
     office === undefined
       ? undefined
@@ -358,6 +372,7 @@ async function start(): Promise<void> {
             home: dir,
             repositoryPath: office.repositoryPath ?? project.workspaceRoot,
             slack: platforms.find((platform) => platform.id === "slack"),
+            localEnvironmentId,
             log,
           });
           platforms.push(channel.platform);
@@ -656,6 +671,8 @@ async function start(): Promise<void> {
     if ("sent" in result && result.sent > 0)
       log(`Office thread channels: reported ${result.sent} binding(s).`);
   });
+  // Receipts saved before a restart are reported now, or when they are next due.
+  void slackReplies?.sync();
   if (webhooks && config.linear) {
     log(`Linear webhook on http://127.0.0.1:${webhooks.port}${config.linear.webhookPath}.`);
   }
@@ -677,6 +694,7 @@ async function start(): Promise<void> {
     core.stop();
     scheduleWakes?.stop();
     threadChannels?.stop();
+    slackReplies?.stop();
     await slackRelay?.close();
     await officeChannel?.close();
     tools.close();
