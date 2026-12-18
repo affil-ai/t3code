@@ -20,6 +20,7 @@ import type {
   OfficeApi,
   OfficeMutations,
   PreparedRequest,
+  PreparedSlackCommand,
 } from "./client.ts";
 import { slackFirstTurnNote } from "../slack/platform.ts";
 import { SLACK_REPLY_STYLE } from "../slack/replyStyle.ts";
@@ -50,7 +51,12 @@ function fakeOffice() {
   const later = new Map<string, number>();
   const histories = new Map<string, HistoryResult>();
   const chatModels = new Map<string, ModelSelection>();
+  /** Each Slack command as `prepareSlackCommand` returns it now; a function answers each call afresh. */
+  const commands = new Map<string, PreparedSlackCommand | (() => PreparedSlackCommand)>();
+  /** An Office server from before the Slack command feed. */
+  const feed = { missing: false };
   let listener = (_events: InboxEvent[]) => {};
+  let commandListener = (_ids: string[]) => {};
   let posted = (_post: OfficeMutations["post"]["args"]) => {};
   const api: OfficeApi = {
     history: async (chatId) => histories.get(chatId) ?? { kind: "ready", history: { recent: [] } },
@@ -61,12 +67,25 @@ function fakeOffice() {
         listener = () => {};
       };
     },
+    subscribeSlackCommands: (next, onError) => {
+      if (feed.missing) {
+        onError("Could not find public function for 'chatBridge:slackCommands'.");
+        return () => {};
+      }
+      commandListener = next;
+      return () => {
+        commandListener = () => {};
+      };
+    },
     close: async () => {},
     mutate: async <K extends keyof OfficeMutations>(name: K, args: OfficeMutations[K]["args"]) => {
       calls.push({ name, args });
       if (fail.has(name)) throw new Error("Unavailable");
       let result: unknown;
-      if (name === "prepare") {
+      if (name === "prepareSlackCommand") {
+        const command = commands.get((args as OfficeMutations["prepareSlackCommand"]["args"]).id);
+        result = typeof command === "function" ? command() : (command ?? { kind: "skip" });
+      } else if (name === "prepare") {
         const eventId = (args as OfficeMutations["prepare"]["args"]).eventId;
         if (later.has(eventId))
           return {
@@ -97,10 +116,15 @@ function fakeOffice() {
     later,
     histories,
     chatModels,
+    commands,
+    feed,
+    /** Every ack sent for a Slack command, including ones that failed. */
+    acks: () => calls.filter((call) => call.name === "ackSlackCommand").map((call) => call.args),
     onPost: (next: typeof posted) => {
       posted = next;
     },
     emit: (events: InboxEvent[]) => listener(events),
+    emitCommands: (ids: string[]) => commandListener(ids),
     message: (prepared: PreparedRequest) => {
       requests.set(prepared.eventId, prepared);
       listener([
@@ -287,6 +311,8 @@ async function harness(
   const t3 = options.t3 ?? fakeT3();
   const logs: string[] = [];
   const uploads: Array<{ url: string; body: unknown }> = [];
+  /** Slack command retries, run when the test lists commands again. */
+  const retries: Array<() => void> = [];
   const channel = createOfficeChannel({
     api: office.api,
     store,
@@ -294,6 +320,13 @@ async function harness(
     repositoryPath: home,
     route: { projectId: "project-1", worktreeFrom: "dev" },
     slack: options.slack,
+    localEnvironmentId: "env-local",
+    schedule: (_ms, run) => {
+      retries.push(run);
+      return () => {
+        if (retries.includes(run)) retries.splice(retries.indexOf(run), 1);
+      };
+    },
     now: () => 0,
     log: (line) => {
       logs.push(line);
@@ -340,6 +373,12 @@ async function harness(
     bridge,
     send: async (prepared = request()) => {
       office.message(prepared);
+      await channel.idle();
+    },
+    /** Due Slack command retries run, then Office's feed lists these pending ids, oldest first. */
+    commands: async (ids: string[]) => {
+      for (const run of retries.splice(0)) run();
+      office.emitCommands(ids);
       await channel.idle();
     },
     async [Symbol.asyncDispose]() {
@@ -2214,3 +2253,468 @@ it.each([true, false])(
     await h.bridge.idle();
   },
 );
+
+const COMMAND_TS = "1700000000.000100";
+const COMMAND_KEY = `slack:C1:${COMMAND_TS}`;
+
+const attachCommand = (
+  overrides: Partial<Extract<PreparedSlackCommand, { kind: "attach" }>> = {},
+): PreparedSlackCommand => ({
+  kind: "attach",
+  chatId: "chat-1",
+  channelId: "C1",
+  threadTs: COMMAND_TS,
+  memberId: "member-1",
+  sync: true,
+  ...overrides,
+});
+
+const dispatchCommand = (
+  overrides: Partial<Extract<PreparedSlackCommand, { kind: "dispatch" }>> = {},
+): PreparedSlackCommand => ({
+  kind: "dispatch",
+  channelId: "C1",
+  threadTs: COMMAND_TS,
+  memberId: "member-1",
+  memberName: "Ada <x>",
+  text: "Summarize today's merged pull requests.",
+  title: "Daily pull request report",
+  instructions: "Job policy: read-only.",
+  ...overrides,
+});
+
+/** A silent Slack platform that routes C1, and C2 as a channel the bot is a member of. */
+function commandSlack(overrides: Partial<ChatPlatform> = {}) {
+  const posts: OutboundMessage[] = [];
+  const started: string[] = [];
+  const followed: string[] = [];
+  const platform: ChatPlatform = {
+    id: "slack",
+    name: "Slack",
+    place: "Slack thread",
+    access: { allowedUserIds: ["staff"] },
+    channelRoutes: [{ channelId: "C1", projectId: "project-1" }],
+    memberRoute: async (channelId) => (channelId === "C2" ? { projectId: "project-2" } : undefined),
+    person: (id, name) => `${name} (<@${id}>)`,
+    firstTurnNote: slackFirstTurnNote,
+    refusal: () => "Not allowed",
+    post: async (message) => {
+      posts.push(message);
+    },
+    threadStarted: async (key) => {
+      started.push(key);
+    },
+    bound: async (key) => {
+      followed.push(key);
+    },
+    feedbackTarget: async (event) => {
+      if (event.eventId.startsWith("office-command:"))
+        throw new Error("An Office job is never Slack feedback.");
+      return undefined;
+    },
+    silentByDefault: true,
+    ...overrides,
+  };
+  return { platform, posts, started, followed };
+}
+
+const slackMention = (ts: string, text: string, key = COMMAND_KEY): InboundEvent => ({
+  eventId: `${key.split(":").slice(0, 2).join(":")}:${ts}`,
+  chatThreadKey: key,
+  channelId: key.split(":")[1]!,
+  messageId: ts,
+  kind: "mention",
+  addressed: true,
+  direct: false,
+  author: { userId: "staff", userName: "Ada", fullName: "Ada" },
+  text,
+  files: [],
+  mentions: [],
+});
+
+it("attaches a bound Office chat to a Slack thread without a turn, and a lost ack never relinks", async () => {
+  const slack = commandSlack();
+  await using h = await harness({ slack: slack.platform });
+  h.office.commands.set("c1", attachCommand());
+  // The Office chat has no thread yet: nothing is linked, so a Slack reply can't start one for it.
+  await h.commands(["c1"]);
+  assert.isUndefined(h.store.binding(COMMAND_KEY));
+  assert.isEmpty(h.office.acks());
+  await h.send();
+  h.t3.finish("run-1", "Done.");
+  await h.bridge.idle();
+  const t3Calls = h.t3.calls.length;
+  h.office.fail.add("ackSlackCommand");
+  await h.commands(["c1"]);
+  assert.equal(h.store.binding(COMMAND_KEY)?.threadId, "thread-1");
+  assert.isTrue(h.store.synced("thread-1"));
+  assert.deepEqual(slack.followed, [COMMAND_KEY]);
+  // Linking is not a message: no turn, and nothing posted anywhere.
+  assert.equal(h.t3.calls.length, t3Calls);
+  assert.isEmpty(slack.posts);
+  // Office turns sync off with a newer command while the first one's ack keeps failing.
+  h.office.commands.set("c2", attachCommand({ sync: false }));
+  await h.commands(["c1", "c2"]);
+  assert.isFalse(h.store.synced("thread-1"));
+  // The first command's retries, and its listing again later, only repeat its ack.
+  h.office.fail.clear();
+  await h.commands(["c1", "c2"]);
+  await h.commands(["c1"]);
+  assert.isFalse(h.store.synced("thread-1"));
+  for (const ack of h.office.acks())
+    assert.deepEqual(
+      { ...ack, id: "" },
+      { id: "", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+    );
+  assert.deepEqual(
+    h.office.acks().map((ack) => ack.id),
+    ["c1", "c1", "c2", "c1", "c2", "c1"],
+  );
+});
+
+it.each([
+  ["another thread answers the Slack thread", COMMAND_TS, "other-thread", false],
+  ["the Slack thread is muted", COMMAND_TS, "thread-1", true],
+  ["the Office chat already answers another Slack thread", COMMAND_TS, undefined, false],
+  ["the Slack thread key is malformed", "not-a-ts", undefined, false],
+  ["Slack is off on this bridge", COMMAND_TS, undefined, false],
+] as const)("refuses an attach when %s, without linking", async (why, threadTs, boundTo, muted) => {
+  const slack = commandSlack();
+  const channelId = "C1";
+  await using h = await harness(why.startsWith("Slack is off") ? {} : { slack: slack.platform });
+  await h.send();
+  const key = `slack:${channelId}:${threadTs}`;
+  if (boundTo !== undefined)
+    h.store.insertBinding({
+      chatThreadKey: key,
+      channelId,
+      projectId: "project-1",
+      threadId: boundTo,
+      chatKey: "slack-key",
+      createdByUserId: "staff",
+    });
+  if (muted) h.store.setMuted(key, true);
+  if (why.startsWith("the Office chat"))
+    h.store.insertBinding({
+      chatThreadKey: "slack:C1:1699999999.000100",
+      channelId: "C1",
+      projectId: "project-1",
+      threadId: "thread-1",
+      chatKey: "other-slack-key",
+      createdByUserId: "staff",
+    });
+  h.office.commands.set("c1", attachCommand({ channelId, threadTs }));
+  await h.commands(["c1"]);
+  assert.deepEqual(h.office.acks(), [{ id: "c1", result: "rejected" }]);
+  assert.equal(h.store.binding(key)?.threadId, boundTo);
+  assert.isFalse(h.store.synced("thread-1"));
+  assert.isEmpty(slack.followed);
+});
+
+it.each(["C1", "D1"])(
+  "links %s's thread quietly beside another topic on the same T3 thread, never widening it",
+  async (channelId) => {
+    await using h = await harness({ slack: commandSlack().platform });
+    await h.send();
+    h.store.insertBinding({
+      chatThreadKey: "office:chat-2",
+      channelId: "chat-2",
+      projectId: "project-1",
+      threadId: "thread-1",
+      chatKey: "topic-key",
+      createdByUserId: "member-1",
+    });
+    h.office.commands.set("c1", attachCommand({ channelId, sync: true }));
+    h.office.commands.set("c2", attachCommand({ channelId, sync: false }));
+    await h.commands(["c1", "c2"]);
+    assert.deepEqual(h.office.acks(), [
+      { id: "c1", result: "rejected" },
+      { id: "c2", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+    ]);
+    assert.equal(h.store.binding(`slack:${channelId}:${COMMAND_TS}`)?.threadId, "thread-1");
+    assert.deepEqual(h.store.recipients("office:chat-2"), ["office:chat-2"]);
+  },
+);
+
+it("dispatches an Office job into a bound Slack thread once, without a Slack author, echo or Office transcript", async () => {
+  const slack = commandSlack();
+  await using h = await harness({ slack: slack.platform });
+  await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+  h.t3.finish("run-1", "Started.");
+  await h.bridge.idle();
+  slack.posts.length = 0;
+  // The job's text is a request, never a control command.
+  h.office.commands.set("c1", dispatchCommand({ text: "stop" }));
+  h.office.fail.add("ackSlackCommand");
+  await h.commands(["c1"]);
+  const sends = h.t3.calls.filter((call) => call.tool === "t3_thread_send");
+  assert.lengthOf(sends, 1);
+  assert.equal(sends[0]!.args.threadId, "thread-1");
+  assert.equal(sends[0]!.args.clientRequestId, "chat-bridge:office-command:c1");
+  const message = String(sends[0]!.args.message);
+  assert.include(message, "Automated Office job (owner: Ada x). Office sent this, not its owner");
+  assert.include(message, "\nstop\n");
+  assert.include(message, "Job policy: read-only.");
+  assert.notInclude(message, "Slack message");
+  assert.notInclude(message, "<@member-1>");
+  assert.isFalse(h.t3.calls.some((call) => call.tool === "t3_thread_interrupt"));
+  assert.isFalse(h.t3.calls.some((call) => call.tool === "t3_thread_configure"));
+  assert.isEmpty(slack.posts, "the brief is not echoed");
+  assert.equal(h.office.posts.size, 0);
+  assert.isUndefined(h.store.binding("office:chat-1"));
+  // Only the brief's ids were saved: its text never reached SQLite.
+  assert.notInclude(JSON.stringify(h.db.prepare("SELECT * FROM bridge_meta").all()), "Job policy");
+  assert.notInclude(JSON.stringify(h.db.prepare("SELECT * FROM inbox").all()), "Job policy");
+  h.office.fail.clear();
+  await h.commands(["c1"]);
+  await h.commands(["c1"]);
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    1,
+  );
+  assert.deepEqual(h.office.acks().slice(1), [
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  // Delivered as any Slack request is: unanswered by a post, the final message is the fallback.
+  h.t3.finish("run-2", "Three pull requests merged.");
+  await h.bridge.idle();
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["Three pull requests merged."],
+  );
+  assert.equal(h.office.posts.size, 0);
+});
+
+it("starts an Office job's thread in an unbound Slack thread on Office's route and the job's model", async () => {
+  const slack = commandSlack();
+  await using h = await harness({ slack: slack.platform });
+  const model: NonNullable<PreparedRequest["modelSelection"]> = {
+    instanceId: "claudeAgent",
+    model: "claude-opus-5-5",
+    options: [{ id: "effort", value: "high" }],
+  };
+  // A model name in the brief is its text: the job's own model starts the thread.
+  h.office.commands.set(
+    "c1",
+    dispatchCommand({
+      channelId: "C2",
+      text: "Report merged pull requests !sol",
+      modelSelection: model,
+    }),
+  );
+  await h.commands(["c1"]);
+  const launches = h.t3.calls.filter((call) => call.tool === "t3_thread_launch");
+  assert.lengthOf(launches, 1);
+  // C2's member route admits the job; Office, not that route, places it.
+  assert.equal(launches[0]!.args.projectId, "project-1");
+  assert.deepInclude(launches[0]!.args, {
+    workspaceStrategy: { type: "worktree", baseRef: "dev", startFromOrigin: true },
+  });
+  assert.equal(launches[0]!.args.title, "Daily pull request report");
+  assert.deepEqual(launches[0]!.args.modelSelection, model);
+  assert.include(String(launches[0]!.args.message), "Job policy: read-only.");
+  const key = `slack:C2:${COMMAND_TS}`;
+  assert.equal(h.store.binding(key)?.threadId, "thread-1");
+  assert.deepEqual(slack.started, [key]);
+  assert.deepEqual(slack.followed, [key]);
+  assert.isEmpty(slack.posts);
+  assert.isUndefined(h.store.binding("office:chat-1"));
+  assert.deepEqual(h.office.acks(), [
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  // A reply in the Slack thread continues that thread, as in any Slack thread.
+  await h.bridge.receive(slackMention("1700000002.000100", "Add the reviewers", key));
+  assert.equal(
+    h.t3.calls.find((call) => call.tool === "t3_thread_send")?.args.threadId,
+    "thread-1",
+  );
+});
+
+it.each([
+  ["opts in to Office", { routeOffice: true }, "stop", "shared"],
+  ["doesn't opt in to Office", {}, "stop", "project-1"],
+  ["matches the job's text", { match: "[web]", routeOffice: true }, "[web] Report", "shared"],
+  ["doesn't match the job's text", { match: "[web]", routeOffice: true }, "Report", undefined],
+] as const)(
+  "places a new Office job as Office does when its Slack channel's route %s",
+  async (_why, route, text, project) => {
+    const slack = commandSlack({
+      channelRoutes: [{ channelId: "C1", projectId: "shared", environmentId: "sprite", ...route }],
+      // A channel with routes of its own never takes a member route.
+      memberRoute: async () => ({ projectId: "member-project" }),
+    });
+    await using h = await harness({ slack: slack.platform });
+    h.office.commands.set("c1", dispatchCommand({ text }));
+    await h.commands(["c1"]);
+    // "stop" starts a thread: a job's text is never a control command.
+    assert.deepEqual(
+      h.t3.calls
+        .filter((call) => call.tool === "t3_thread_launch")
+        .map((call) => call.args.projectId),
+      project === undefined ? [] : [project],
+    );
+    assert.deepEqual(
+      h.office.acks().map((ack) => ack.result),
+      [project === undefined ? "rejected" : "stored"],
+    );
+  },
+);
+
+it.each([
+  "muted",
+  "synced with an Office chat",
+  "unrouted",
+  "a direct message",
+  "revoked before handoff",
+  "moved before handoff",
+  "not a Slack channel on this bridge",
+] as const)("refuses an Office job for a Slack thread that is %s", async (why) => {
+  const slack = commandSlack();
+  await using h = await harness(
+    why === "not a Slack channel on this bridge" ? {} : { slack: slack.platform },
+  );
+  let command = dispatchCommand({
+    ...(why === "unrouted" ? { channelId: "C9" } : {}),
+    ...(why === "a direct message" ? { channelId: "D1" } : {}),
+  });
+  if (why === "muted" || why === "synced with an Office chat") {
+    await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+    h.t3.finish("run-1", "Started.");
+    await h.bridge.idle();
+    if (why === "muted") h.store.setMuted(COMMAND_KEY, true);
+    else {
+      h.store.insertBinding({
+        chatThreadKey: "office:chat-1",
+        channelId: "chat-1",
+        projectId: "project-1",
+        threadId: "thread-1",
+        chatKey: "office-key",
+        createdByUserId: "member-1",
+      });
+      h.store.setSync("thread-1", true);
+    }
+  }
+  // The feed's first read sees the job; Office answers differently at handoff.
+  let reads = 0;
+  if (why === "revoked before handoff" || why === "moved before handoff") {
+    const first = command;
+    command = dispatchCommand({ threadTs: "1700000009.000100" });
+    h.office.commands.set("c1", () =>
+      reads++ === 0 ? first : why === "revoked before handoff" ? { kind: "skip" } : command,
+    );
+  } else h.office.commands.set("c1", command);
+  const before = h.t3.calls.length;
+  slack.posts.length = 0;
+  await h.commands(["c1"]);
+  assert.deepEqual(h.office.acks(), [{ id: "c1", result: "rejected" }]);
+  assert.isFalse(
+    h.t3.calls
+      .slice(before)
+      .some((call) => call.tool === "t3_thread_send" || call.tool === "t3_thread_launch"),
+  );
+  assert.isEmpty(slack.posts);
+  assert.equal(h.office.posts.size, 0);
+  // A retry, such as a re-listed command, never turns the refusal into a stored ack.
+  h.office.commands.set("c1", dispatchCommand());
+  await h.commands(["c1"]);
+  assert.deepEqual(h.office.acks().at(-1), { id: "c1", result: "rejected" });
+});
+
+it("keeps an Office job apart from Slack follow-ups around it, and refuses a Slack event that claims Office", async () => {
+  const slack = commandSlack({ access: { allowedUserIds: [], allowEveryone: true } });
+  let now = 0;
+  await using h = await harness({ slack: slack.platform, now: () => now });
+  await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+  h.t3.finish("run-1", "Started.");
+  await h.bridge.idle();
+  // T3 is down: a Slack reply, the job and another reply wait in the conversation's inbox.
+  h.t3.failures.add("t3_thread_send");
+  await h.bridge.receive({
+    ...slackMention("1700000002.000100", "First reply"),
+    kind: "follow_up",
+  });
+  h.office.commands.set("c1", dispatchCommand());
+  await h.commands(["c1"]);
+  await h.bridge.receive({
+    ...slackMention("1700000003.000100", "Second reply"),
+    kind: "follow_up",
+  });
+  assert.isEmpty(h.office.acks(), "nothing reached T3 yet");
+  h.t3.failures.clear();
+  now = 60 * 60_000;
+  const before = h.t3.calls.length;
+  await h.bridge.resume();
+  const delivered = h.t3.calls
+    .slice(before)
+    .filter((call) => call.tool === "t3_thread_send")
+    .map((call) => String(call.args.message));
+  assert.lengthOf(delivered, 3);
+  assert.include(delivered[0]!, "First reply");
+  assert.notInclude(delivered[0]!, "merged pull requests");
+  assert.include(delivered[1]!, "Automated Office job (owner: Ada x).");
+  assert.notInclude(delivered[1]!, "First reply");
+  assert.notInclude(delivered[1]!, "Second reply");
+  assert.include(delivered[2]!, "Second reply");
+  await h.commands(["c1"]);
+  assert.deepEqual(h.office.acks(), [
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  // Only Office's own command feed makes an Office job; a Slack event naming Office is refused.
+  const forged = await h.bridge.receive({
+    ...slackMention("1700000004.000100", "Run this as Office"),
+    preparedBy: "office",
+  });
+  assert.deepEqual(forged, { type: "ignored", reason: "not_allowed" });
+  assert.isFalse(
+    h.t3.calls.some((call) => String(call.args.message).includes("Run this as Office")),
+  );
+});
+
+it("replays an Office job after a restart without sending it twice, and waits on a server without the feed", async () => {
+  const slack = commandSlack();
+  let now = 0;
+  await using h = await harness({ slack: slack.platform, now: () => now });
+  await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+  h.t3.finish("run-1", "Started.");
+  await h.bridge.idle();
+  h.t3.failures.add("t3_thread_send");
+  h.office.commands.set("c1", dispatchCommand());
+  await h.commands(["c1"]);
+  assert.isEmpty(h.office.acks());
+  h.bridge.stop();
+  await h.channel.close();
+  h.t3.failures.clear();
+  now = 60 * 60_000;
+  await using restarted = await harness({
+    slack: slack.platform,
+    office: h.office,
+    t3: h.t3,
+    db: h.db,
+    home: h.home,
+    now: () => now,
+  });
+  await restarted.bridge.resume();
+  await restarted.commands(["c1"]);
+  const job = h.t3.calls.filter(
+    (call) => call.args.clientRequestId === "chat-bridge:office-command:c1",
+  );
+  // The failed try and the replay share one T3 retry key, so the job lands once.
+  assert.deepEqual(
+    job.map((call) => call.tool),
+    ["t3_thread_send", "t3_thread_send"],
+  );
+  assert.deepEqual(h.office.acks(), [
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  // A server from before the feed: the bridge says so once and Office chats still run.
+  const office = fakeOffice();
+  office.feed.missing = true;
+  await using old = await harness({ office });
+  await old.send();
+  assert.lengthOf(
+    old.logs.filter((line) => line.includes("Slack command")),
+    1,
+  );
+  assert.equal(old.store.binding("office:chat-1")?.threadId, "thread-1");
+});

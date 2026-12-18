@@ -146,6 +146,14 @@ export interface InboundEvent {
   readonly slackMirrorText?: string | undefined;
   /** A reaction someone added, handed over as a message; `text` says who, what and on which message. */
   readonly reaction?: boolean | undefined;
+  /**
+   * Only on an Office job in a Slack thread (`isOfficeCommand`), which Office's `prepare`
+   * fills in and authorizes at handoff. Never combined, mirrored, or read as a command, a
+   * model switch, feedback or an answer.
+   */
+  readonly preparedBy?: "office" | undefined;
+  /** Replaces "<Platform> message <id> from <person>:" for a requester who isn't on the platform. */
+  readonly heading?: string | undefined;
 }
 
 export interface LinkedConversation {
@@ -213,6 +221,15 @@ export function routeFor(
       (route.match === undefined || lower.includes(route.match.toLowerCase())),
   );
 }
+
+/** The event id prefix of Office's Slack commands; no Slack event id has it. */
+export const OFFICE_COMMAND_PREFIX = "office-command:";
+
+/** An Office job saved in a Slack conversation's inbox by `office/slackCommands.ts`. */
+const isOfficeCommand = (event: InboundEvent): boolean =>
+  event.preparedBy === "office" &&
+  event.eventId.startsWith(OFFICE_COMMAND_PREFIX) &&
+  event.chatThreadKey.startsWith("slack:");
 
 /** Where the store keeps the machine a message's new thread launches on; see `Bridge.launchRoute`. */
 export const launchTargetKey = (eventId: string): string => `launch_target:${eventId}`;
@@ -458,6 +475,7 @@ function controlCommand(text: string): ControlCommand | undefined {
 
 /** "Slack message 100.1 from Ada:", with no doubled word for a platform already named iMessage. */
 function messageHeading(platform: ChatPlatform, event: InboundEvent): string {
+  if (event.heading !== undefined) return event.heading;
   if (event.reaction === true) return `${platform.name} reaction:`;
   const kind = /message$/i.test(platform.name) ? platform.name : `${platform.name} message`;
   const bot = event.author.isBot === true ? " [bot]" : "";
@@ -1026,7 +1044,8 @@ export class Bridge {
    */
   private async isPlainFollowUp(event: InboundEvent): Promise<boolean> {
     // A prepared request can have its own credential scope and must not be combined.
-    if (this.platform(event.chatThreadKey).prepare !== undefined) return false;
+    if (event.preparedBy !== undefined || this.platform(event.chatThreadKey).prepare !== undefined)
+      return false;
     const binding = this.store.binding(event.chatThreadKey);
     // In a bound conversation a mention is a follow-up too, such as a new Linear session on the issue.
     if (binding === undefined || !event.addressed || event.contextOnly === true) return false;
@@ -1196,6 +1215,11 @@ export class Bridge {
     return (
       this.links(chatThreadKey)?.conversations.map((each) => each.chatThreadKey) ?? [chatThreadKey]
     );
+  }
+
+  /** The conversations `linkConversations` linked this one with, itself included; empty when none. */
+  linkedConversations(chatThreadKey: string): ReadonlyArray<string> {
+    return this.links(chatThreadKey)?.conversations.map((each) => each.chatThreadKey) ?? [];
   }
 
   /** Host-only linking, before the first request or for an already bound thread. */
@@ -1639,11 +1663,24 @@ export class Bridge {
     let event = received;
     if (this.store.isHandled(event.eventId)) return { type: "ignored", reason: "duplicate" };
     const platform = this.platform(event.chatThreadKey);
-    if (platform.prepare !== undefined) {
-      const prepared = await platform.prepare(event);
-      if (prepared === undefined) return { type: "ignored", reason: "not_allowed" };
-      event = prepared;
-    }
+    // An Office job in a Slack thread is authorized by Office's prepare alone, for exactly
+    // this conversation; anything else claiming one is refused.
+    const commanded = event.preparedBy !== undefined;
+    const preparer = !commanded
+      ? platform
+      : isOfficeCommand(event)
+        ? this.platforms.find((each) => each.id === "office")
+        : undefined;
+    if (preparer?.prepare !== undefined) {
+      const prepared = await preparer.prepare(event);
+      if (
+        prepared === undefined ||
+        (commanded &&
+          (prepared.eventId !== event.eventId || prepared.chatThreadKey !== event.chatThreadKey))
+      )
+        return { type: "ignored", reason: "not_allowed" };
+      event = commanded ? { ...prepared, mirror: false } : prepared;
+    } else if (commanded) return { type: "ignored", reason: "not_allowed" };
     let binding = this.store.binding(event.chatThreadKey);
     const seed = this.store.seed(event.chatThreadKey);
     // A bot the platform delivers is an aside in a bound conversation: it never starts one,
@@ -1658,7 +1695,7 @@ export class Bridge {
       return { type: "noted", threadId: binding.threadId };
     }
 
-    if (!fromBot && !(await this.isAllowed(platform, event.author.userId))) {
+    if (!fromBot && !commanded && !(await this.isAllowed(platform, event.author.userId))) {
       // What other people say in a bound thread is still context for the agent.
       if (binding !== undefined) this.keep(binding, event);
       if (event.addressed) await this.refuse(event);
@@ -1712,7 +1749,7 @@ export class Bridge {
       }
     }
     event = await this.withChatModel(event, binding, seed);
-    if (!binding && !seed && platform.feedbackTarget) {
+    if (!binding && !seed && !commanded && platform.feedbackTarget) {
       const target = await platform.feedbackTarget(event);
       if (target) {
         const imported = await this.threads.importFiles(
@@ -1745,11 +1782,11 @@ export class Bridge {
     }
     if (binding !== undefined) await this.mirror(event);
 
-    const command = event.addressed ? controlCommand(event.text) : undefined;
+    const command = event.addressed && !commanded ? controlCommand(event.text) : undefined;
     if (command !== undefined) return this.control(event, binding, command);
 
     // `!opus`, `!sol-high` or `!high` picks the model; the rest of the message is the request.
-    const switched = fromBot ? { text: event.text } : parseModelCommand(event.text);
+    const switched = fromBot || commanded ? { text: event.text } : parseModelCommand(event.text);
     if (switched.command !== undefined) event = { ...event, text: switched.text };
     const nothingElse = event.text === "" && event.files.length === 0;
 
@@ -1759,7 +1796,8 @@ export class Bridge {
         return { type: "noted", threadId: binding.threadId };
       }
       const asking = this.asking(binding.chatThreadKey);
-      if (asking !== undefined && !fromBot) return this.answerByText(binding, asking, event);
+      if (asking !== undefined && !fromBot && !commanded)
+        return this.answerByText(binding, asking, event);
       const active =
         platform.id === "slack" ? await this.threads.activeRun(binding.threadId) : undefined;
       const queue = active !== undefined && !this.isSlackRun(active, binding.chatThreadKey);
@@ -1859,8 +1897,10 @@ export class Bridge {
 
     // Office prepares the Slack link before the first launch. Keep the Office
     // conversation and its instructions, but let its Slack channel own placement.
-    const linkedSlack =
-      platform.id === "office"
+    // An Office job in a Slack thread places as an Office chat linked to that thread.
+    const linkedSlack = commanded
+      ? event
+      : platform.id === "office"
         ? this.links(event.chatThreadKey)?.conversations.find((c) =>
             c.chatThreadKey.startsWith("slack:"),
           )
@@ -1879,11 +1919,14 @@ export class Bridge {
     const resolved: ThreadRoute | undefined =
       pinned ??
       (linkedRoute?.routeOffice ? linkedRoute : undefined) ??
-      (event.direct
-        ? this.directRoute(platform, event.author.userId)
-        : routes.some((entry) => entry.channelId === event.channelId)
-          ? routeFor(routes, event.channelId, event.text)
-          : await platform.memberRoute?.(event.channelId));
+      // Without an opted-in route, a job takes Office's own route or none, never Slack's.
+      (commanded
+        ? this.platforms.find((each) => each.id === "office")?.directRoute
+        : event.direct
+          ? this.directRoute(platform, event.author.userId)
+          : routes.some((entry) => entry.channelId === event.channelId)
+            ? routeFor(routes, event.channelId, event.text)
+            : await platform.memberRoute?.(event.channelId));
     if (resolved === undefined) return { type: "ignored", reason: "unmapped_channel" };
     let modelSelection = event.modelSelection;
     if (switched.command !== undefined) {

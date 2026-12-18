@@ -4,6 +4,7 @@ import {
   type ChannelRoute,
   type ChatPlatform,
   DELIVER_FIRST,
+  type OutboundMessage,
   postRules,
   type ThreadRoute,
 } from "../platform.ts";
@@ -87,6 +88,8 @@ export function slackPlatform(options: {
    * Office app, guests and Slack Connect users included; bots stay out.
    */
   readonly eligibility?: "workspace" | "person";
+  /** Told of each post once Slack confirmed it, such as Office's reply receipts. */
+  readonly onPosted?: ((message: OutboundMessage) => void) | undefined;
 }): ChatPlatform {
   const connected = () => {
     const host = options.host();
@@ -122,7 +125,15 @@ export function slackPlatform(options: {
     firstTurnNote: slackFirstTurnNote,
     refusal: (userId) =>
       `Sorry, you can't use this bot yet. Ask whoever runs it to add your Slack member ID (${userId}) to its allowed users.`,
-    post: (message) => connected().post(message),
+    post: async (message) => {
+      const { confirmed } = await connected().post(message);
+      if (!confirmed) return;
+      try {
+        options.onPosted?.(message);
+      } catch {
+        // The post is in Slack: what follows it never fails it, so it is never sent again.
+      }
+    },
     react: (reaction) => connected().react(reaction),
     postBlocks: (message) => connected().postBlocks(message),
     updateBlocks: (message) => connected().updateBlocks(message),

@@ -14,6 +14,7 @@ import {
   slackThreadOf,
   threadStartConventions,
 } from "./message.ts";
+import { createSlackCommands } from "./slackCommands.ts";
 
 const chatIdOf = (key: string) => key.slice("office:".length);
 
@@ -47,8 +48,20 @@ export function createOfficeChannel(options: {
   fetch?: typeof fetch;
   now?: () => number;
   slack?: ChatPlatform | undefined;
+  /** The T3 server's own environment, which Office is told for threads not on a linked machine. */
+  localEnvironmentId: string;
+  /** Runs a Slack command's retry after `ms` and returns a cancel; tests run retries themselves. */
+  schedule?: (ms: number, run: () => void) => () => void;
 }) {
   const { api, store, log } = options;
+  const commands = createSlackCommands({
+    api,
+    store,
+    slack: options.slack,
+    localEnvironmentId: options.localEnvironmentId,
+    log,
+    schedule: options.schedule,
+  });
   /**
    * The chat's model. Office's selection is followed: a later change switches the
    * thread. A model key without one only picks the model a new thread starts on.
@@ -103,6 +116,8 @@ export function createOfficeChannel(options: {
         `Chat key: ${chatKey}`,
       ].join("\n\n"),
     prepare: async (event) => {
+      // The core asks Office to prepare only its own chats' events and Office jobs in Slack threads.
+      if (event.preparedBy !== undefined) return commands.prepare(event);
       const eventId = event.eventId.slice("office:".length);
       const result = await api.mutate("prepare", { eventId });
       if (result.kind === "later") {
@@ -328,6 +343,7 @@ export function createOfficeChannel(options: {
 
   const idle = async () => {
     await Promise.all(pending.values());
+    await commands.idle();
   };
   return {
     platform,
@@ -364,12 +380,14 @@ export function createOfficeChannel(options: {
         },
         () => log("Office: inbox subscription failed; waiting for Convex to reconnect."),
       );
+      commands.start(bridge);
     },
     idle,
     async close(): Promise<void> {
       closed = true;
       unsubscribe?.();
       for (const timer of retries.values()) clearTimeout(timer);
+      await commands.close();
       await idle();
       await articles.close();
       await api.close();

@@ -11,7 +11,8 @@ export const THREAD_CHANNELS_CURSOR_KEY = "office_thread_channels_reported_to";
 const BATCH = 200;
 const RETRY_MS = 60_000;
 
-const SLACK_KEY = /^slack:([CDG][A-Z0-9]{2,30}):(\d{9,11}\.\d{1,6})$/;
+/** A Slack thread binding's key, in the channel and ts shapes Office accepts. */
+export const SLACK_KEY = /^slack:([CDG][A-Z0-9]{2,30}):(\d{9,11}\.\d{1,6})$/;
 const LINEAR_KEY = /^linear:([^:\s]+)$/;
 const LINEAR_URL = /^https:\/\/linear\.app\/[^/\s]+\/issue\/[A-Za-z0-9]+-\d+(?:[/?#]\S*)?$/;
 
@@ -49,7 +50,7 @@ export interface Timer {
   set(run: () => unknown, ms: number): { cancel(): void };
 }
 
-const realTimer: Timer = {
+export const realTimer: Timer = {
   set: (run, ms) => {
     const handle = setTimeout(run, ms);
     handle.unref();

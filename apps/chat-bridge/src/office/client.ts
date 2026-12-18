@@ -64,8 +64,43 @@ export type Prepared =
   | { kind: "later"; retryAfterMs: number }
   | { kind: "skip"; reason: string };
 
+/**
+ * A Slack command as Office prepares it now. `attach` links an Office chat's thread to a
+ * Slack thread; `dispatch` hands an Office job to a Slack thread's conversation as a request.
+ * `skip`: it is no longer valid, such as revoked or superseded.
+ */
+export type PreparedSlackCommand =
+  | { kind: "skip" }
+  | {
+      kind: "attach";
+      chatId: string;
+      channelId: string;
+      threadTs: string;
+      memberId: string;
+      sync: boolean;
+    }
+  | {
+      kind: "dispatch";
+      channelId: string;
+      threadTs: string;
+      memberId: string;
+      memberName: string;
+      text: string;
+      title: string;
+      instructions: string;
+      modelSelection?: PreparedRequest["modelSelection"];
+    };
+
 export interface OfficeMutations {
   requestCompaction: { args: { chatId: string }; result: unknown };
+  prepareSlackCommand: { args: { id: string }; result: PreparedSlackCommand };
+  /** `stored` names the T3 thread that took the command and the environment it runs in. */
+  ackSlackCommand: {
+    args:
+      | { id: string; result: "stored"; threadId: string; environmentId: string }
+      | { id: string; result: "rejected" };
+    result: unknown;
+  };
   prepare: { args: { eventId: string }; result: Prepared };
   ack: {
     args: { eventId: string; result: "stored" | "rejected"; errorMessage?: string };
@@ -109,6 +144,10 @@ export interface OfficeMutations {
     args: { bindings: Array<import("./threadChannels.ts").ThreadChannelBinding> };
     result: unknown;
   };
+  reportSlackReply: {
+    args: import("./slackReplies.ts").SlackReplyReport;
+    result: { status: import("./slackReplies.ts").SlackReplyStatus; linked: number };
+  };
 }
 
 export interface OfficeApi {
@@ -119,6 +158,11 @@ export interface OfficeApi {
    */
   chatModel(chatId: string): Promise<ModelSelection | null>;
   subscribe(onInbox: (events: InboxEvent[]) => void, onError: () => void): () => void;
+  /** Ids of the pending Slack commands, oldest first. */
+  subscribeSlackCommands(
+    onIds: (ids: ReadonlyArray<string>) => void,
+    onError: (reason: string) => void,
+  ): () => void;
   mutate<K extends keyof OfficeMutations>(
     name: K,
     args: OfficeMutations[K]["args"],
@@ -156,6 +200,20 @@ export class OfficeClient implements OfficeApi, SlackRelaySource {
       { serviceToken: this.token },
       (result) => onInbox(result.events),
       () => onError(),
+    );
+  }
+
+  subscribeSlackCommands(
+    onIds: (ids: ReadonlyArray<string>) => void,
+    onError: (reason: string) => void,
+  ): () => void {
+    return this.client.onUpdate(
+      makeFunctionReference<"query", { serviceToken: string }, { ids: Array<string> }>(
+        "chatBridge:slackCommands",
+      ),
+      { serviceToken: this.token },
+      (result) => onIds(result.ids),
+      (error) => onError(describeConvexError(error, this.token)),
     );
   }
 

@@ -97,7 +97,11 @@ export interface SlackReaction {
 
 export interface SlackChatHost {
   readonly feedbackTarget: NonNullable<import("../platform.ts").ChatPlatform["feedbackTarget"]>;
-  readonly post: (message: SlackOutboundMessage) => Promise<void>;
+  /**
+   * Posts text and files. `confirmed` is false only when the text rode on an upload Slack hadn't
+   * shown in the thread by the end of the wait.
+   */
+  readonly post: (message: SlackOutboundMessage) => Promise<{ readonly confirmed: boolean }>;
   /** Adds a reaction; reacting twice with the same emoji is not an error. */
   readonly react: (reaction: SlackReaction) => Promise<void>;
   /**
@@ -902,7 +906,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
         const last = files.length > 0 && final && "markdown" in final ? final.markdown : "";
         if (last !== "") posts.pop();
         for (const post of posts) await send(post);
-        if (files.length === 0) return;
+        if (files.length === 0) return { confirmed: true };
         // The SDK uploads files and posts the text as two messages. Slack's
         // `initial_comment` puts the text on the file message itself, in mrkdwn.
         const comment = last.trim() === "" ? "" : mrkdwn.toResponseUrlText({ markdown: last });
@@ -928,6 +932,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
           { timeoutMs: FILE_SHARE_TIMEOUT_MS, intervalMs: FILE_SHARE_POLL_MS },
         );
         if (!waited) log("warn", `Slack hadn't shown ${ids.join(", ")} in ${channel} after 60 s.`);
+        return { confirmed: waited || comment === "" };
       },
       react: async ({ chatThreadKey, messageId, emoji }) => {
         const { channel, threadTs } = slack.decodeThreadId(chatThreadKey);
