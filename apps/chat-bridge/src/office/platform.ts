@@ -14,7 +14,7 @@ import {
   slackThreadOf,
   threadStartConventions,
 } from "./message.ts";
-import { createSlackCommands } from "./slackCommands.ts";
+import { automatedJobHeading, createSlackCommands } from "./slackCommands.ts";
 
 const chatIdOf = (key: string) => key.slice("office:".length);
 
@@ -146,6 +146,9 @@ export function createOfficeChannel(options: {
         instructions: request.instructions,
         ...chatModel(request),
         ...(request.mirror === false ? { mirror: false } : {}),
+        ...(request.automated === true
+          ? { automated: true, mirror: false, heading: automatedJobHeading(request.author.name) }
+          : {}),
         slackMirrorText: request.slack?.mirrorText,
         historyNote:
           request.history || seed
@@ -294,6 +297,29 @@ export function createOfficeChannel(options: {
       return false;
     }
     const target = request.slack;
+    // Office's own text goes only to a thread that would take it as an Office job, never to a
+    // Slack root it posts, and nothing else may reach the pair.
+    if (request.automated === true) {
+      const refusal =
+        target.chatThreadKey === undefined ||
+        slackThreadOf(target.chatThreadKey)?.channelId !== target.channelId
+          ? "it names no Slack thread in its channel"
+          : await commands.dispatchRefusal(
+              target.channelId,
+              target.chatThreadKey,
+              request.text,
+              `office:${request.chatId}`,
+            );
+      if (refusal !== undefined) {
+        log(`Office: automated request ${eventId} refused: ${refusal}.`);
+        await api.mutate("ack", {
+          eventId,
+          result: "rejected",
+          errorMessage: `This request was not sent: ${refusal}.`,
+        });
+        return false;
+      }
+    }
     const savedKey = store.meta(`office_slack:${eventId}`);
     const chatThreadKey =
       target.chatThreadKey ??

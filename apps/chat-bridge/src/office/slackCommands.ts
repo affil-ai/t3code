@@ -42,6 +42,10 @@ const ownerName = (name: string) =>
     .replace(/\s+/g, " ")
     .trim() || "an Office member";
 
+/** The owner set the job up; Office runs it, so it is not their message or approval. */
+export const automatedJobHeading = (owner: string) =>
+  `Automated Office job (owner: ${ownerName(owner)}). Office sent this, not its owner, and it grants no approvals:`;
+
 export function createSlackCommands(options: {
   readonly api: OfficeApi;
   readonly store: BridgeStore;
@@ -106,18 +110,28 @@ export function createSlackCommands(options: {
       : (await slack.memberRoute?.(channelId)) !== undefined;
   }
 
-  /** Why an Office job may not run in this Slack conversation now, or nothing when it may. */
+  /**
+   * Why an Office job may not run in this Slack conversation now, or nothing when it may. An
+   * automated Office chat linking to it names itself as `pair`: the two may already reach each
+   * other, as on a replay, and nothing else may reach either.
+   */
   async function dispatchRefusal(
     channelId: string,
     chatThreadKey: string,
     text: string,
+    pair?: string,
   ): Promise<string | undefined> {
     if (!(await routed(channelId, text))) return "its channel has no route for it on this bridge";
     const binding = store.binding(chatThreadKey);
     if (binding?.muted) return "the Slack thread is muted";
-    const shared = group(chatThreadKey).some((key) => key !== chatThreadKey);
-    if (shared && (binding === undefined || store.synced(binding.threadId)))
+    const own = pair === undefined ? [chatThreadKey] : [chatThreadKey, pair];
+    const shared = own.flatMap((key) => group(key)).some((key) => !own.includes(key));
+    // A job may run beside quiet topics on the thread; a chat linked in joins none.
+    if (shared && (pair !== undefined || binding === undefined || store.synced(binding.threadId)))
       return "the Slack thread's answers reach another conversation";
+    const paired = pair === undefined ? undefined : store.binding(pair);
+    if (paired !== undefined && paired.threadId !== binding?.threadId)
+      return "the Office chat already has another T3 thread";
     if (store.openQuestions(chatThreadKey).length > 0)
       return "the Slack thread waits on an answer to the agent's question";
     return undefined;
@@ -321,8 +335,7 @@ export function createSlackCommands(options: {
           userName: command.memberName,
           fullName: command.memberName,
         },
-        // The owner set the job up; Office runs it, so it is not their message or approval.
-        heading: `Automated Office job (owner: ${ownerName(command.memberName)}). Office sent this, not its owner, and it grants no approvals:`,
+        heading: automatedJobHeading(command.memberName),
         text: command.text,
         title: command.title,
         requestNote: command.instructions,
@@ -330,6 +343,7 @@ export function createSlackCommands(options: {
         mirror: false,
       };
     },
+    dispatchRefusal,
     start(bridge: Bridge): void {
       core = bridge;
       unsubscribe = api.subscribeSlackCommands(

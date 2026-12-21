@@ -2621,6 +2621,158 @@ it.each([
   assert.deepEqual(h.office.acks().at(-1), { id: "c1", result: "rejected" });
 });
 
+/** A generic thread start's opening turn in an Office chat linked to the Slack thread. */
+const automatedOpening = (text: string, overrides: Partial<PreparedRequest> = {}) =>
+  request({
+    text,
+    automated: true,
+    sync: true,
+    mirror: false,
+    slack: { channelId: "C1", chatThreadKey: COMMAND_KEY, rootText: "Office request" },
+    ...overrides,
+  });
+
+/** Slack as an automated opening meets it: it never posts a root for Office's text. */
+const openingSlack = () =>
+  commandSlack({
+    startConversation: async () => {
+      throw new Error("An automated opening never starts a Slack thread.");
+    },
+  });
+
+it.each(["stop", "mute", "!sol Report merged pull requests"])(
+  "runs an automated Office opening of %j as text in its Slack thread, without an echo, and replays its own pair",
+  async (text) => {
+    const slack = openingSlack();
+    let now = 0;
+    await using h = await harness({ slack: slack.platform, now: () => now });
+    // The first launch fails, so the retry finds the chat already linked to the thread.
+    h.t3.failures.add("t3_thread_launch");
+    await h.send(automatedOpening(text));
+    assert.deepEqual(h.bridge.linkedConversations(COMMAND_KEY), ["office:chat-1", COMMAND_KEY]);
+    h.t3.failures.clear();
+    now = 60 * 60_000;
+    await h.bridge.resume();
+    const launches = h.t3.calls.filter((call) => call.tool === "t3_thread_launch");
+    assert.lengthOf(launches, 2);
+    assert.equal(launches[1]!.args.clientRequestId, launches[0]!.args.clientRequestId);
+    const message = String(launches[1]!.args.message);
+    assert.include(
+      message,
+      "Automated Office job (owner: Ada x). Office sent this, not its owner, and it grants no approvals:",
+    );
+    assert.include(message, `\n${text}\n`);
+    assert.notInclude(message, "Office message");
+    // The chat's own model starts the thread, never one named in the text.
+    assert.deepEqual(launches[1]!.args.modelSelection, officeModel(request().model));
+    assert.isFalse(
+      h.t3.calls.some(
+        (call) => call.tool === "t3_thread_interrupt" || call.tool === "t3_thread_configure",
+      ),
+    );
+    for (const key of ["office:chat-1", COMMAND_KEY]) {
+      assert.equal(h.store.binding(key)?.threadId, "thread-1");
+      assert.isNotTrue(h.store.binding(key)?.muted);
+    }
+    assert.isTrue(h.store.synced("thread-1"));
+    assert.isEmpty(slack.posts, "the prompt is not echoed");
+    assert.isFalse(
+      h.office.calls.some((call) => call.name === "ack" && call.args.result === "rejected"),
+    );
+    // Only the opening is Office's text: a person's next message in the chat reads as always.
+    h.t3.finish("run-1", "Done.");
+    await h.bridge.idle();
+    await h.send(
+      request({
+        eventId: "event-2",
+        messageId: "message-2",
+        text: "mute",
+        firstTurn: false,
+        sync: true,
+        slack: { channelId: "C1", chatThreadKey: COMMAND_KEY },
+      }),
+    );
+    assert.isTrue(h.store.binding("office:chat-1")?.muted);
+  },
+);
+
+it.each([
+  "muted",
+  "unrouted",
+  "waiting on an answer",
+  "linked to another Office chat",
+  "seeded for another Office chat",
+  "not named",
+] as const)(
+  "refuses an automated Office opening whose Slack thread is %s, without linking",
+  async (why) => {
+    const slack = openingSlack();
+    await using h = await harness({ slack: slack.platform });
+    if (why === "muted" || why === "waiting on an answer") {
+      await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+      h.t3.finish("run-1", "Started.");
+      await h.bridge.idle();
+      if (why === "muted") h.store.setMuted(COMMAND_KEY, true);
+      else
+        h.store.addQuestion({
+          chatThreadKey: COMMAND_KEY,
+          threadId: "thread-1",
+          asked: { requestId: "question-1", questions: [], answers: {}, submitted: [] },
+          messageId: "",
+          posted: true,
+          closed: false,
+        });
+    }
+    if (why === "linked to another Office chat")
+      await h.bridge.linkConversations(
+        [
+          { chatThreadKey: "office:chat-2", channelId: "chat-2", createdByUserId: "member-1" },
+          { chatThreadKey: COMMAND_KEY, channelId: "C1", createdByUserId: "member-1" },
+        ],
+        true,
+      );
+    if (why === "seeded for another Office chat")
+      for (const key of ["office:chat-2", COMMAND_KEY])
+        h.store.insertSeed({
+          chatThreadKey: key,
+          channelId: key === COMMAND_KEY ? "C1" : "chat-2",
+          chatId: "chat-2",
+          oldThreadId: "old-thread",
+          sync: true,
+        });
+    const before = h.t3.calls.length;
+    slack.posts.length = 0;
+    slack.followed.length = 0;
+    await h.send(
+      automatedOpening("Report merged pull requests", {
+        ...(why === "unrouted"
+          ? { slack: { channelId: "C9", chatThreadKey: `slack:C9:${COMMAND_TS}` } }
+          : {}),
+        ...(why === "not named" ? { slack: { channelId: "C1" } } : {}),
+      }),
+    );
+    const acks = h.office.calls.filter((call) => call.name === "ack");
+    assert.lengthOf(acks, 1);
+    assert.include(acks[0]!.args, { eventId: "event-1", result: "rejected" });
+    assert.notInclude(String(acks[0]!.args.errorMessage), "merged pull requests");
+    assert.isFalse(
+      h.t3.calls
+        .slice(before)
+        .some((call) => call.tool === "t3_thread_send" || call.tool === "t3_thread_launch"),
+    );
+    assert.isFalse(h.office.calls.some((call) => call.name === "linkSlack"));
+    assert.isUndefined(h.store.binding("office:chat-1"));
+    assert.isEmpty(h.bridge.linkedConversations("office:chat-1"));
+    // The Slack thread keeps exactly what it had.
+    assert.deepEqual(
+      h.bridge.linkedConversations(COMMAND_KEY),
+      why === "linked to another Office chat" ? ["office:chat-2", COMMAND_KEY] : [],
+    );
+    assert.isEmpty(slack.posts);
+    assert.isEmpty(slack.followed);
+  },
+);
+
 it("keeps an Office job apart from Slack follow-ups around it, and refuses a Slack event that claims Office", async () => {
   const slack = commandSlack({ access: { allowedUserIds: [], allowEveryone: true } });
   let now = 0;

@@ -48,6 +48,12 @@ export interface PreparedRequest {
   sync?: boolean;
   /** `false`: the agent gets the message, but linked conversations don't, as a support email the Slack root already shows. */
   mirror?: boolean;
+  /**
+   * Only on a generic thread start's opening turn: Office sent this text, no person typed it.
+   * Admitted to its Slack thread as an Office job is, and run like one: never a command, a model
+   * switch, an answer or an approval, and never echoed.
+   */
+  automated?: true;
   article?: {
     convexUrl: string;
     token: string;

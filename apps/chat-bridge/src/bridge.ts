@@ -152,6 +152,12 @@ export interface InboundEvent {
    * model switch, feedback or an answer.
    */
   readonly preparedBy?: "office" | undefined;
+  /**
+   * Set by a platform's `prepare` on text its server sent rather than a person typed, such as an
+   * Office chat's automated opening. Like an Office job, never read as a command, a model
+   * switch or an answer.
+   */
+  readonly automated?: boolean | undefined;
   /** Replaces "<Platform> message <id> from <person>:" for a requester who isn't on the platform. */
   readonly heading?: string | undefined;
 }
@@ -1681,6 +1687,8 @@ export class Bridge {
         return { type: "ignored", reason: "not_allowed" };
       event = commanded ? { ...prepared, mirror: false } : prepared;
     } else if (commanded) return { type: "ignored", reason: "not_allowed" };
+    // A job's text, or text a platform's server sent, is only a request.
+    const automated = commanded || event.automated === true;
     let binding = this.store.binding(event.chatThreadKey);
     const seed = this.store.seed(event.chatThreadKey);
     // A bot the platform delivers is an aside in a bound conversation: it never starts one,
@@ -1782,11 +1790,11 @@ export class Bridge {
     }
     if (binding !== undefined) await this.mirror(event);
 
-    const command = event.addressed && !commanded ? controlCommand(event.text) : undefined;
+    const command = event.addressed && !automated ? controlCommand(event.text) : undefined;
     if (command !== undefined) return this.control(event, binding, command);
 
     // `!opus`, `!sol-high` or `!high` picks the model; the rest of the message is the request.
-    const switched = fromBot || commanded ? { text: event.text } : parseModelCommand(event.text);
+    const switched = fromBot || automated ? { text: event.text } : parseModelCommand(event.text);
     if (switched.command !== undefined) event = { ...event, text: switched.text };
     const nothingElse = event.text === "" && event.files.length === 0;
 
@@ -1796,7 +1804,7 @@ export class Bridge {
         return { type: "noted", threadId: binding.threadId };
       }
       const asking = this.asking(binding.chatThreadKey);
-      if (asking !== undefined && !fromBot && !commanded)
+      if (asking !== undefined && !fromBot && !automated)
         return this.answerByText(binding, asking, event);
       const active =
         platform.id === "slack" ? await this.threads.activeRun(binding.threadId) : undefined;
