@@ -42,6 +42,9 @@ const REVIEW_OUTPUTS: ReadonlySet<string> = new Set(["summary", "livePost"]);
 /** Sent with every prepare: Office offers reviews only to a bridge that keeps them out of Slack. */
 const PREPARE = { supportsReviewOutput: true } as const;
 
+/** An Office chat id, as a review's `legacyReviewChatId` names one. */
+const OFFICE_CHAT_ID = /^[A-Za-z0-9_-]{1,100}$/;
+
 /** Office's Slack thread keys, DMs included; a dispatch also needs a routed workspace channel. */
 const slackKeyOf = (channelId: string, threadTs: string) =>
   /^[CDG][A-Z0-9]+$/.test(channelId) && /^\d+\.\d+$/.test(threadTs)
@@ -156,6 +159,45 @@ export function createSlackCommands(options: {
     return undefined;
   }
 
+  /**
+   * Why a review may not share `slackKey`'s conversation with `officeKey`, its case's earlier
+   * review chat (`legacyReviewChatId`): both must be synced seeds of that chat from one old
+   * thread, or bound to one thread unmuted, with no open question. `dispatchRefusal` with the
+   * pair refuses any third conversation.
+   */
+  function legacyPairRefusal(
+    slackKey: string,
+    officeKey: string,
+    chatId: string,
+  ): string | undefined {
+    const slackBinding = store.binding(slackKey);
+    const officeBinding = store.binding(officeKey);
+    const slackSeed = store.seed(slackKey);
+    const officeSeed = store.seed(officeKey);
+    const seeded =
+      slackBinding === undefined &&
+      officeBinding === undefined &&
+      slackSeed !== undefined &&
+      officeSeed !== undefined &&
+      slackSeed.chatId === chatId &&
+      officeSeed.chatId === chatId &&
+      slackSeed.oldThreadId === officeSeed.oldThreadId &&
+      slackSeed.sync &&
+      officeSeed.sync;
+    const bound =
+      slackSeed === undefined &&
+      officeSeed === undefined &&
+      slackBinding !== undefined &&
+      officeBinding?.threadId === slackBinding.threadId &&
+      !slackBinding.muted &&
+      !officeBinding.muted;
+    if (!seeded && !bound)
+      return "the Slack thread and the earlier review's Office chat are not one pair here";
+    if (store.openQuestions(officeKey).length > 0)
+      return "the earlier review's Office chat waits on an answer to the agent's question";
+    return undefined;
+  }
+
   const decide = (id: string, ack: Ack): Ack => {
     save(id, { ...read(id), ack });
     waiting.delete(id);
@@ -258,7 +300,13 @@ export function createSlackCommands(options: {
     const slackKey = slackKeyOf(command.channelId, command.threadTs);
     if (slackKey === undefined || slack === undefined)
       return acked(rejected(id, "its Slack thread is invalid or Slack is off"));
-    const officeKey = command.kind === "attach" ? `office:${command.chatId}` : undefined;
+    // A review in an earlier review's conversation holds its Office chat too.
+    const officeKey =
+      command.kind === "attach"
+        ? `office:${command.chatId}`
+        : command.legacyReviewChatId === undefined
+          ? undefined
+          : `office:${command.legacyReviewChatId}`;
     const keys = officeKey === undefined ? [slackKey] : [officeKey, slackKey];
     const mine = order.get(id) ?? 0;
     for (const [other, held] of waiting)
@@ -424,7 +472,21 @@ export function createSlackCommands(options: {
         log(`Office: Slack command ${id} asks for a review output this bridge doesn't know.`);
         return undefined;
       }
-      const refusal = await dispatchRefusal(command.channelId, event.chatThreadKey, command.text);
+      // Only a review may share its Slack thread with an earlier review's Office chat, and only
+      // with exactly that pair as this bridge has it.
+      const legacy = command.legacyReviewChatId;
+      if (legacy !== undefined && (output === undefined || !OFFICE_CHAT_ID.test(legacy))) {
+        log(
+          `Office: Slack command ${id} names an earlier review's chat but is no review; not sent.`,
+        );
+        return undefined;
+      }
+      const pair = legacy === undefined ? undefined : `office:${legacy}`;
+      const refusal =
+        (legacy === undefined
+          ? undefined
+          : legacyPairRefusal(event.chatThreadKey, `office:${legacy}`, legacy)) ??
+        (await dispatchRefusal(command.channelId, event.chatThreadKey, command.text, pair));
       if (refusal !== undefined) {
         log(`Office: Slack command ${id} refused: ${refusal}.`);
         return undefined;

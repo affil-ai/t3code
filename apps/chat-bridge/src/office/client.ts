@@ -98,6 +98,11 @@ export type PreparedSlackCommand =
       modelSelection?: PreparedRequest["modelSelection"];
       /** An automated review, offered only to a bridge that sent `supportsReviewOutput`. */
       reviewOutput?: ReviewOutput;
+      /**
+       * Only with `reviewOutput`: the Office chat of the same case's earlier mockup review,
+       * linked to exactly this Slack thread. The review may run in their shared conversation.
+       */
+      legacyReviewChatId?: string;
     };
 
 export interface OfficeMutations {

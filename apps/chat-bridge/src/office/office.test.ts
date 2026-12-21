@@ -9,11 +9,12 @@ import { assert, expect, it, vi } from "vite-plus/test";
 
 import { Bridge, type InboundEvent, reviewTurnNote } from "../bridge.ts";
 import { ACKNOWLEDGE_FIRST, type ChatPlatform, type OutboundMessage } from "../platform.ts";
-import { BridgeStore, ensureSchema } from "../store.ts";
+import { BridgeStore, type ConversationSeed, ensureSchema } from "../store.ts";
 import { T3Threads, type RunStatus } from "../threads.ts";
 import type { T3Tools } from "../t3Client.ts";
 import { callTool, type ToolDeps } from "../toolServer.ts";
 import { VISIBLE_REPLY_RULE } from "../slack/visibleReply.ts";
+import { startSlackThread } from "../slack/start.ts";
 import { ArticleFiles } from "./article.ts";
 import type {
   HistoryResult,
@@ -217,10 +218,14 @@ function fakeT3() {
         }
         result = { runId, status: run.status, timedOut };
       } else if (tool === "t3_thread_interrupt") {
-        for (const run of runs.values()) {
-          run.status = "interrupted";
-          run.end();
-        }
+        // A named run is stopped only while it is the active one, as T3 does.
+        if (args.runId !== undefined && args.runId !== posting.run)
+          throw new Error("thread_not_interruptible");
+        for (const [runId, run] of runs)
+          if (args.runId === undefined || runId === args.runId) {
+            run.status = "interrupted";
+            run.end();
+          }
       } else if (tool === "t3_thread_read") {
         const answers = [...runs]
           .filter(([, run]) => run.answer !== undefined)
@@ -3121,5 +3126,417 @@ it("reports a live-post review's verdict line once, across restarts and Office r
     h.office.calls.filter((call) => call.name === "reportLivePostResult"),
     3,
     "a staff run reports no verdict",
+  );
+});
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+/** A Slack thread bound to a review's thread, with the review sent: its run is `run-2`. */
+async function reviewing(h: Harness) {
+  await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+  h.t3.finish("run-1", "Started.");
+  await h.bridge.idle();
+  h.office.commands.set("c1", dispatchCommand({ reviewOutput: "summary" }));
+  await h.commands(["c1"]);
+  assert.equal(h.office.acks().at(-1)?.result, "stored");
+}
+
+it("keeps a review's delegated work quiet when it reports after a staff reply, across a restart", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await reviewing(h);
+  slack.posts.length = 0;
+  // A staff reply waits behind the review, and T3 lists it before the review's work reports.
+  h.t3.posting.run = "run-2";
+  await h.bridge.receive({
+    ...slackMention("1700000002.000100", "Why does the APR differ?"),
+    kind: "follow_up",
+  });
+  h.t3.items.push({
+    position: 50,
+    itemId: "staff-reply",
+    type: "user_message",
+    runId: "run-3",
+    status: "completed",
+    text: "Why does the APR differ?",
+  });
+  // The review ends with its delegated work going, then the staff run ends without a post.
+  const working = Promise.withResolvers<void>();
+  h.t3.holds.set("t3_thread_wait", working.promise);
+  h.t3.finish("run-2", "Raw review summary");
+  await vi.waitFor(() =>
+    assert.isTrue(h.store.follows().some((follow) => follow.reply.runId === "run-2")),
+  );
+  h.t3.finish("run-3", "Checking the APR line.");
+  await vi.waitFor(() => assert.equal(h.store.meta(`answer_run:${COMMAND_KEY}`), "run-3"));
+  delete h.t3.posting.run;
+  h.bridge.stop();
+  await h.channel.close();
+  await using restarted = await harness({
+    slack: slack.platform,
+    office: h.office,
+    t3: h.t3,
+    db: h.db,
+    home: h.home,
+  });
+  await restarted.bridge.resume();
+  // A run T3 started for the review's work, not yet read: its agent can't post either.
+  h.t3.posting.run = "run-4";
+  const refused = await callTool(agentTools(restarted), "chat_post", {
+    chatKey: h.store.binding(COMMAND_KEY)!.chatKey,
+    kind: "done",
+    text: "Raw delegated findings",
+  });
+  assert.isTrue(refused.isError);
+  assert.include(JSON.stringify(refused.content), "may still report");
+  delete h.t3.posting.run;
+  // The review's work reports after the restart, in a run of its own.
+  h.t3.wake("Raw delegated findings");
+  h.t3.holds.delete("t3_thread_wait");
+  working.resolve();
+  await restarted.bridge.idle();
+  const wake = h.store.meta("office_review:run-4");
+  assert.isDefined(wake, "the wake is the review's");
+  assert.include(wake!, '"verdict":false');
+  assert.isUndefined(h.store.meta("chat_run:run-4"));
+  // Gone idle, the staff reply gets its own run's answer, never the review's work.
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["Checking the APR line."],
+  );
+});
+
+it("refuses slack_start from or into a thread running a review before anything is posted", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await reviewing(h);
+  let posted = 0;
+  const start = (request: { threadId?: string; replyTo?: string; replace?: boolean }) =>
+    startSlackThread(
+      {
+        access: {
+          channelProjects: [{ channelId: "C1" }],
+          allowedUserIds: [],
+          allowEveryone: false,
+        },
+        platform: {
+          ...slack.platform,
+          startConversation: async (_channel, _text, replyTo) => {
+            posted += 1;
+            return `slack:C1:${replyTo ?? "1700000009.000100"}`;
+          },
+        },
+        core: h.bridge,
+      },
+      { threadId: "thread-1", channel: "C1", text: "Raw findings", ...request },
+    ).then(
+      () => "started",
+      (error: Error) => error.message,
+    );
+  h.t3.posting.run = "run-2";
+  // From the review's thread to its own Slack thread, though that binding is the same.
+  assert.include(await start({ replyTo: COMMAND_TS }), "automated review");
+  // Another thread taking the review's Slack thread over.
+  assert.include(
+    await start({ threadId: "other-thread", replyTo: COMMAND_TS, replace: true }),
+    "automated review is running",
+  );
+  // A reply's ts lands under its root, which may be the review's.
+  assert.include(
+    await start({ threadId: "other-thread", replyTo: "1700000000.000200" }),
+    "replyTo may be a reply",
+  );
+  // T3 continued the review in a run the bridge hasn't read yet.
+  h.t3.posting.run = "run-continued";
+  assert.include(await start({ replyTo: COMMAND_TS }), "may still report");
+  assert.equal(posted, 0, "nothing reached Slack");
+  // A person's run in the thread may post there.
+  await h.bridge.receive({ ...slackMention("1700000002.000100", "Post it"), kind: "follow_up" });
+  h.t3.posting.run = "run-3";
+  assert.equal(await start({ replyTo: COMMAND_TS }), "started");
+  assert.equal(posted, 1);
+  h.t3.finish("run-2", "Raw review summary");
+  h.t3.finish("run-3", "Posted.");
+  delete h.t3.posting.run;
+  await h.bridge.idle();
+});
+
+it("stops a review that asks for a person again after a failed stop, and never a later run", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await reviewing(h);
+  slack.posts.length = 0;
+  h.t3.posting.run = "run-2";
+  h.t3.items.push({
+    position: 91,
+    itemId: "review-question",
+    type: "user_input_request",
+    runId: "run-2",
+    status: "waiting",
+    text: "Which mockup?",
+  });
+  const interrupts = () => h.t3.calls.filter((call) => call.tool === "t3_thread_interrupt");
+  /** Ticks the runs until `done`, so no check is still going once it holds. */
+  const until = (done: () => boolean) =>
+    vi.waitFor(() => {
+      if (done()) return;
+      h.t3.tick();
+      throw new Error("not yet");
+    });
+  h.t3.failures.add("t3_thread_interrupt");
+  await until(() => interrupts().length > 0);
+  // By the next check a later run is the active one: it is not stopped.
+  h.t3.failures.delete("t3_thread_interrupt");
+  h.t3.posting.run = "run-9";
+  const tried = interrupts().length;
+  await until(() => h.logs.some((line) => line.includes("the active run is run-9")));
+  assert.lengthOf(interrupts(), tried);
+  assert.equal(h.t3.runs.get("run-2")!.status, "running");
+  // The review active again, it is stopped, by its own run id.
+  h.t3.posting.run = "run-2";
+  await until(() => h.t3.runs.get("run-2")!.status === "interrupted");
+  assert.equal(interrupts().at(-1)!.args.runId, "run-2");
+  delete h.t3.posting.run;
+  await h.bridge.idle();
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["The run was stopped."],
+  );
+});
+
+it("keeps a staff reply owed its answer when the review queued before it stops", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await reviewing(h);
+  slack.posts.length = 0;
+  h.t3.posting.run = "run-2";
+  await h.bridge.receive({
+    ...slackMention("1700000002.000100", "Why does the APR differ?"),
+    kind: "follow_up",
+  });
+  const wanted = h.store.meta(`answer_wanted:${COMMAND_KEY}`);
+  assert.isDefined(wanted);
+  const review = h.t3.runs.get("run-2")!;
+  review.status = "interrupted";
+  review.end();
+  h.t3.posting.run = "run-3";
+  await vi.waitFor(() =>
+    assert.deepEqual(
+      slack.posts.map((post) => post.text),
+      ["The run was stopped."],
+    ),
+  );
+  assert.equal(h.store.meta(`answer_wanted:${COMMAND_KEY}`), wanted);
+  // The staff run ends without a post: the idle thread still answers the person.
+  h.t3.finish("run-3", "The PDF shows 19.99%.");
+  delete h.t3.posting.run;
+  await h.bridge.idle();
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["The run was stopped.", "The PDF shows 19.99%."],
+  );
+});
+
+/** An earlier mockup review's Office chat and Slack thread as an import leaves them: seeds. */
+function seedLegacyPair(
+  h: Harness,
+  office: Partial<ConversationSeed> = {},
+  slack: Partial<ConversationSeed> = {},
+) {
+  const seed = { chatId: "chat-1", oldThreadId: "old-thread", sync: true };
+  h.store.insertSeed({ ...seed, chatThreadKey: COMMAND_KEY, channelId: "C1", ...slack });
+  h.store.insertSeed({ ...seed, chatThreadKey: "office:chat-1", channelId: "chat-1", ...office });
+}
+
+/** An earlier mockup review's Office chat synced with its Slack thread, on `thread-1`. */
+async function bindLegacyPair(h: Harness) {
+  await h.send();
+  h.t3.finish("run-1", "Done.");
+  await h.bridge.idle();
+  h.office.commands.set("link", attachCommand());
+  await h.commands(["link"]);
+  assert.isTrue(h.store.synced("thread-1"));
+}
+
+/** Office's transcript and chat state: what a review must never touch. */
+const OFFICE_CHAT_WRITES = new Set(["post", "step", "plan", "state", "rename"]);
+
+it("runs a review in its case's earlier review conversation only as that exact pair, and the Office chat hears nothing of it", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await bindLegacyPair(h);
+  slack.posts.length = 0;
+  const officeTexts = () => [...h.office.posts.values()].map((post) => post.text);
+  // Not a review, a review that names no earlier chat, or one naming another chat: refused.
+  h.office.commands.set("d1", dispatchCommand({ legacyReviewChatId: "chat-1" }));
+  h.office.commands.set("d2", dispatchCommand({ reviewOutput: "summary" }));
+  h.office.commands.set(
+    "d3",
+    dispatchCommand({ reviewOutput: "summary", legacyReviewChatId: "chat-2" }),
+  );
+  await h.commands(["d1", "d2", "d3"]);
+  assert.deepEqual(h.office.acks().slice(-3), [
+    { id: "d1", result: "rejected" },
+    { id: "d2", result: "rejected" },
+    { id: "d3", result: "rejected" },
+  ]);
+  h.office.commands.set(
+    "r1",
+    dispatchCommand({ reviewOutput: "summary", legacyReviewChatId: "chat-1" }),
+  );
+  await h.commands(["r1"]);
+  assert.deepEqual(h.office.acks().at(-1), {
+    id: "r1",
+    result: "stored",
+    threadId: "thread-1",
+    environmentId: "env-local",
+  });
+  const sent = h.t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!;
+  assert.equal(sent.args.mode, "queue");
+  assert.include(String(sent.args.message), reviewTurnNote("summary"));
+  const officeWrites = h.office.calls.length;
+  h.t3.posting.run = "run-2";
+  // The review's agent posts to neither conversation.
+  for (const key of ["office:chat-1", COMMAND_KEY]) {
+    const refused = await callTool(agentTools(h), "chat_post", {
+      chatKey: h.store.binding(key)!.chatKey,
+      kind: "done",
+      text: "Raw findings",
+    });
+    assert.isTrue(refused.isError);
+  }
+  assert.isFalse(
+    h.office.calls.slice(officeWrites).some((call) => OFFICE_CHAT_WRITES.has(call.name)),
+    "nothing from the review reaches the Office chat",
+  );
+  // An Office message during the review waits as a run of its own.
+  await h.send(
+    request({ eventId: "event-2", messageId: "message-2", text: "Any update?", firstTurn: false }),
+  );
+  assert.equal(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!.args.mode,
+    "queue",
+  );
+  // Stopped, the review's notice goes to its own Slack thread only.
+  const review = h.t3.runs.get("run-2")!;
+  review.status = "interrupted";
+  review.end();
+  h.t3.posting.run = "run-3";
+  h.t3.finish("run-3", "Office answer");
+  delete h.t3.posting.run;
+  await h.bridge.idle();
+  await h.channel.idle();
+  assert.include(
+    slack.posts.map((post) => post.text),
+    "The run was stopped.",
+  );
+  // The Office chat has only its own turns' answers: nothing of the review's.
+  assert.deepEqual(officeTexts(), ["Done.", "Office answer"]);
+  for (const text of [...officeTexts(), ...slack.posts.map((post) => post.text)])
+    assert.notInclude(text, "Summarize today's merged", "the review's prompt is never mirrored");
+});
+
+it("starts a review's thread from its case's earlier review seeds, with nothing to the Office chat or Slack", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  seedLegacyPair(h);
+  h.office.commands.set(
+    "r1",
+    dispatchCommand({ reviewOutput: "livePost", legacyReviewChatId: "chat-1" }),
+  );
+  await h.commands(["r1"]);
+  assert.deepEqual(h.office.acks(), [
+    { id: "r1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  const launch = h.t3.calls.find((call) => call.tool === "t3_thread_launch")!;
+  assert.include(String(launch.args.message), reviewTurnNote("livePost"));
+  for (const key of ["office:chat-1", COMMAND_KEY]) {
+    assert.equal(h.store.binding(key)?.threadId, "thread-1");
+    assert.notInclude(String(launch.args.message), h.store.binding(key)!.chatKey);
+  }
+  assert.isTrue(h.store.synced("thread-1"));
+  h.t3.finish("run-1", "Matches the approved mockup.\nRaw review detail.");
+  await h.bridge.idle();
+  await h.channel.idle();
+  assert.isEmpty(slack.posts);
+  assert.isEmpty(slack.started);
+  assert.isFalse(h.office.calls.some((call) => OFFICE_CHAT_WRITES.has(call.name)));
+  assert.lengthOf(
+    h.office.calls.filter((call) => call.name === "reportLivePostResult"),
+    1,
+  );
+});
+
+it.each<[string, (h: Harness) => void | Promise<void>]>([
+  ["the seeds come from different old threads", (h) => seedLegacyPair(h, { oldThreadId: "old-2" })],
+  ["the seeds are not synced", (h) => seedLegacyPair(h, { sync: false }, { sync: false })],
+  ["the Office seed is another chat's", (h) => seedLegacyPair(h, { chatId: "chat-2" })],
+  [
+    "a third conversation shares the seeds",
+    (h) => {
+      seedLegacyPair(h);
+      h.store.insertSeed({
+        chatThreadKey: "slack:C1:1700000000.000300",
+        channelId: "C1",
+        chatId: "chat-1",
+        oldThreadId: "old-thread",
+        sync: true,
+      });
+    },
+  ],
+  [
+    "the Slack thread is bound while the Office chat is a seed",
+    (h) => {
+      seedLegacyPair(h);
+      h.store.insertBinding({
+        chatThreadKey: COMMAND_KEY,
+        channelId: "C1",
+        projectId: "project-1",
+        threadId: "thread-1",
+        chatKey: "slack-chat-key",
+        createdByUserId: "",
+      });
+    },
+  ],
+  [
+    "the Office chat answers another thread",
+    async (h) => {
+      await bindLegacyPair(h);
+      h.store.replaceBinding({ ...h.store.binding("office:chat-1")!, threadId: "thread-2" });
+    },
+  ],
+  [
+    "the Office chat is muted",
+    async (h) => {
+      await bindLegacyPair(h);
+      h.store.setMuted("office:chat-1", true);
+    },
+  ],
+  [
+    "a third conversation shares the thread",
+    async (h) => {
+      await bindLegacyPair(h);
+      h.store.insertBinding({
+        ...h.store.binding(COMMAND_KEY)!,
+        chatThreadKey: "slack:C1:1700000000.000300",
+        chatKey: "third-chat-key",
+      });
+    },
+  ],
+])("refuses a review in an earlier review's conversation when %s", async (_why, setup) => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await setup(h);
+  const calls = h.t3.calls.length;
+  h.office.commands.set(
+    "r1",
+    dispatchCommand({ reviewOutput: "summary", legacyReviewChatId: "chat-1" }),
+  );
+  await h.commands(["r1"]);
+  assert.deepEqual(h.office.acks().at(-1), { id: "r1", result: "rejected" });
+  assert.isFalse(
+    h.t3.calls
+      .slice(calls)
+      .some((call) => call.tool === "t3_thread_send" || call.tool === "t3_thread_launch"),
   );
 });

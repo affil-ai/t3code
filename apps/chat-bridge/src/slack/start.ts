@@ -10,7 +10,7 @@ export async function startSlackThread(
     /** Set when the bridge serves every channel the bot is a member of (`slack.memberChannels`). */
     readonly isMemberChannel?: ((channelId: string) => Promise<boolean>) | undefined;
     readonly platform: ChatPlatform | undefined;
-    readonly core: Pick<Bridge, "attachRefusal" | "attach"> &
+    readonly core: Pick<Bridge, "attachRefusal" | "attach" | "replyRefusal"> &
       Partial<Pick<Bridge, "slackDmThread">>;
     /**
      * Records the linked machine a thread runs on, or throws when it may not or the thread
@@ -55,19 +55,20 @@ async function startOn(
 ): Promise<string> {
   const replace = request.replace === true;
   // Same key shape as slack/host.ts, so a thread already bound elsewhere is refused before posting.
+  // A person's DM thread is keyed by its D… channel, which the member id does not give; one the
+  // bridge already has bound is found by its ts, so a conflict is refused before anything is
+  // posted, as in a channel.
+  const replyKey =
+    request.replyTo === undefined
+      ? undefined
+      : isPersonId(request.channel)
+        ? deps.core.slackDmThread?.(request.replyTo)
+        : `slack:${request.channel}:${request.replyTo}`;
   let refusal: string | undefined;
   try {
     refusal = await deps.core.attachRefusal({
       threadId: request.threadId,
-      // A person's DM thread is keyed by its D… channel, which the member id does not give;
-      // one the bridge already has bound is found by its ts, so a conflict is refused before
-      // anything is posted, as in a channel.
-      chatThreadKey:
-        request.replyTo === undefined
-          ? undefined
-          : isPersonId(request.channel)
-            ? deps.core.slackDmThread?.(request.replyTo)
-            : `slack:${request.channel}:${request.replyTo}`,
+      chatThreadKey: replyKey,
       replace,
     });
   } catch (error) {
@@ -80,6 +81,14 @@ async function startOn(
     throw error;
   }
   if (refusal !== undefined) throw new Error(refusal);
+  // `replyTo` may be a reply, which posts under a root known only once posted.
+  if (request.replyTo !== undefined) {
+    const under = await deps.core.replyRefusal(
+      isPersonId(request.channel) ? "slack:D" : `slack:${request.channel}:`,
+      replyKey,
+    );
+    if (under !== undefined) throw new Error(under);
+  }
   // The key replies arrive under: Slack's thread for the post, so a mention there follows up.
   const chatThreadKey = await startConversation(request.channel, request.text, request.replyTo);
   // A `replyTo` that names a reply lands under its root, which may already go to another thread.

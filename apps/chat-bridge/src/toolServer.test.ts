@@ -342,7 +342,11 @@ it("lets slack_start post to a channel the bot is a member of, when the bridge s
           return id === "C0MEMBER001";
         },
         platform: undefined,
-        core: { attachRefusal: async () => undefined, attach: async () => {} },
+        core: {
+          attachRefusal: async () => undefined,
+          attach: async () => {},
+          replyRefusal: async () => undefined,
+        },
       },
       { threadId: "mcp:launch:abc", channel, text: "hi" },
     ).then(
@@ -383,6 +387,7 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
             return undefined;
           },
           attach: async () => {},
+          replyRefusal: async () => undefined,
         },
         ...(locate
           ? {
@@ -434,6 +439,7 @@ it("tells slack_start where a thread on a linked machine runs, and says how when
             return refuse ? "slack:D0DM000001:100.1 already goes to thread other." : undefined;
           },
           attach: async () => {},
+          replyRefusal: async () => undefined,
         },
       },
       { threadId: "mcp:launch:abc", channel: "U0123ABCD", text: "hi", replyTo: "100.1" },

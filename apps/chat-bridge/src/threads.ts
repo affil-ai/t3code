@@ -664,9 +664,16 @@ export class T3Threads {
     await this.call("t3_thread_update", { threadId, action: "regenerate_title" });
   }
 
-  /** Stops the thread's running turn; nothing happens when it is idle. */
-  async interrupt(threadId: string, reason: string): Promise<void> {
-    await this.call("t3_thread_interrupt", { threadId, reason });
+  /**
+   * Stops the thread's running turn; nothing happens when it is idle. With `runId`, only that
+   * run: T3 refuses while another is the active one, and does nothing once it has ended.
+   */
+  async interrupt(threadId: string, reason: string, runId?: string): Promise<void> {
+    await this.call("t3_thread_interrupt", {
+      threadId,
+      reason,
+      ...(runId === undefined ? {} : { runId }),
+    });
   }
 
   /**
