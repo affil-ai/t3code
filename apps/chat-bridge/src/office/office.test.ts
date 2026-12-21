@@ -7,12 +7,13 @@ import * as NodeTimersPromises from "node:timers/promises";
 
 import { assert, expect, it, vi } from "vite-plus/test";
 
-import { Bridge, type InboundEvent } from "../bridge.ts";
+import { Bridge, type InboundEvent, reviewTurnNote } from "../bridge.ts";
 import { ACKNOWLEDGE_FIRST, type ChatPlatform, type OutboundMessage } from "../platform.ts";
 import { BridgeStore, ensureSchema } from "../store.ts";
 import { T3Threads, type RunStatus } from "../threads.ts";
 import type { T3Tools } from "../t3Client.ts";
-import { callTool } from "../toolServer.ts";
+import { callTool, type ToolDeps } from "../toolServer.ts";
+import { VISIBLE_REPLY_RULE } from "../slack/visibleReply.ts";
 import { ArticleFiles } from "./article.ts";
 import type {
   HistoryResult,
@@ -55,6 +56,8 @@ function fakeOffice() {
   const commands = new Map<string, PreparedSlackCommand | (() => PreparedSlackCommand)>();
   /** An Office server from before the Slack command feed. */
   const feed = { missing: false };
+  /** What `reportLivePostResult` answers, in order; then `accepted`. */
+  const livePosts: Array<OfficeMutations["reportLivePostResult"]["result"]["status"]> = [];
   let listener = (_events: InboxEvent[]) => {};
   let commandListener = (_ids: string[]) => {};
   let posted = (_post: OfficeMutations["post"]["args"]) => {};
@@ -103,6 +106,8 @@ function fakeOffice() {
         posted(post);
       } else if (name === "uploadUrl") {
         result = { url: "https://storage.example/upload" };
+      } else if (name === "reportLivePostResult") {
+        result = { status: livePosts.shift() ?? "accepted" };
       }
       return result as OfficeMutations[K]["result"];
     },
@@ -118,6 +123,7 @@ function fakeOffice() {
     chatModels,
     commands,
     feed,
+    livePosts,
     /** Every ack sent for a Slack command, including ones that failed. */
     acks: () => calls.filter((call) => call.name === "ackSlackCommand").map((call) => call.args),
     onPost: (next: typeof posted) => {
@@ -2869,4 +2875,251 @@ it("replays an Office job after a restart without sending it twice, and waits on
     1,
   );
   assert.equal(old.store.binding("office:chat-1")?.threadId, "thread-1");
+});
+
+/** A Slack platform that records the agent state it is sent, as `state text`, and its titles. */
+function stateSlack() {
+  const states: string[] = [];
+  const titles: string[] = [];
+  const slack = commandSlack({
+    setState: async (_key, state, text) => {
+      states.push(`${state} ${text}`);
+    },
+    rename: async (_key, title) => {
+      titles.push(title);
+    },
+  });
+  return { ...slack, states, titles };
+}
+
+/** The agent's chat tools, as the tool server gives them to a run in `h`'s thread. */
+const agentTools = (h: { bridge: Bridge; store: BridgeStore; home: string }): ToolDeps => ({
+  bindingByChatKey: (key) => h.store.bindingByChatKey(key),
+  workspaceRoots: async () => [h.home],
+  post: (out) => h.bridge.postFromAgent(out),
+  react: (reaction) => h.bridge.reactFromAgent(reaction),
+  acknowledged: new Set(),
+  setStatus: (key, status) => h.bridge.statusFromAgent(key, status),
+});
+
+it("runs a summary review in a staff Slack thread with no post, state, progress or question, while staff follow-ups stay conversational", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await h.bridge.receive(slackMention("1700000001.000100", "Start here"));
+  h.t3.finish("run-1", "Started.");
+  await h.bridge.idle();
+  slack.posts.length = 0;
+  slack.states.length = 0;
+  // A newer Office's review output, as wire data: never run as a plain job, which would post.
+  h.office.commands.set(
+    "c0",
+    JSON.parse(JSON.stringify({ ...dispatchCommand(), reviewOutput: "thread" })),
+  );
+  h.office.commands.set("c1", dispatchCommand({ reviewOutput: "summary", modelSelection: OPUS }));
+  await h.commands(["c0", "c1"]);
+  assert.deepEqual(h.office.acks(), [
+    { id: "c0", result: "rejected" },
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  const prepares = h.office.calls.filter((call) => call.name === "prepareSlackCommand");
+  assert.isNotEmpty(prepares);
+  assert.isTrue(prepares.every((call) => call.args.supportsReviewOutput === true));
+  // Its own run, on the model it pins, told nothing reaches Slack and given no chat key.
+  const sends = h.t3.calls.filter((call) => call.tool === "t3_thread_send");
+  assert.lengthOf(sends, 1);
+  assert.equal(sends[0]!.args.mode, "queue");
+  assert.deepEqual(h.t3.model.current, OPUS);
+  const message = String(sends[0]!.args.message);
+  const chatKey = h.store.binding(COMMAND_KEY)!.chatKey;
+  assert.include(message, reviewTurnNote("summary"));
+  assert.notInclude(message, chatKey);
+  assert.notInclude(message, VISIBLE_REPLY_RULE);
+  assert.isEmpty(slack.states, "a review shows no state");
+  // A person's message during the review waits behind it as a run of its own.
+  h.t3.posting.run = "run-2";
+  await h.bridge.receive({
+    ...slackMention("1700000002.000100", "Any update?"),
+    kind: "follow_up",
+  });
+  const followUp = h.t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!;
+  assert.equal(followUp.args.mode, "queue");
+  assert.include(String(followUp.args.message), chatKey);
+  // The review's own chat tools are refused while it is the active run.
+  const deps = agentTools(h);
+  for (const refused of [
+    await callTool(deps, "chat_post", { chatKey, kind: "done", text: "Raw findings" }),
+    await callTool(deps, "chat_status", { chatKey, status: "Reading the mockups" }),
+    await callTool(deps, "chat_react", { chatKey, messageId: "1700000002.000100", emoji: "eyes" }),
+  ]) {
+    assert.isTrue(refused.isError);
+    assert.include(JSON.stringify(refused.content), "automated review");
+  }
+  // The review ends: its final message stays in T3, and the person's run answers as always.
+  h.t3.finish("run-2", "Raw review summary");
+  h.t3.posting.run = "run-3";
+  const answered = await callTool(
+    deps,
+    "chat_post",
+    { chatKey, kind: "answer", text: "Two issues so far." },
+    "invocation-1",
+  );
+  assert.isUndefined(answered.isError);
+  h.t3.finish("run-3", "Two issues so far.");
+  delete h.t3.posting.run;
+  await h.bridge.idle();
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["Two issues so far."],
+  );
+  assert.deepEqual(slack.states, ["processing Thinking…", "active "]);
+  // Pinned to another model while a run goes, a review waits outside the conversation's inbox.
+  slack.states.length = 0;
+  h.office.commands.set("c2", dispatchCommand({ reviewOutput: "summary", modelSelection: ASTRA }));
+  h.t3.posting.run = "desktop-run";
+  const sendsBefore = h.t3.calls.filter((call) => call.tool === "t3_thread_send").length;
+  await h.commands(["c2"]);
+  assert.lengthOf(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send"),
+    sendsBefore,
+  );
+  assert.lengthOf(h.office.acks(), 2);
+  assert.isEmpty(h.store.inbox(COMMAND_KEY));
+  delete h.t3.posting.run;
+  await h.commands(["c2"]);
+  assert.deepEqual(h.t3.model.current, ASTRA);
+  assert.deepEqual(h.office.acks().at(-1), {
+    id: "c2",
+    result: "stored",
+    threadId: "thread-1",
+    environmentId: "env-local",
+  });
+  // A review that asks for a person is stopped: no question and no progress reach Slack.
+  h.t3.posting.run = "run-4";
+  h.t3.items.push(
+    {
+      position: 90,
+      itemId: "review-step",
+      type: "command_execution",
+      runId: "run-4",
+      status: "running",
+      text: "$ pnpm mockups",
+    },
+    {
+      position: 91,
+      itemId: "review-question",
+      type: "user_input_request",
+      runId: "run-4",
+      status: "waiting",
+      text: "Which mockup?",
+    },
+  );
+  h.t3.questions.set("question-1", [
+    {
+      id: "mockup",
+      header: "Mockup",
+      question: "Which mockup?",
+      options: [
+        { label: "A", description: "First" },
+        { label: "B", description: "Second" },
+      ],
+    },
+  ]);
+  await vi.waitFor(() => {
+    h.t3.tick();
+    assert.isTrue(h.t3.calls.some((call) => call.tool === "t3_thread_interrupt"));
+  });
+  delete h.t3.posting.run;
+  await h.bridge.idle();
+  assert.isEmpty(h.store.openQuestions(COMMAND_KEY));
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["Two issues so far.", "The run was stopped."],
+  );
+  assert.isEmpty(slack.states);
+  assert.isFalse(h.office.calls.some((call) => call.name === "reportLivePostResult"));
+});
+
+it("reports a live-post review's verdict line once, across restarts and Office retries, posts nothing in Slack, and leaves staff replies conversational", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  h.office.commands.set("c1", dispatchCommand({ reviewOutput: "livePost" }));
+  await h.commands(["c1"]);
+  const launch = h.t3.calls.find((call) => call.tool === "t3_thread_launch")!;
+  assert.include(String(launch.args.message), reviewTurnNote("livePost"));
+  const chatKey = h.store.binding(COMMAND_KEY)!.chatKey;
+  assert.notInclude(String(launch.args.message), chatKey);
+  assert.deepEqual(h.office.acks(), [
+    { id: "c1", result: "stored", threadId: "thread-1", environmentId: "env-local" },
+  ]);
+  // The thread it starts is bound and followed, with no link notice and Office's own title.
+  assert.isEmpty(slack.started, "Affil's summary is the only post about a review");
+  assert.deepEqual(slack.followed, [COMMAND_KEY]);
+  assert.equal(launch.args.title, "Daily pull request report");
+  assert.isFalse(h.t3.calls.some((call) => call.tool === "t3_thread_update"));
+  const restart = async (from: { bridge: Bridge; channel: { close(): Promise<void> } }) => {
+    from.bridge.stop();
+    await from.channel.close();
+    return harness({ slack: slack.platform, office: h.office, t3: h.t3, db: h.db, home: h.home });
+  };
+  // The bridge restarts while the review runs, then Office has no ack yet, then fails.
+  await using restarted = await restart(h);
+  await restarted.bridge.resume();
+  h.office.livePosts.push("retry");
+  h.t3.finish("run-1", "Matches the approved mockup.\nThe APR line differs from the approved PDF.");
+  await restarted.bridge.idle();
+  await restarted.channel.idle();
+  h.office.fail.add("reportLivePostResult");
+  await restarted.commands([]);
+  h.office.fail.delete("reportLivePostResult");
+  // Saved, the verdict is reported after another restart, and never again once Office takes it.
+  await using again = await restart(restarted);
+  await again.channel.idle();
+  await again.commands([]);
+  const reports = h.office.calls.filter((call) => call.name === "reportLivePostResult");
+  assert.lengthOf(reports, 3);
+  for (const report of reports)
+    assert.deepEqual(report.args, {
+      id: "c1",
+      threadId: "thread-1",
+      environmentId: "env-local",
+      firstLine: "Matches the approved mockup.",
+    });
+  assert.isEmpty(slack.posts);
+  assert.isEmpty(slack.states);
+  assert.isEmpty(slack.titles, "a review never renames the Slack thread");
+  // The verdict text is read from T3 when sent: never logged or saved.
+  for (const logs of [h.logs, restarted.logs, again.logs])
+    assert.notInclude(logs.join("\n"), "approved");
+  assert.notInclude(JSON.stringify(h.db.prepare("SELECT * FROM bridge_meta").all()), "approved");
+  // A staff reply in the review's Slack thread goes to its thread as an ordinary turn.
+  await again.bridge.receive({
+    ...slackMention("1700000002.000100", "Why does the APR differ?"),
+    kind: "follow_up",
+  });
+  const followUp = h.t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!;
+  assert.equal(followUp.args.threadId, "thread-1");
+  assert.include(String(followUp.args.message), chatKey);
+  assert.notInclude(String(followUp.args.message), reviewTurnNote("livePost"));
+  h.t3.posting.run = "run-2";
+  const answered = await callTool(
+    agentTools(again),
+    "chat_post",
+    { chatKey, kind: "answer", text: "The PDF shows 19.99%." },
+    "invocation-1",
+  );
+  assert.isUndefined(answered.isError);
+  h.t3.finish("run-2", "The PDF shows 19.99%.");
+  delete h.t3.posting.run;
+  await again.bridge.idle();
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["The PDF shows 19.99%."],
+  );
+  assert.deepEqual(slack.states, ["processing Thinking…", "active "]);
+  assert.deepEqual(slack.titles, ["Build fixes"]);
+  assert.lengthOf(
+    h.office.calls.filter((call) => call.name === "reportLivePostResult"),
+    3,
+    "a staff run reports no verdict",
+  );
 });

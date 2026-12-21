@@ -61,6 +61,7 @@ export function createOfficeChannel(options: {
     localEnvironmentId: options.localEnvironmentId,
     log,
     schedule: options.schedule,
+    now: options.now,
   });
   /**
    * The chat's model. Office's selection is followed: a later change switches the
@@ -184,6 +185,7 @@ export function createOfficeChannel(options: {
       await api.mutate("ack", { eventId: eventId.slice("office:".length), result: "stored" });
     },
     runEnded: (key, runId) => articles.complete(chatIdOf(key), runId),
+    reviewEnded: (review) => commands.verdictReady(review),
     post: async (message) => {
       if (!message.eventId) throw new Error("Office posts require a delivery identity.");
       const chatId = chatIdOf(message.chatThreadKey);

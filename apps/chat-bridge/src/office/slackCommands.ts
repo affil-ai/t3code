@@ -2,7 +2,8 @@
 /**
  * Office's Slack commands: `attach` links an Office chat's T3 thread to a Slack thread, and
  * `dispatch` hands an Office job to a Slack thread's conversation as one request. Office's
- * feed lists pending ids; each is prepared, carried out and acked once, across restarts.
+ * feed lists pending ids; each is prepared, carried out and acked once, across restarts. A
+ * `livePost` review's verdict line goes back to Office once, after the ack, across restarts.
  */
 import {
   type Bridge,
@@ -15,19 +16,31 @@ import type { BridgeStore } from "../store.ts";
 import type { OfficeApi, OfficeMutations, PreparedSlackCommand } from "./client.ts";
 
 type Ack = OfficeMutations["ackSlackCommand"]["args"];
+type ReviewEnded = Parameters<NonNullable<ChatPlatform["reviewEnded"]>>[0];
 
 /**
- * Ids only, never the brief: the Slack conversation a dispatch went to, so its inbox entry is
- * found again after a restart, and once decided the ack, which every later try repeats.
+ * Ids only, never the brief or the verdict: the Slack conversation a dispatch went to, so its
+ * inbox entry is found again after a restart, once decided the ack, which every later try
+ * repeats, and a `livePost` review's run, whose verdict line is read from T3 when reported.
  */
 interface CommandRecord {
   readonly chatThreadKey?: string;
   readonly ack?: Ack;
+  readonly verdict?: { readonly threadId: string; readonly runId: string; readonly since: number };
+  /** Office took the verdict, or it was given up; it is never reported again. */
+  readonly reported?: true;
 }
 
 const recordKey = (id: string) => `office_command:${id}`;
+/** The commands whose verdict waits to be reported, oldest first. */
+const VERDICTS_KEY = "office_command_verdicts";
 const RETRY_MS = 15_000;
 const MAX_RETRY_MS = 5 * 60_000;
+/** A verdict Office still won't take after this long is dropped. */
+const VERDICT_KEEP_MS = 7 * 86_400_000;
+const REVIEW_OUTPUTS: ReadonlySet<string> = new Set(["summary", "livePost"]);
+/** Sent with every prepare: Office offers reviews only to a bridge that keeps them out of Slack. */
+const PREPARE = { supportsReviewOutput: true } as const;
 
 /** Office's Slack thread keys, DMs included; a dispatch also needs a routed workspace channel. */
 const slackKeyOf = (channelId: string, threadTs: string) =>
@@ -55,8 +68,10 @@ export function createSlackCommands(options: {
   readonly log: (line: string) => void;
   /** Runs `run` after `ms` and returns a cancel; tests run retries themselves. */
   readonly schedule?: ((ms: number, run: () => void) => () => void) | undefined;
+  readonly now?: (() => number) | undefined;
 }) {
   const { api, store, slack, log } = options;
+  const now = options.now ?? Date.now;
   const schedule =
     options.schedule ??
     ((ms: number, run: () => void) => {
@@ -82,6 +97,10 @@ export function createSlackCommands(options: {
     JSON.parse(store.meta(recordKey(id)) ?? "{}") as CommandRecord;
   const save = (id: string, record: CommandRecord) =>
     store.setMeta(recordKey(id), JSON.stringify(record));
+  const verdicts = (): ReadonlyArray<string> =>
+    JSON.parse(store.meta(VERDICTS_KEY) ?? "[]") as ReadonlyArray<string>;
+  const environmentOf = (threadId: string) =>
+    store.threadEnvironment(threadId) ?? options.localEnvironmentId;
 
   /** Every conversation that shares turns or answers with this one, itself included. */
   const group = (chatThreadKey: string): ReadonlyArray<string> => {
@@ -147,12 +166,7 @@ export function createSlackCommands(options: {
     return decide(id, { id, result: "rejected" });
   };
   const stored = (id: string, threadId: string): Ack =>
-    decide(id, {
-      id,
-      result: "stored",
-      threadId,
-      environmentId: store.threadEnvironment(threadId) ?? options.localEnvironmentId,
-    });
+    decide(id, { id, result: "stored", threadId, environmentId: environmentOf(threadId) });
   const acked = async (ack: Ack) => {
     await api.mutate("ackSlackCommand", ack);
     return true;
@@ -239,7 +253,7 @@ export function createSlackCommands(options: {
     const record = read(id);
     if (record.ack !== undefined) return acked(record.ack);
     if (record.chatThreadKey !== undefined) return handOver(id, record.chatThreadKey);
-    const command = await api.mutate("prepareSlackCommand", { id });
+    const command = await api.mutate("prepareSlackCommand", { id, ...PREPARE });
     if (command.kind === "skip") return acked(rejected(id, "Office no longer offers it"));
     const slackKey = slackKeyOf(command.channelId, command.threadTs);
     if (slackKey === undefined || slack === undefined)
@@ -256,43 +270,124 @@ export function createSlackCommands(options: {
       return attach(id, command, officeKey, slackKey);
     if (!/^[CG]/.test(command.channelId))
       return acked(rejected(id, "a job runs only in a workspace channel"));
+    if (
+      command.kind === "dispatch" &&
+      command.reviewOutput !== undefined &&
+      !(await core.reviewCanStart(slackKey, command.modelSelection))
+    ) {
+      waiting.set(id, keys);
+      return false;
+    }
     save(id, { chatThreadKey: slackKey });
     return handOver(id, slackKey);
   }
 
-  function retryLater(id: string): void {
+  function retryLater(key: string, again: () => void): void {
     if (closed) return;
-    const attempt = (tries.get(id) ?? 0) + 1;
-    tries.set(id, attempt);
+    const attempt = (tries.get(key) ?? 0) + 1;
+    tries.set(key, attempt);
     const ms = Math.min(RETRY_MS * 2 ** (attempt - 1), MAX_RETRY_MS);
     retries.set(
-      id,
+      key,
       schedule(ms, () => {
-        retries.delete(id);
-        enqueue(id);
+        retries.delete(key);
+        again();
       }),
     );
+  }
+
+  /** Runs `work` on the chain, and again later until it is done; one at a time per key. */
+  function attempt(key: string, work: () => Promise<boolean>, failed: string): void {
+    if (closed || running.has(key) || retries.has(key)) return;
+    running.add(key);
+    const again = () => attempt(key, work, failed);
+    chain = chain
+      .then(work)
+      .then(
+        (done) => {
+          if (!done) return retryLater(key, again);
+          tries.delete(key);
+          order.delete(key);
+        },
+        () => {
+          log(failed);
+          retryLater(key, again);
+        },
+      )
+      .finally(() => running.delete(key));
   }
 
   /** The feed repeats ids while they run or wait to retry; those don't run again early. */
   function enqueue(id: string): void {
     if (closed || running.has(id) || retries.has(id)) return;
     if (!order.has(id)) order.set(id, sequence++);
-    running.add(id);
-    chain = chain
-      .then(() => step(id))
-      .then(
-        (done) => {
-          if (!done) return retryLater(id);
-          tries.delete(id);
-          order.delete(id);
-        },
-        () => {
-          log(`Office: Slack command ${id} failed; retrying.`);
-          retryLater(id);
-        },
-      )
-      .finally(() => running.delete(id));
+    attempt(id, () => step(id), `Office: Slack command ${id} failed; retrying.`);
+  }
+
+  /** Done with a verdict: Office took it, or it is given up. Never reported again. */
+  function settleVerdict(id: string): true {
+    store.transaction(() => {
+      const { verdict: _reported, ...rest } = read(id);
+      save(id, { ...rest, reported: true });
+      store.setMeta(VERDICTS_KEY, JSON.stringify(verdicts().filter((each) => each !== id)));
+    });
+    return true;
+  }
+
+  /**
+   * Reports the first line of the review run's final message, read from T3 now, so the text
+   * is never saved or logged. False while Office answers `retry`, such as before the ack.
+   */
+  async function sendVerdict(id: string): Promise<boolean> {
+    const { verdict } = read(id);
+    if (verdict === undefined) return settleVerdict(id);
+    if (now() - verdict.since >= VERDICT_KEEP_MS) {
+      log(`Office: dropped Slack command ${id}'s verdict, which Office didn't take in 7 days.`);
+      return settleVerdict(id);
+    }
+    const firstLine = await core.verdictLine(verdict.threadId, verdict.runId);
+    if (firstLine === undefined) {
+      log(`Office: Slack command ${id}'s review ended with no verdict line; nothing reported.`);
+      return settleVerdict(id);
+    }
+    const { status } = await api.mutate("reportLivePostResult", {
+      id,
+      threadId: verdict.threadId,
+      environmentId: environmentOf(verdict.threadId),
+      firstLine,
+    });
+    if (status !== "accepted" && status !== "ignored") return false;
+    log(`Office: Slack command ${id}'s verdict was ${status}.`);
+    return settleVerdict(id);
+  }
+
+  const reportVerdict = (id: string) =>
+    attempt(
+      `verdict:${id}`,
+      () => sendVerdict(id),
+      `Office: reporting Slack command ${id}'s verdict failed; retrying.`,
+    );
+
+  /** Saves a completed `livePost` run of exactly this command's conversation once, and reports it. */
+  function verdictReady(review: ReviewEnded): void {
+    const id = review.commandId;
+    const record = read(id);
+    if (record.reported === true || record.verdict !== undefined) return;
+    if (
+      record.chatThreadKey !== review.chatThreadKey ||
+      store.deliveredTo(EVENT_PREFIX + id, review.chatThreadKey) !== review.threadId
+    ) {
+      log(`Office: ${review.runId} is not Slack command ${id}'s review; no verdict reported.`);
+      return;
+    }
+    store.transaction(() => {
+      save(id, {
+        ...record,
+        verdict: { threadId: review.threadId, runId: review.runId, since: now() },
+      });
+      store.setMeta(VERDICTS_KEY, JSON.stringify([...verdicts(), id]));
+    });
+    reportVerdict(id);
   }
 
   async function idle(): Promise<void> {
@@ -315,12 +410,18 @@ export function createSlackCommands(options: {
         log(`Office: refused ${event.eventId}, which no Office command sent here.`);
         return undefined;
       }
-      const command = await api.mutate("prepareSlackCommand", { id });
+      const command = await api.mutate("prepareSlackCommand", { id, ...PREPARE });
       if (
         command.kind !== "dispatch" ||
         slackKeyOf(command.channelId, command.threadTs) !== event.chatThreadKey
       ) {
         log(`Office: Slack command ${id} is no longer this job; not sent.`);
+        return undefined;
+      }
+      // A review this bridge can't keep out of Slack never runs as a plain job.
+      const output = command.reviewOutput;
+      if (output !== undefined && !REVIEW_OUTPUTS.has(output)) {
+        log(`Office: Slack command ${id} asks for a review output this bridge doesn't know.`);
         return undefined;
       }
       const refusal = await dispatchRefusal(command.channelId, event.chatThreadKey, command.text);
@@ -340,12 +441,15 @@ export function createSlackCommands(options: {
         title: command.title,
         requestNote: command.instructions,
         ...(command.modelSelection === undefined ? {} : { modelSelection: command.modelSelection }),
+        review: output === undefined ? undefined : { commandId: id, output },
         mirror: false,
       };
     },
     dispatchRefusal,
+    verdictReady,
     start(bridge: Bridge): void {
       core = bridge;
+      for (const id of verdicts()) reportVerdict(id);
       unsubscribe = api.subscribeSlackCommands(
         (ids) => {
           feedFailing = false;

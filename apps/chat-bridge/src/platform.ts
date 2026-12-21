@@ -217,6 +217,16 @@ export interface ChatPlatform {
    * and the delegated work it started have settled (or following that work stopped).
    */
   readonly runEnded?: (chatThreadKey: string, runId: string) => Promise<void>;
+  /**
+   * A `livePost` review this platform prepared completed in `runId` (`InboundEvent.review`).
+   * Saves what to report before returning, then reports the run's verdict line once on its own.
+   */
+  readonly reviewEnded?: (review: {
+    readonly commandId: string;
+    readonly chatThreadKey: string;
+    readonly threadId: string;
+    readonly runId: string;
+  }) => void;
 
   /**
    * The run's final message isn't posted: only the agent's `chat_post`, the

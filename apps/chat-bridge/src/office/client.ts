@@ -2,6 +2,7 @@ import { ConvexClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { ConvexError } from "convex/values";
 
+import type { ReviewOutput } from "../bridge.ts";
 import type { ModelSelection } from "../modelCommand.ts";
 import type { SlackInboxRow, SlackRelaySource } from "../slack/relay.ts";
 
@@ -95,11 +96,23 @@ export type PreparedSlackCommand =
       title: string;
       instructions: string;
       modelSelection?: PreparedRequest["modelSelection"];
+      /** An automated review, offered only to a bridge that sent `supportsReviewOutput`. */
+      reviewOutput?: ReviewOutput;
     };
 
 export interface OfficeMutations {
   requestCompaction: { args: { chatId: string }; result: unknown };
-  prepareSlackCommand: { args: { id: string }; result: PreparedSlackCommand };
+  /** `supportsReviewOutput`: this bridge keeps reviews out of Slack. Office skips them for others. */
+  prepareSlackCommand: {
+    args: { id: string; supportsReviewOutput: true };
+    result: PreparedSlackCommand;
+  };
+  /** A `livePost` review's verdict: the first line of the final message of command `id`'s run. */
+  reportLivePostResult: {
+    args: { id: string; threadId: string; environmentId: string; firstLine: string };
+    /** `retry`: Office can't take it yet, such as before it has the command's ack. */
+    result: { status: "accepted" | "retry" | "ignored" };
+  };
   /** `stored` names the T3 thread that took the command and the environment it runs in. */
   ackSlackCommand: {
     args:

@@ -26,7 +26,7 @@ import { imessagePlatform } from "./imessage/platform.ts";
 import { postVisibleReply } from "./slack/visibleReply.ts";
 import { modelShortcut } from "./slack/modelShortcut.ts";
 import { slackAppManifest } from "./slack/manifest.ts";
-import { type ChatPlatform, reactOn } from "./platform.ts";
+import type { ChatPlatform } from "./platform.ts";
 import {
   createSlackHost,
   redactSlackSecrets,
@@ -490,9 +490,9 @@ async function start(): Promise<void> {
         postVisibleReply(store, threads, binding, requested, message, (out) =>
           core.postFromAgent(out),
         ),
-      react: (reaction) => reactOn(platforms, reaction),
+      react: (reaction) => core.reactFromAgent(reaction),
       acknowledged: new Set(),
-      setStatus: (chatThreadKey, status) => core.setStatus(chatThreadKey, status),
+      setStatus: (chatThreadKey, status) => core.statusFromAgent(chatThreadKey, status),
       askOrchestrator:
         config.orchestratorThreadFile === undefined
           ? undefined

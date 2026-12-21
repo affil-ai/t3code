@@ -78,7 +78,7 @@ export interface ToolDeps {
    */
   readonly acknowledged: Set<string>;
   /** Sets the status of the thread's runs in flight; false when there is none. */
-  readonly setStatus: (chatThreadKey: string, status: string) => boolean;
+  readonly setStatus: (chatThreadKey: string, status: string) => boolean | Promise<boolean>;
   /** Connects a thread to a Linear issue; absent without Linear. Returns what to tell the caller. */
   readonly startLinear?: ((request: LinearStartRequest) => Promise<string>) | undefined;
   /** Starts a Slack thread for a thread; absent without Slack. Returns what to tell the caller. */
@@ -639,7 +639,7 @@ export async function callTool(
       const status = stringArg(args, "status")?.trim() ?? "";
       if (status === "" || status.length > MAX_STATUS)
         return text(`status must be 1 to ${MAX_STATUS} characters.`, true);
-      if (!deps.setStatus(binding.chatThreadKey, status))
+      if (!(await deps.setStatus(binding.chatThreadKey, status)))
         return text("This chat thread has no run in flight, so there is no status to set.", true);
       return text("Status set.");
     }

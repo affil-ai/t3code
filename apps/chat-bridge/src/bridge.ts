@@ -41,6 +41,8 @@ import {
   type OutboundMessage,
   platformFor,
   QUIET_REPLY,
+  type Reaction,
+  reactOn,
   RetryAfter,
   type ThreadRoute,
 } from "./platform.ts";
@@ -160,6 +162,54 @@ export interface InboundEvent {
   readonly automated?: boolean | undefined;
   /** Replaces "<Platform> message <id> from <person>:" for a requester who isn't on the platform. */
   readonly heading?: string | undefined;
+  /**
+   * Only on an Office job (`isOfficeCommand`) that Office's `prepare` made an automated review.
+   * Its runs post nothing in any chat; see `ReviewRun`.
+   */
+  readonly review?: OfficeReview | undefined;
+}
+
+/**
+ * Where an automated review's result goes. `summary`: the agent reports it through Affil, which
+ * updates the Slack summary. `livePost`: Office takes the first line of the run's final message.
+ */
+export type ReviewOutput = "summary" | "livePost";
+
+export interface OfficeReview {
+  /** The Office Slack command that asked for it. */
+  readonly commandId: string;
+  readonly output: ReviewOutput;
+}
+
+/**
+ * A run of an automated review, kept by run id: it shows no state or status, relays no question,
+ * refuses the agent's chat posts and posts no final message. Runs T3 continues it in, and runs
+ * its delegated work starts, are reviews too.
+ */
+interface ReviewRun {
+  readonly commandId: string;
+  /** The Slack conversation the command went to. */
+  readonly chatThreadKey: string;
+  /** Office takes this run's verdict: a `livePost` review's own run, or T3's continuation of it. */
+  readonly verdict: boolean;
+}
+
+const reviewRunKey = (runId: string): string => `office_review:${runId}`;
+
+/** What the agent's own chat tools get while a review's run is its thread's active one. */
+const REVIEW_REFUSAL =
+  "Nothing sent: this run is an automated review, and nothing from it reaches the chat. Report the result as the job's instructions say.";
+const REVIEW_STARTING =
+  "Nothing sent: an automated review is starting in this thread. Try again in a moment.";
+
+/** Told to a review's turn in place of how its chat works; the turn carries no chat key. */
+export function reviewTurnNote(output: ReviewOutput): string {
+  return [
+    "This turn is an automated review. Nothing from it reaches the Slack thread: chat_post and chat_status are refused, and a question or permission request stops the run.",
+    output === "livePost"
+      ? "Office receives only the first line of your final message, so make that line the verdict."
+      : "Your final message is not posted anywhere; report the result only as the job's instructions say.",
+  ].join(" ");
 }
 
 export interface LinkedConversation {
@@ -519,6 +569,8 @@ function turnText(
   }
   if (first && note) lines.push("", note);
   if (first && event.instructions) lines.push("", event.instructions);
+  if (event.review !== undefined)
+    return [...lines, "", reviewTurnNote(event.review.output)].join("\n");
   if (first && event.addressed && platform.acknowledgeFirst === true)
     lines.push("", ACKNOWLEDGE_FIRST);
   lines.push(
@@ -634,8 +686,15 @@ export class Bridge {
   private readonly notes = new Map<string, { readonly text: string; readonly at: number }>();
   /** The newest activity position seen in each chat thread. */
   private readonly seenPosition = new Map<string, number>();
-  /** Runs already stopped for asking a permission. */
+  /** Runs already stopped for asking a permission, or a review's for asking anything. */
   private readonly permissionStopped = new Set<string>();
+  /**
+   * The thread of each owed review run, by reply: only their threads' chat tools read which run
+   * is active. Seeded from the store at construction, before the tool server takes calls.
+   */
+  private readonly reviewing = new Map<string, string>();
+  /** Threads a review is being sent to, before its run is known: their chat tools are refused. */
+  private readonly sendingReview = new Set<string>();
   /** Each chat thread's title as both sides last agreed on it; a rename to it changes nothing. */
   private readonly titles = new Map<string, string>();
   /** Failed renames, by chat thread and title. */
@@ -718,6 +777,109 @@ export class Bridge {
     const dmMachines = options.dmMachines ?? [];
     this.dmMachines = typeof dmMachines === "function" ? dmMachines : () => dmMachines;
     this.place = options.place;
+    for (const reply of this.store.pendingReplies())
+      if (this.reviewRun(reply.runId) !== undefined)
+        this.reviewing.set(replyKey(reply), reply.threadId);
+  }
+
+  private reviewRun(runId: string): ReviewRun | undefined {
+    const saved = this.store.meta(reviewRunKey(runId));
+    return saved === undefined ? undefined : (JSON.parse(saved) as ReviewRun);
+  }
+
+  private saveReviewRun(runId: string, review: ReviewRun): void {
+    this.store.setMeta(reviewRunKey(runId), JSON.stringify(review));
+  }
+
+  /**
+   * Refuses the agent's chat tools (posts, files, status, reactions) while a review's run is
+   * its thread's active one, or may be: while a review is sent there and its run isn't saved.
+   */
+  private refuseDuringReview(chatThreadKey: string): Promise<void> | undefined {
+    const threadId = this.store.binding(chatThreadKey)?.threadId;
+    if (threadId === undefined) return undefined;
+    if (this.sendingReview.has(threadId)) return Promise.reject(new Error(REVIEW_STARTING));
+    // Nothing to read, and no wait, in a thread with no review owed.
+    if (![...this.reviewing.values()].includes(threadId)) return undefined;
+    return this.threads.activeRun(threadId).then((runId) => {
+      if (runId !== undefined && this.reviewRun(runId) !== undefined)
+        throw new Error(REVIEW_REFUSAL);
+    });
+  }
+
+  /** `chat_react`: refused, as a post is, while a review's run is the thread's active one. */
+  async reactFromAgent(reaction: Reaction): Promise<string | undefined> {
+    await this.refuseDuringReview(reaction.chatThreadKey);
+    return reactOn(this.platforms, reaction);
+  }
+
+  /**
+   * Whether a review pinned to `selection` can go to the conversation now: its thread is new,
+   * already on that model, or between runs. Until then it waits outside the inbox, where it
+   * would hold back the conversation's own messages, a typed stop included.
+   */
+  async reviewCanStart(
+    chatThreadKey: string,
+    selection: ModelSelection | undefined,
+  ): Promise<boolean> {
+    const threadId = this.store.binding(chatThreadKey)?.threadId;
+    if (threadId === undefined || selection === undefined) return true;
+    if (sameModel(await this.threads.modelSelection(threadId), selection)) return true;
+    return (await this.threads.activeRun(threadId)) === undefined;
+  }
+
+  /**
+   * Runs a review on the model its command pins, in a thread already bound too. T3 changes a
+   * thread's model only between runs: a run that started since `reviewCanStart` holds it here.
+   */
+  private async pinReviewModel(
+    threadId: string,
+    selection: ModelSelection,
+    active: string | undefined,
+  ): Promise<void> {
+    if (sameModel(await this.threads.modelSelection(threadId), selection)) return;
+    const busy = new RetryAfter(
+      5_000,
+      "Waiting for the thread's run to end to pin the review's model.",
+    );
+    if (active !== undefined) throw busy;
+    try {
+      await this.threads.setModel(threadId, selection);
+    } catch (error) {
+      // A run that started after the read above: the same wait.
+      if (
+        error instanceof T3ToolError &&
+        error.code === "invalid_request" &&
+        error.message.includes("has an active turn")
+      )
+        throw busy;
+      throw error;
+    }
+    this.log(`Switched ${threadId} to ${describeModel(selection)}, the model its review pins.`);
+  }
+
+  /** The first line of a run's final message, which a `livePost` review reports. */
+  async verdictLine(threadId: string, runId: string): Promise<string | undefined> {
+    const text = await this.threads.finalAnswer(threadId, runId);
+    if (text === undefined || isQuietReply(text)) return undefined;
+    return text.split(/\r?\n/, 1)[0]!.trim() || undefined;
+  }
+
+  /** Hands a completed `livePost` review's run to Office, which reports its verdict line. */
+  private reviewEnded(review: ReviewRun, threadId: string, runId: string): void {
+    const office = this.platforms.find((each) => each.id === "office");
+    if (office?.reviewEnded === undefined) {
+      this.log(
+        `Office is off on this bridge; review ${review.commandId}'s verdict is not reported.`,
+      );
+      return;
+    }
+    office.reviewEnded({
+      commandId: review.commandId,
+      chatThreadKey: review.chatThreadKey,
+      threadId,
+      runId,
+    });
   }
 
   /** Whether a reply in a thread with no record here continues a conversation the bot was in. */
@@ -1285,6 +1447,10 @@ export class Bridge {
 
   /** Agent tool posts use the same delivery destinations as answers. */
   async postFromAgent(message: OutboundMessage): Promise<void> {
+    // Only `chat_post` names a kind; the bridge's own notices still reach the chat.
+    const review =
+      message.postKind === undefined ? undefined : this.refuseDuringReview(message.chatThreadKey);
+    if (review !== undefined) await review;
     const recipients = this.store.recipients(message.chatThreadKey);
     if (message.postKind !== undefined) checkSlackTable(message.text, recipients);
     const run = this.postingRun(message.chatThreadKey);
@@ -1478,7 +1644,10 @@ export class Bridge {
   private markNotificationRun(threadId: string, runId: string): void {
     const saved = this.store.meta(`turn_run:${threadId}`);
     const turn = saved?.slice(saved.indexOf(" ") + 1);
-    if (turn === undefined || this.isChatRun(turn)) this.markChatRun(runId);
+    // A review's delegated work reports in a review run too, without the review's verdict.
+    const review = turn === undefined ? undefined : this.reviewRun(turn);
+    if (review !== undefined) this.saveReviewRun(runId, { ...review, verdict: false });
+    else if (turn === undefined || this.isChatRun(turn)) this.markChatRun(runId);
   }
 
   /**
@@ -1687,6 +1856,9 @@ export class Bridge {
         return { type: "ignored", reason: "not_allowed" };
       event = commanded ? { ...prepared, mirror: false } : prepared;
     } else if (commanded) return { type: "ignored", reason: "not_allowed" };
+    // Only Office's prepare of its own job makes a review; no saved or other event does.
+    const review = commanded ? event.review : undefined;
+    if (!commanded && event.review !== undefined) event = { ...event, review: undefined };
     // A job's text, or text a platform's server sent, is only a request.
     const automated = commanded || event.automated === true;
     let binding = this.store.binding(event.chatThreadKey);
@@ -1827,6 +1999,8 @@ export class Bridge {
           await this.notify(event, `Switched to ${describeModel(resolved.selection)}.`);
           return { type: "noted", threadId: binding.threadId };
         }
+      } else if (review !== undefined && event.modelSelection !== undefined) {
+        await this.pinReviewModel(binding.threadId, event.modelSelection, active);
       } else if (event.followModel === true && event.modelSelection !== undefined) {
         await this.followChatModel(binding, event.modelSelection);
       }
@@ -1841,30 +2015,74 @@ export class Bridge {
         platform,
         kept.map((message) => message.line),
       );
-      if (!fromBot) {
+      // A review's final message is never posted, so it asks for no answer here.
+      if (!fromBot && review === undefined) {
         this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
         this.armLinked(event, this.asksForAnswer(event));
       }
       // `background` holds the thread while its follow sees delegated work still going.
       const workRunning = [...this.background.values()].includes(binding.threadId);
-      const sent = await this.threads.send({
-        ...(queue ? { queue: true } : {}),
-        threadId: binding.threadId,
-        text: turnText(
-          platform,
-          event,
-          imported,
-          binding.chatKey,
-          false,
-          context,
-          undefined,
-          workRunning,
-          this.destinations(binding.chatThreadKey),
-        ),
-        attachments: imported.attachments,
-        requestId: requestId(event.eventId),
-      });
-      this.store.markDelivered(event.eventId, binding.threadId);
+      const { threadId, chatThreadKey } = binding;
+      const eventId = event.eventId;
+      const requestedBy = event.author.userId;
+      // Until the review's run is saved, T3 may already run it: the agent's chat tools wait.
+      if (review !== undefined) this.sendingReview.add(threadId);
+      const sent = await this.threads
+        .send({
+          // A review always gets a run of its own, so its quiet never reaches a person's run.
+          ...(queue || review !== undefined ? { queue: true } : {}),
+          threadId,
+          text: turnText(
+            platform,
+            event,
+            imported,
+            binding.chatKey,
+            false,
+            context,
+            undefined,
+            workRunning,
+            this.destinations(chatThreadKey),
+          ),
+          attachments: imported.attachments,
+          requestId: requestId(eventId),
+        })
+        .then((result) => {
+          if (review === undefined) {
+            this.store.markDelivered(eventId, threadId);
+            return result;
+          }
+          const isolated = result.delivery === "started" || result.delivery === "queued";
+          // One step: a crash after it neither sends the review again nor forgets its run.
+          this.store.transaction(() => {
+            this.store.markDelivered(eventId, threadId);
+            // Joined to another run (never, sent to queue), that run fails closed: it stays
+            // quiet, reports no verdict, and the idle fallback posts nothing from it.
+            this.saveReviewRun(result.runId, {
+              commandId: review.commandId,
+              chatThreadKey,
+              verdict: isolated && review.output === "livePost",
+            });
+            if (!isolated) this.store.deleteMeta(`answer_wanted:${chatThreadKey}`);
+            for (const key of this.store.recipients(chatThreadKey))
+              this.store.oweReply({
+                runId: result.runId,
+                threadId,
+                chatThreadKey: key,
+                requestedBy,
+              });
+            this.store.finish(eventId);
+          });
+          // Before the chat tools are let through; a run joined above already has its watcher.
+          this.reviewing.set(replyKey({ runId: result.runId, chatThreadKey }), threadId);
+          if (!isolated)
+            this.log(
+              `Review ${review.commandId} joined ${result.runId} (${result.delivery}); that run stays quiet and reports no verdict.`,
+            );
+          return result;
+        })
+        .finally(() => {
+          if (review !== undefined) this.sendingReview.delete(threadId);
+        });
       if (platform.dispatched !== undefined) {
         const dispatch = {
           eventId: event.eventId,
@@ -1875,15 +2093,17 @@ export class Bridge {
         await this.dispatch(dispatch);
       }
       this.store.dropContext(kept.map((message) => message.eventId));
-      // A desktop turn can start during dispatch. Never authorize its private final message.
+      // A review's run was saved with its delivery, and is never the chat's.
       if (
+        // A desktop turn can start during dispatch. Never authorize its private final message.
+        review === undefined &&
         platform.id === "slack" &&
         (sent.delivery === "steered" || sent.delivery === "sent") &&
         !this.isSlackRun(sent.runId, binding.chatThreadKey)
       ) {
         this.store.deleteMeta("answer_wanted:" + binding.chatThreadKey);
         this.log("Slack delivery raced a private turn. Automatic reply suppressed.");
-      } else {
+      } else if (review === undefined) {
         this.markChatRun(sent.runId, event, binding.chatKey);
       }
       this.owe({
@@ -1995,7 +2215,8 @@ export class Bridge {
       route.environmentId,
       { chat: chatKey },
     );
-    this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
+    if (review === undefined)
+      this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
     // The retry key makes a relaunch after a crash return the same thread.
     const started = await this.threads.start({
       projectId,
@@ -2066,12 +2287,18 @@ export class Bridge {
         for (const each of this.store.bindingsForThread(started.threadId))
           this.store.markModelSwitched(each.chatThreadKey);
       if (owed !== undefined) {
-        this.markChatRun(owed.runId, event, chatKey);
+        if (review !== undefined)
+          this.saveReviewRun(owed.runId, {
+            commandId: review.commandId,
+            chatThreadKey: event.chatThreadKey,
+            verdict: review.output === "livePost",
+          });
+        else this.markChatRun(owed.runId, event, chatKey);
         for (const chatThreadKey of this.store.recipients(event.chatThreadKey))
           this.store.oweReply({ ...owed, chatThreadKey });
       }
       if (dispatch !== undefined) this.store.oweDispatch(dispatch);
-      this.armLinked(event, this.asksForAnswer(event));
+      if (review === undefined) this.armLinked(event, this.asksForAnswer(event));
       this.store.finish(event.eventId);
     });
     for (const key of linked) {
@@ -2082,9 +2309,10 @@ export class Bridge {
         });
     }
     // Announce only after the launch and dedupe record are durable. Quiet Office
-    // links are not recipients. A notice failure must never retry the launch.
+    // links are not recipients. A notice failure must never retry the launch. A review
+    // announces nothing: Affil's summary is the only post about it.
     for (const key of this.store.recipients(event.chatThreadKey)) {
-      if (this.store.binding(key)?.muted) continue;
+      if (review !== undefined || this.store.binding(key)?.muted) continue;
       try {
         await this.platform(key).threadStarted?.(
           key,
@@ -2097,10 +2325,13 @@ export class Bridge {
       }
     }
     await this.mirror(event);
-    // T3 can write a summary title; the request's first sentence stands until it does.
-    await this.threads.regenerateTitle(started.threadId).catch((error: unknown) => {
-      this.log(`Asking T3 for a title for ${started.threadId} failed: ${String(error)}`);
-    });
+    // T3 can write a summary title; the request's first sentence stands until it does. A
+    // review's thread keeps Office's title: one T3 wrote from the review's prompt would reach
+    // Slack with the next staff reply's run.
+    if (review === undefined)
+      await this.threads.regenerateTitle(started.threadId).catch((error: unknown) => {
+        this.log(`Asking T3 for a title for ${started.threadId} failed: ${String(error)}`);
+      });
     await platform.bound?.(event.chatThreadKey).catch((error: unknown) => {
       this.log(`Following ${event.chatThreadKey} failed: ${String(error)}`);
     });
@@ -2350,7 +2581,10 @@ export class Bridge {
   private watch(reply: OwedReply): void {
     const key = replyKey(reply);
     if (this.watching.has(key)) return;
-    this.runStarted(reply.chatThreadKey);
+    // A review shows nothing in the chat: no state, status or progress.
+    const shown = this.reviewRun(reply.runId) === undefined;
+    if (shown) this.runStarted(reply.chatThreadKey);
+    else this.reviewing.set(key, reply.threadId);
     const before = this.answerQueue.get(reply.chatThreadKey);
     let answered = () => {};
     const mine = new Promise<void>((resolve) => (answered = resolve));
@@ -2363,7 +2597,8 @@ export class Bridge {
           this.answerQueue.delete(reply.chatThreadKey);
         }
         if (!this.stopped) this.onFollowedRunEnd?.(reply.threadId);
-        return this.runEnded(reply.chatThreadKey, reply.runId);
+        this.reviewing.delete(key);
+        return this.runEnded(reply.chatThreadKey, reply.runId, shown);
       }),
     );
   }
@@ -2390,6 +2625,12 @@ export class Bridge {
       .recipients(chatThreadKey)
       .map((key) => this.setOneStatus(key, status))
       .some(Boolean);
+  }
+
+  /** `chat_status`: as `setStatus`, refused while a review's run is the thread's active one. */
+  async statusFromAgent(chatThreadKey: string, status: string): Promise<boolean> {
+    await this.refuseDuringReview(chatThreadKey);
+    return this.setStatus(chatThreadKey, status);
   }
 
   private setOneStatus(chatThreadKey: string, status: string): boolean {
@@ -2699,8 +2940,9 @@ export class Bridge {
         this.store.saveFollow({ reply, cursor, until: this.now() + DELEGATED_FOLLOW_MS });
         this.log(`Following ${reply.threadId} after ${reply.runId} from position ${cursor}.`);
       }
-      // A zero wait only reads whether the work is still going.
-      if (this.backgroundKeys(reply).length > 0) {
+      // A zero wait only reads whether the work is still going. A review's work shows nothing.
+      const shown = (runId: string) => this.reviewRun(runId) === undefined;
+      if (shown(reply.runId) && this.backgroundKeys(reply).length > 0) {
         const probe = await this.threads
           .waitForDelegatedWork(reply.threadId, reply.runId, 0)
           .catch(() => undefined);
@@ -2763,7 +3005,7 @@ export class Bridge {
         // Shutting down: the saved follow picks up from here after the restart.
         if (this.stopped) return;
         const going = waits.filter((each) => each.timedOut);
-        if (going.length > 0) this.showBackground(reply);
+        if (going.some((each) => shown(each.run.reply.runId))) this.showBackground(reply);
         if (await scan()) continue;
         const settled = waits.filter((each) => !each.timedOut);
         if (settled.length > 0) {
@@ -2782,7 +3024,10 @@ export class Bridge {
           this.log(
             `Stopped following ${reply.threadId} after six hours with its delegated work still running (read to ${cursor}).`,
           );
-          if (this.store.binding(reply.chatThreadKey)?.threadId === reply.threadId)
+          if (
+            capped.some((each) => shown(each.run.reply.runId)) &&
+            this.store.binding(reply.chatThreadKey)?.threadId === reply.threadId
+          )
             await this.postFromAgent({
               chatThreadKey: reply.chatThreadKey,
               text: CAP_NOTE,
@@ -2972,6 +3217,16 @@ export class Bridge {
         this.postingQuestions.delete(key);
       }
     }
+  }
+
+  /** A review's question or permission request is not relayed: the run is stopped once. */
+  private async stopReview(reply: OwedReply): Promise<void> {
+    if (this.permissionStopped.has(reply.runId)) return;
+    this.permissionStopped.add(reply.runId);
+    this.log(`${reply.runId} is an automated review and asked for a person; stopping it.`);
+    await this.threads
+      .interrupt(reply.threadId, "An automated review can't ask anyone in the chat.")
+      .catch((error: unknown) => this.log(`Stopping ${reply.threadId} failed: ${String(error)}`));
   }
 
   /** A permission can't be granted from chat: say so once, and stop the run. */
@@ -3197,11 +3452,13 @@ export class Bridge {
     this.sendState(chatThreadKey);
   }
 
-  private async runEnded(chatThreadKey: string, runId: string): Promise<void> {
+  /** `shown` is false for a review's run, which `runStarted` never counted. */
+  private async runEnded(chatThreadKey: string, runId: string, shown: boolean): Promise<void> {
     const key = replyKey({ runId, chatThreadKey });
     this.watchedRuns.delete(key);
     this.stepsListed.delete(key);
     this.watching.delete(key);
+    if (!shown) return;
     const entry = this.running.get(chatThreadKey);
     if (entry === undefined) return;
     entry.runs -= 1;
@@ -3271,6 +3528,11 @@ export class Bridge {
     }
     const key = reply.chatThreadKey;
     this.seenPosition.set(key, Math.max(this.seenPosition.get(key) ?? -1, feed.lastPosition));
+    // A review shows no title or progress, and no one in the chat can answer it: asking stops it.
+    if (this.reviewRun(reply.runId) !== undefined) {
+      if (!ended && (feed.asking || feed.askingPermission)) await this.stopReview(reply);
+      return;
+    }
     this.syncTitle(key, feed.title);
     if (ended) {
       await this.listSteps(reply, feed);
@@ -3326,6 +3588,7 @@ export class Bridge {
     const feed = new RunFeed(this.threads, reply.threadId, reply.runId);
     let postFailures = 0;
     let runId = reply.runId;
+    const review = this.reviewRun(reply.runId);
     const retired = () => this.retired.has(replyKey(reply));
     while (!this.stopped) {
       let waited: Awaited<ReturnType<T3Threads["waitForRun"]>>;
@@ -3343,6 +3606,8 @@ export class Bridge {
         runId = waited.runId;
         feed.follow(runId);
         if (this.isChatRun(reply.runId)) this.markChatRun(runId);
+        // The continuation is the review, verdict included, so the agent's posts stay refused.
+        if (review !== undefined) this.saveReviewRun(runId, review);
       }
       const ended = !waited.timedOut && TERMINAL_STATUSES.has(waited.status);
       await this.check(reply, feed, ended);
@@ -3350,7 +3615,8 @@ export class Bridge {
       await this.dispatchesSent(reply.chatThreadKey);
       // The answer stays owed for the next start, which sends the notices first.
       if (this.stopped) return;
-      this.runOutcome(reply.chatThreadKey, waited.status);
+      // A review's run is not the chat's turn, so it never colors the turn's outcome.
+      if (review === undefined) this.runOutcome(reply.chatThreadKey, waited.status);
       await this.afterEarlierAnswer(before);
       try {
         await this.answer(reply, waited.runId, waited.status);
@@ -3360,7 +3626,7 @@ export class Bridge {
         postFailures += 1;
         // Slack refusing the same post again and again would otherwise retry forever.
         if (postFailures >= MAX_POST_ATTEMPTS) {
-          this.runOutcome(reply.chatThreadKey, "undelivered");
+          if (review === undefined) this.runOutcome(reply.chatThreadKey, "undelivered");
           // Nothing follows its delegated work now, so its resources go here, from the run
           // T3 continued it in, as a follow would release them.
           await this.release({ ...reply, runId });
@@ -3390,15 +3656,18 @@ export class Bridge {
       return;
     }
     try {
+      const review = this.reviewRun(reply.runId);
       const silent = this.platform(reply.chatThreadKey).silentByDefault === true;
       // The fallback posts the final message of the latest run a chat message started, joined
       // or continued, if the thread goes idle unanswered; never one another thread started.
-      if (silent && status === "completed" && this.isChatRun(reply.runId))
+      // Never a review's, even one joined to a person's run: its text is not the chat's.
+      if (silent && status === "completed" && this.isChatRun(reply.runId) && review === undefined)
         this.store.transaction(() => {
           this.store.setMeta(`answer_run:${reply.chatThreadKey}`, finalRunId);
           this.store.setMeta(`answer_run_at:${reply.chatThreadKey}`, String(this.now()));
         });
-      if (silent && status === "completed") await this.settleIfAnswered(reply, finalRunId);
+      if (silent && status === "completed" && review === undefined)
+        await this.settleIfAnswered(reply, finalRunId);
       // A thread whose workspace was never prepared can't take the next message either.
       const dead =
         status === "failed" && (await this.threads.neverStarted(reply.threadId).catch(() => false));
@@ -3409,7 +3678,7 @@ export class Bridge {
           ? NEVER_STARTED_TEXT
           : status !== "completed"
             ? TERMINAL_TEXT[status]
-            : silent
+            : silent || review !== undefined
               ? undefined
               : await this.threads.finalAnswer(reply.threadId, finalRunId).then((final) => {
                   if (final === undefined || isQuietReply(final)) return final;
@@ -3417,6 +3686,13 @@ export class Bridge {
                   const safe = this.safe(reply.chatThreadKey, final);
                   return safe.trim() === "" ? undefined : safe;
                 });
+      // Handed over before the answer counts as given, so a restart in between still reports it.
+      if (
+        review?.verdict === true &&
+        status === "completed" &&
+        reply.chatThreadKey === review.chatThreadKey
+      )
+        this.reviewEnded(review, reply.threadId, finalRunId);
       if (text !== undefined && !isQuietReply(text)) {
         await this.post(
           reply.chatThreadKey,
@@ -3427,7 +3703,7 @@ export class Bridge {
         delivered();
       } else {
         this.log(
-          `${finalRunId} answered ${silent ? "in a silent chat" : text === undefined ? "nothing" : QUIET_REPLY}; nothing posted to ${reply.chatThreadKey}.`,
+          `${finalRunId} answered ${review !== undefined ? "as a review" : silent ? "in a silent chat" : text === undefined ? "nothing" : QUIET_REPLY}; nothing posted to ${reply.chatThreadKey}.`,
         );
         // An answer still owed here ends the conversation's turn itself.
         const later = this.store
