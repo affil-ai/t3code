@@ -161,9 +161,9 @@ export function createSlackCommands(options: {
 
   /**
    * Why a review may not share `slackKey`'s conversation with `officeKey`, its case's earlier
-   * review chat (`legacyReviewChatId`): both must be synced seeds of that chat from one old
-   * thread, or bound to one thread unmuted, with no open question. `dispatchRefusal` with the
-   * pair refuses any third conversation.
+   * review chat (`legacyReviewChatId`): synced seeds of that chat from one old thread, or both
+   * bound to one thread unmuted, synced or quiet as Office linked them (no handoff writes sync),
+   * with no open question. `dispatchRefusal` with the pair refuses any third conversation.
    */
   function legacyPairRefusal(
     slackKey: string,
@@ -181,9 +181,7 @@ export function createSlackCommands(options: {
       officeSeed !== undefined &&
       slackSeed.chatId === chatId &&
       officeSeed.chatId === chatId &&
-      slackSeed.oldThreadId === officeSeed.oldThreadId &&
-      slackSeed.sync &&
-      officeSeed.sync;
+      slackSeed.oldThreadId === officeSeed.oldThreadId;
     const bound =
       slackSeed === undefined &&
       officeSeed === undefined &&
@@ -193,6 +191,8 @@ export function createSlackCommands(options: {
       !officeBinding.muted;
     if (!seeded && !bound)
       return "the Slack thread and the earlier review's Office chat are not one pair here";
+    if (seeded && !(slackSeed.sync && officeSeed.sync))
+      return "the earlier review's seeds aren't synced; a new thread would carry Office-only turns";
     if (store.openQuestions(officeKey).length > 0)
       return "the earlier review's Office chat waits on an answer to the agent's question";
     return undefined;

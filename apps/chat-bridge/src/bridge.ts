@@ -2033,18 +2033,19 @@ export class Bridge {
       if (asking !== undefined && !fromBot && !automated)
         return this.answerByText(binding, asking, event);
       // A review's run takes no one's message, from any platform: it waits as a run of its own.
+      // While a review may still report, every message does: T3 can start or continue the
+      // review's run, unread here, at any moment before the send.
+      const reviewWork = this.reviewWithWork(binding.threadId) !== undefined;
       const active =
-        platform.id === "slack" || this.reviewWithWork(binding.threadId) !== undefined
-          ? await this.threads.activeRun(binding.threadId)
-          : undefined;
+        platform.id === "slack" ? await this.threads.activeRun(binding.threadId) : undefined;
       const queue =
-        active !== undefined &&
-        (platform.id === "slack"
-          ? !this.isSlackRun(active, binding.chatThreadKey)
-          : this.reviewRun(active) !== undefined);
+        reviewWork || (active !== undefined && !this.isSlackRun(active, binding.chatThreadKey));
       // Stock T3 attachment sends always steer. Hold the event in our durable inbox instead.
       if (queue && event.files.length && this.threads.environmentOf(binding.threadId) === undefined)
-        throw new RetryAfter(5000, "Waiting for a private turn to finish before attaching files.");
+        throw new RetryAfter(
+          5000,
+          "Waiting for a private turn or a review's work to finish before attaching files.",
+        );
       if (switched.command !== undefined) {
         const resolved = await this.applyModel(
           binding,

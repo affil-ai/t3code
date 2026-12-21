@@ -168,6 +168,8 @@ function fakeT3() {
   const model: { current: unknown } = { current: undefined };
   /** The run executing now, which an agent posts from. */
   const posting: { run?: string } = {};
+  /** On, a send that doesn't queue joins the run executing now, as T3 steers it. */
+  const steering = { on: false };
   // A tool held here waits, standing in for a process that stops partway through.
   const holds = new Map<string, Promise<void>>();
   const startRun = () => {
@@ -190,7 +192,10 @@ function fakeT3() {
         if (args.modelSelection !== undefined) model.current = args.modelSelection;
         result = { threadId: args.threadId, modelSelection: model.current };
       } else if (tool === "t3_thread_send" || tool === "t3_thread_send_attachments") {
-        result = { runId: startRun(), delivery: "started" };
+        result =
+          steering.on && posting.run !== undefined && args.mode !== "queue"
+            ? { runId: posting.run, delivery: "steered" }
+            : { runId: startRun(), delivery: "started" };
       } else if (tool === "t3_thread_wait") {
         const runId = String(args.runId);
         const run = runs.get(runId)!;
@@ -266,6 +271,7 @@ function fakeT3() {
     calls,
     model,
     posting,
+    steering,
     runs,
     failures,
     holds,
@@ -3434,6 +3440,137 @@ it("runs a review in its case's earlier review conversation only as that exact p
   assert.deepEqual(officeTexts(), ["Done.", "Office answer"]);
   for (const text of [...officeTexts(), ...slack.posts.map((post) => post.text)])
     assert.notInclude(text, "Summarize today's merged", "the review's prompt is never mirrored");
+});
+
+it("queues an Office reply beside a review's unread delegated run, so that run stays quiet and the reply is answered", async () => {
+  const slack = stateSlack();
+  await using h = await harness({ slack: slack.platform });
+  await bindLegacyPair(h);
+  h.office.commands.set(
+    "r1",
+    dispatchCommand({ reviewOutput: "summary", legacyReviewChatId: "chat-1" }),
+  );
+  await h.commands(["r1"]);
+  assert.equal(h.office.acks().at(-1)?.result, "stored");
+  // The review ends with its delegated work going.
+  const working = Promise.withResolvers<void>();
+  h.t3.holds.set("t3_thread_wait", working.promise);
+  h.t3.finish("run-2", "Raw review summary");
+  await vi.waitFor(() =>
+    assert.isTrue(h.store.follows().some((follow) => follow.reply.runId === "run-2")),
+  );
+  // T3 starts a run for that work that the bridge hasn't read yet; a plain send would steer it.
+  const wake = Promise.withResolvers<void>();
+  h.t3.runs.set("run-wake", { status: "running", done: wake.promise, end: wake.resolve });
+  h.t3.posting.run = "run-wake";
+  h.t3.steering.on = true;
+  await h.send(
+    request({ eventId: "event-2", messageId: "message-2", text: "Any update?", firstTurn: false }),
+  );
+  assert.equal(
+    h.t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!.args.mode,
+    "queue",
+  );
+  // A file always steers, so its message waits while the work may report, even between runs.
+  delete h.t3.posting.run;
+  await h.send(
+    request({
+      eventId: "event-3",
+      messageId: "message-3",
+      text: "And this file",
+      firstTurn: false,
+      files: [
+        {
+          attachmentId: "incoming",
+          filename: "note.txt",
+          mimeType: "text/plain",
+          byteSize: 13,
+          url: "https://storage.example/input",
+        },
+      ],
+    }),
+  );
+  assert.isFalse(h.t3.calls.some((call) => call.tool === "t3_thread_send_attachments"));
+  assert.lengthOf(h.store.inbox("office:chat-1"), 1);
+  // The work reports in that run, and the reply's own run answers.
+  h.t3.items.push({
+    position: 60,
+    itemId: "review-work",
+    type: "notification",
+    runId: "run-wake",
+    status: "completed",
+    text: "Work finished",
+  });
+  h.t3.finish("run-wake", "Raw delegated findings");
+  h.t3.finish("run-3", "Office answer");
+  h.t3.holds.delete("t3_thread_wait");
+  working.resolve();
+  await h.bridge.idle();
+  await h.channel.idle();
+  assert.include(h.store.meta("office_review:run-wake") ?? "", '"verdict":false');
+  assert.isUndefined(h.store.meta("chat_run:run-wake"));
+  const officeTexts = [...h.office.posts.values()].map((post) => post.text);
+  assert.deepEqual(officeTexts, ["Done.", "Office answer"]);
+  for (const text of [...officeTexts, ...slack.posts.map((post) => post.text)])
+    assert.notInclude(text, "Raw");
+});
+
+it("runs a review in a quiet earlier review pair without syncing it, and each side's turns answer only there", async () => {
+  const slack = commandSlack({ startConversation: async () => COMMAND_KEY });
+  await using h = await harness({ slack: slack.platform });
+  // Each turn of a quiet mockup chat links its Slack thread without syncing it, as Office sends it.
+  const link = { channelId: "C1", chatThreadKey: COMMAND_KEY };
+  const quietTurn = (overrides: Partial<PreparedRequest> = {}) =>
+    h.send(request({ slack: link, sync: false, ...overrides }));
+  await quietTurn({ text: "Office-only mockup notes" });
+  h.t3.finish("run-1", "Office-only answer");
+  await h.bridge.idle();
+  assert.equal(h.store.binding(COMMAND_KEY)?.threadId, "thread-1");
+  assert.isFalse(h.store.synced("thread-1"));
+  h.office.commands.set(
+    "r1",
+    dispatchCommand({ reviewOutput: "livePost", legacyReviewChatId: "chat-1" }),
+  );
+  await h.commands(["r1"]);
+  assert.deepEqual(h.office.acks().at(-1), {
+    id: "r1",
+    result: "stored",
+    threadId: "thread-1",
+    environmentId: "env-local",
+  });
+  h.t3.finish("run-2", "Matches the approved mockup.\nRaw review detail.");
+  await h.bridge.idle();
+  await h.channel.idle();
+  await h.bridge.receive({
+    ...slackMention("1700000002.000100", "Why does the APR differ?"),
+    kind: "follow_up",
+  });
+  h.t3.finish("run-3", "The PDF shows 19.99%.");
+  await h.bridge.idle();
+  await quietTurn({
+    eventId: "event-2",
+    messageId: "message-2",
+    text: "More Office-only notes",
+    firstTurn: false,
+  });
+  h.t3.finish("run-4", "Second Office-only answer");
+  await h.bridge.idle();
+  await h.channel.idle();
+  assert.isFalse(h.store.synced("thread-1"));
+  assert.deepEqual(
+    [...h.office.posts.values()].map((post) => post.text),
+    ["Office-only answer", "Second Office-only answer"],
+  );
+  assert.deepEqual(
+    slack.posts.map((post) => post.text),
+    ["The PDF shows 19.99%."],
+  );
+  assert.deepEqual(
+    h.office.calls
+      .filter((call) => call.name === "reportLivePostResult")
+      .map((call) => call.args.firstLine),
+    ["Matches the approved mockup."],
+  );
 });
 
 it("starts a review's thread from its case's earlier review seeds, with nothing to the Office chat or Slack", async () => {
