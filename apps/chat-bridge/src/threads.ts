@@ -6,7 +6,7 @@ import type { ModelSelection } from "./modelCommand.ts";
 import type { ActivityItem } from "./activity.ts";
 import type { Answer, Question } from "./questions.ts";
 import type { ThreadMail } from "./threadMail.ts";
-import type { T3Tools } from "./t3Client.ts";
+import { T3ToolError, type T3Tools } from "./t3Client.ts";
 
 export type Delivery = "started" | "queued" | "steered" | "restarted" | "sent";
 
@@ -103,6 +103,16 @@ interface ReadResult {
   readonly nextPosition: number | null;
   readonly hasMore: boolean;
 }
+
+/**
+ * T3 refused the launch's base ref before it made anything, so no thread has this request's id.
+ * Any other failure may have left one.
+ */
+export const baseRefused = (error: unknown): boolean =>
+  error instanceof T3ToolError &&
+  error.tool === "t3_thread_launch" &&
+  error.code === "invalid_request" &&
+  error.message.includes("No thread was created.");
 
 /** What the bridge needs to know about a thread it didn't start, such as a subagent. */
 export interface ThreadShape {
@@ -206,33 +216,26 @@ export class T3Threads {
     readonly requestId: string;
     /** A new worktree from this branch on origin; without it, the project's checkout. */
     readonly worktreeFrom?: string | undefined;
-    /** A scratch folder of the thread's own, in T3's Scratch project, in place of `projectId`. */
-    readonly scratch?: boolean | undefined;
+    /** A new worktree from this ref in the machine's own checkout, in place of `worktreeFrom`. */
+    readonly worktreeFromLocal?: string | undefined;
     /** Overrides the configured model for this thread. */
     readonly modelSelection?: ModelSelection | undefined;
-  }): Promise<{
-    readonly threadId: string;
-    readonly runId: string | null;
-    readonly projectId: string;
-  }> {
-    const result = await this.call<{
-      threadId: string;
-      runId: string | null;
-      projectId?: string;
-    }>(
+  }): Promise<{ readonly threadId: string; readonly runId: string | null }> {
+    const baseRef = input.worktreeFromLocal ?? input.worktreeFrom;
+    const result = await this.call<{ threadId: string; runId: string | null }>(
       "t3_thread_launch",
       {
-        ...(input.scratch ? { scratch: true } : { projectId: input.projectId }),
+        projectId: input.projectId,
         title: input.title,
         message: input.text,
         ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
-        ...(input.scratch || input.worktreeFrom === undefined
+        ...(baseRef === undefined
           ? {}
           : {
               workspaceStrategy: {
                 type: "worktree",
-                baseRef: input.worktreeFrom,
-                startFromOrigin: true,
+                baseRef,
+                startFromOrigin: input.worktreeFromLocal === undefined,
               },
             }),
         ...(this.launchOptions.runtimeMode ? { runtimeMode: this.launchOptions.runtimeMode } : {}),
@@ -247,11 +250,7 @@ export class T3Threads {
     );
     if (input.environmentId !== undefined)
       this.environments?.setThreadEnvironment(result.threadId, input.environmentId);
-    return {
-      threadId: result.threadId,
-      runId: result.runId,
-      projectId: result.projectId ?? input.projectId,
-    };
+    return { threadId: result.threadId, runId: result.runId };
   }
 
   /** T3 only supports queueing and retry keys on sends without attachments. */

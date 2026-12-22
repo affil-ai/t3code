@@ -57,11 +57,11 @@ export interface BridgeConfig {
    */
   readonly machines: Readonly<Record<string, MachineFiles>>;
   /**
-   * Linked machines with a read-only repository checkout, by environment id: its absolute path
-   * there. An Office job that only reads the repository starts in a scratch folder on them;
-   * anywhere else it starts as its route says.
+   * Linked machines that keep a commit of links into a read-only checkout, by environment id: the
+   * local ref it is under. An Office job that only reads the repository starts its worktree from
+   * it there; anywhere else it starts as its route says.
    */
-  readonly readOnlyRepositories: Readonly<Record<string, string>>;
+  readonly readOnlyBases: Readonly<Record<string, string>>;
   /**
    * Wake each machine in `machines` when one of its T3 scheduled tasks is due, and hold it awake
    * until the run ends. On by default when `machines` has any; `scheduleWakes: false` turns it off.
@@ -481,7 +481,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
     dmMachines: parseDmMachines(raw.dmMachines),
     machines,
-    readOnlyRepositories: parseReadOnlyRepositories(raw.readOnlyRepositories),
+    readOnlyBases: parseReadOnlyBases(raw.readOnlyBases),
     scheduleWakes: raw.scheduleWakes !== false && Object.keys(machines).length > 0,
     scheduleWakeMaxMinutes: scheduleWakeMaxMinutes as number,
     scheduleWakeMinSeconds: scheduleWakeMinSeconds as number,
@@ -500,17 +500,16 @@ export function parseConfig(raw: unknown): BridgeConfig {
   };
 }
 
-function parseReadOnlyRepositories(raw: unknown): Readonly<Record<string, string>> {
+function parseReadOnlyBases(raw: unknown): Readonly<Record<string, string>> {
   if (raw === undefined) return {};
-  if (!isRecord(raw))
-    return fail("readOnlyRepositories must be an object keyed by environment id.");
-  const paths: Record<string, string> = {};
-  for (const [environmentId, path] of Object.entries(raw)) {
-    if (typeof path !== "string" || !/^\/\S+$/.test(path))
-      return fail(`readOnlyRepositories.${environmentId} must be an absolute path.`);
-    paths[environmentId] = path;
+  if (!isRecord(raw)) return fail("readOnlyBases must be an object keyed by environment id.");
+  const bases: Record<string, string> = {};
+  for (const [environmentId, ref] of Object.entries(raw)) {
+    if (typeof ref !== "string" || !/^[a-z0-9][a-z0-9/_-]*$/i.test(ref))
+      return fail(`readOnlyBases.${environmentId} must be a tag or branch name.`);
+    bases[environmentId] = ref;
   }
-  return paths;
+  return bases;
 }
 
 function parseMachines(raw: unknown): Readonly<Record<string, MachineFiles>> {
@@ -594,7 +593,7 @@ const ROUTING_FIELDS = [
   "dmPool",
   "pools",
   "machines",
-  "readOnlyRepositories",
+  "readOnlyBases",
 ] as const satisfies ReadonlyArray<keyof BridgeConfig>;
 
 const same = (left: unknown, right: unknown): boolean =>

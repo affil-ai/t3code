@@ -7,16 +7,24 @@ import * as NodePath from "node:path";
 
 import { applyRouting, DEFAULT_TOOLS_PORT, dmRoute, parseConfig, reloadRouting } from "./config.ts";
 
-it("reads each machine's read-only checkout, reloads it without a restart and refuses a bad path", () => {
+it("reads each machine's read-only base, reloads it without a restart and refuses a bad name", () => {
   const raw = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
   const running = parseConfig(raw);
-  assert.deepStrictEqual(running.readOnlyRepositories, {});
-  const readOnlyRepositories = { "env-a": "/home/sprite/ref/nextcard" };
-  const result = applyRouting(running, parseConfig({ ...raw, readOnlyRepositories }));
-  assert.deepStrictEqual(result, { changed: ["readOnlyRepositories"], needsRestart: [] });
-  assert.deepStrictEqual(running.readOnlyRepositories, readOnlyRepositories);
-  for (const bad of [[], "x", { "env-a": "ref/nextcard" }, { "env-a": "/a b" }, { "env-a": 1 }])
-    assert.throws(() => parseConfig({ ...raw, readOnlyRepositories: bad }), /readOnlyRepositories/);
+  assert.deepStrictEqual(running.readOnlyBases, {});
+  const readOnlyBases = { "env-a": "office-job-base" };
+  const result = applyRouting(running, parseConfig({ ...raw, readOnlyBases }));
+  assert.deepStrictEqual(result, { changed: ["readOnlyBases"], needsRestart: [] });
+  assert.deepStrictEqual(running.readOnlyBases, readOnlyBases);
+  // `-` and `:/text` mean other things to Git.
+  for (const bad of [
+    [],
+    "x",
+    { "env-a": "-" },
+    { "env-a": ":/x" },
+    { "env-a": "a b" },
+    { "env-a": 1 },
+  ])
+    assert.throws(() => parseConfig({ ...raw, readOnlyBases: bad }), /readOnlyBases/);
 });
 
 it("fills defaults and rejects a bad config", () => {

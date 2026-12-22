@@ -16,7 +16,7 @@ import {
   type BlockMessage,
   type Reply,
   launchTargetKey,
-  readOnlyRepositoryNote,
+  READ_ONLY_FOLDER_NOTE,
   NEVER_STARTED_TEXT,
   REACTION_NOTE,
   WORK_RUNNING_NOTE,
@@ -429,8 +429,8 @@ function harness(
     slack?: Partial<ChatPlatform>;
     /** Chooses a pooled route's machine, as `MachinePools.place` does. */
     place?: (store: BridgeStore) => (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
-    /** The config's read-only checkouts by machine. */
-    readOnlyRepositories?: Record<string, string>;
+    /** The config's read-only bases by machine. */
+    readOnlyBases?: Record<string, string>;
   } = {},
 ) {
   const blockPosts: Array<BlockMessage & { messageId?: string }> = [];
@@ -527,7 +527,7 @@ function harness(
     sleep: options.sleep ?? (async () => {}),
     now: options.now ?? (() => clock),
     ...(options.place === undefined ? {} : { place: options.place(store) }),
-    readOnlyRepositories: () => options.readOnlyRepositories ?? {},
+    readOnlyBases: () => options.readOnlyBases ?? {},
   });
   return {
     t3,
@@ -4302,86 +4302,127 @@ it("starts a pooled channel's new chat on the least loaded machine and keeps the
   assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-b"]);
 });
 
-const REPOSITORY = "/home/sprite/ref/nextcard";
+const JOB_BASE = "office-job-base";
 const ON_MACHINE: ReadonlyArray<ChannelRoute> = [
   { channelId: "C1", projectId: "project-a", environmentId: "env-a", worktreeFrom: "dev" },
 ];
-
-it("starts a read-only Office job in a scratch folder of its own where its machine has the checkout", async () => {
-  const machines = machineT3();
+const launchesOf = (t3: ReturnType<typeof fakeT3>) =>
+  t3.calls.filter((each) => each.tool === "t3_thread_launch").map((each) => each.args);
+/** T3's answer to the next launches, before it makes anything or after. */
+function failLaunches(machines: ReturnType<typeof machineT3>, errors: Array<Error>) {
   const call = machines.t3.tools.call.bind(machines.t3.tools);
   machines.t3.tools.call = async <T>(
     tool: string,
     args: Record<string, unknown>,
     options?: object,
   ) => {
-    const result = await call<T>(tool, args, options);
-    return tool === "t3_thread_launch" ? { ...result, projectId: "scratch-project" } : result;
+    const error = tool === "t3_thread_launch" ? errors.shift() : undefined;
+    if (error === undefined) return call<T>(tool, args, options);
+    machines.t3.calls.push({ tool, args });
+    throw error;
   };
-  const { t3, bridge, store } = harness(undefined, {
-    routes: ON_MACHINE,
-    readOnlyRepositories: { "env-a": REPOSITORY },
-    t3: machines.t3,
+}
+const refusedBase = () =>
+  new T3ToolError(
+    "t3_thread_launch",
+    `Base ref "${JOB_BASE}" does not resolve to a commit in project "nextcard" (/work/nextcard). No thread was created. Pass a branch, tag, or commit that exists there.`,
+    "invalid_request",
+  );
+
+it("starts a read-only Office job in a folder of links, with everything else about its launch unchanged", async () => {
+  const launch = async (readOnlyWorkspace: boolean) => {
+    const h = harness(undefined, { routes: ON_MACHINE, readOnlyBases: { "env-a": JOB_BASE } });
+    await h.bridge.receive(event("100.1", { readOnlyWorkspace }));
+    return { ...h, args: launchesOf(h.t3)[0]! };
+  };
+  const job = await launch(true);
+  const usual = await launch(false);
+  assert.deepStrictEqual(job.args.workspaceStrategy, {
+    type: "worktree",
+    baseRef: JOB_BASE,
+    startFromOrigin: false,
   });
-  await bridge.receive(event("100.1", { readOnlyWorkspace: true }));
-  const launch = t3.calls.find((each) => each.tool === "t3_thread_launch")!;
-  assert.strictEqual(launch.args.scratch, true);
-  assert.notProperty(launch.args, "projectId", "T3 refuses a project beside scratch");
-  assert.notProperty(launch.args, "workspaceStrategy");
-  assert.include(String(launch.args.message), readOnlyRepositoryNote(REPOSITORY));
-  assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-a"]);
-  assert.strictEqual(store.binding("slack:C1:100.1")!.projectId, "scratch-project");
+  assert.include(String(job.args.message), READ_ONLY_FOLDER_NOTE);
+  assert.notInclude(String(usual.args.message), READ_ONLY_FOLDER_NOTE);
+  // What the agent may use follows the project and mode, so neither may differ from the route's,
+  // whatever that project allows.
+  const authority = ({ workspaceStrategy: _w, message: _m, ...rest }: Record<string, unknown>) =>
+    rest;
+  assert.deepStrictEqual(authority(job.args), authority(usual.args));
+  assert.strictEqual(job.args.projectId, "project-a");
+  assert.strictEqual(job.store.binding("slack:C1:100.1")!.projectId, "project-a");
 
   // A person's follow-up stays in the same thread and folder.
-  await bridge.receive(event("100.2", { kind: "follow_up", text: "and the captions" }));
-  assert.lengthOf(
-    t3.calls.filter((each) => each.tool === "t3_thread_launch"),
-    1,
-  );
-  const send = t3.calls.find((each) => each.tool === "t3_thread_send")!;
+  await job.bridge.receive(event("100.2", { kind: "follow_up", text: "and the captions" }));
+  assert.lengthOf(launchesOf(job.t3), 1);
+  const send = job.t3.calls.find((each) => each.tool === "t3_thread_send")!;
   assert.strictEqual(send.args.threadId, THREAD);
-  assert.notInclude(String(send.args.message), REPOSITORY);
+  assert.notInclude(String(send.args.message), READ_ONLY_FOLDER_NOTE);
 });
 
-it("keeps a worktree for a person's request, and for a read-only job where there is no checkout", async () => {
-  for (const [readOnlyWorkspace, readOnlyRepositories] of [
-    [undefined, { "env-a": REPOSITORY }],
+const USUAL = { type: "worktree", baseRef: "dev", startFromOrigin: true };
+
+it("keeps the usual worktree for a person's request, and for a read-only job where there is no base", async () => {
+  for (const [readOnlyWorkspace, readOnlyBases] of [
+    [undefined, { "env-a": JOB_BASE }],
     [true, {}],
-    [true, { "env-b": REPOSITORY }],
+    [true, { "env-b": JOB_BASE }],
   ] as const) {
-    const { t3, bridge } = harness(undefined, { routes: ON_MACHINE, readOnlyRepositories });
+    const { t3, bridge } = harness(undefined, { routes: ON_MACHINE, readOnlyBases });
     await bridge.receive(event("100.1", { readOnlyWorkspace }));
-    const launch = t3.calls.find((each) => each.tool === "t3_thread_launch")!;
-    assert.notProperty(launch.args, "scratch");
-    assert.strictEqual(launch.args.projectId, "project-a");
-    assert.deepStrictEqual(launch.args.workspaceStrategy, {
-      type: "worktree",
-      baseRef: "dev",
-      startFromOrigin: true,
-    });
-    assert.notInclude(String(launch.args.message), REPOSITORY);
+    assert.deepStrictEqual(launchesOf(t3)[0]!.workspaceStrategy, USUAL);
   }
 });
 
-it("retries a lost scratch launch as the same launch after the checkout leaves the config", async () => {
+it("starts a read-only job on its usual route, once and for good, when T3 has no such base", async () => {
   const db = freshDatabase();
   const machines = machineT3();
-  machines.state.loseLaunchAnswers = 1;
-  const before = harness(db, {
-    routes: ON_MACHINE,
-    readOnlyRepositories: { "env-a": REPOSITORY },
-    t3: machines.t3,
-  });
+  const options = { routes: ON_MACHINE, readOnlyBases: { "env-a": JOB_BASE }, t3: machines.t3 };
+  // The fallback's own answer is lost, so the retry must repeat the fallback, not the base.
+  failLaunches(machines, [refusedBase(), new Error("MCP error -32001: Request timed out")]);
+  const before = harness(db, options);
   assert.deepStrictEqual(await before.bridge.receive(event("100.1", { readOnlyWorkspace: true })), {
     type: "pending",
   });
   before.bridge.stop();
-  const after = harness(db, { routes: ON_MACHINE, t3: machines.t3 });
+  const after = harness(db, options);
   after.setClock(60_000);
   await after.bridge.resume();
-  const launches = machines.t3.calls.filter((each) => each.tool === "t3_thread_launch");
-  assert.lengthOf(launches, 2);
-  assert.deepStrictEqual(launches[1]!.args, launches[0]!.args);
+  const [refused, ...usual] = launchesOf(machines.t3);
+  assert.lengthOf(usual, 2);
+  for (const args of usual) {
+    assert.deepStrictEqual(args.workspaceStrategy, USUAL);
+    assert.notInclude(String(args.message), READ_ONLY_FOLDER_NOTE);
+    assert.strictEqual(args.projectId, refused!.projectId);
+    assert.strictEqual(args.clientRequestId, refused!.clientRequestId);
+  }
+  assert.strictEqual(after.store.binding("slack:C1:100.1")!.threadId, THREAD);
+});
+
+it("retries a read-only launch unchanged when T3 may have taken it, whatever the config says now", async () => {
+  for (const error of [
+    new Error("MCP error -32001: Request timed out"),
+    new T3ToolError("t3_thread_launch", "The project was not found.", "invalid_request"),
+    new T3ToolError("t3_thread_launch", "No thread was created.", "orchestration_error"),
+  ]) {
+    const db = freshDatabase();
+    const machines = machineT3();
+    failLaunches(machines, [error]);
+    const before = harness(db, {
+      routes: ON_MACHINE,
+      readOnlyBases: { "env-a": JOB_BASE },
+      t3: machines.t3,
+    });
+    await before.bridge.receive(event("100.1", { readOnlyWorkspace: true }));
+    before.bridge.stop();
+    const moved = [{ ...ON_MACHINE[0]!, projectId: "project-more-access" }];
+    const after = harness(db, { routes: moved, t3: machines.t3 });
+    after.setClock(60_000);
+    await after.bridge.resume();
+    const launches = launchesOf(machines.t3);
+    assert.lengthOf(launches, 2);
+    assert.deepStrictEqual(launches[1], launches[0]);
+  }
 });
 
 it("skips a pool machine that does not answer or is under severe pressure", async () => {

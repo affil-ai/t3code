@@ -306,7 +306,7 @@ async function harness(
     /** As the bridge's config gives it: defaults used before `defaultModel`. */
     formerModels?: ReadonlyArray<ModelSelection>;
     /** As the bridge's config gives it, for the machine the route names. */
-    readOnlyRepository?: string;
+    readOnlyBase?: string;
     /** The model T3 reports for threads, when it isn't `defaultModel`. */
     threadModel?: ModelSelection;
   } = {},
@@ -340,7 +340,7 @@ async function harness(
     route: {
       projectId: "project-1",
       worktreeFrom: "dev",
-      ...(options.readOnlyRepository === undefined ? {} : { environmentId: "env-web" }),
+      ...(options.readOnlyBase === undefined ? {} : { environmentId: "env-web" }),
     },
     slack: options.slack,
     localEnvironmentId: "env-local",
@@ -372,8 +372,8 @@ async function harness(
       ...(options.formerModels ? { formerModelSelections: options.formerModels } : {}),
     },
     platforms: [channel.platform, ...(options.slack ? [options.slack] : [])],
-    readOnlyRepositories: () =>
-      options.readOnlyRepository === undefined ? {} : { "env-web": options.readOnlyRepository },
+    readOnlyBases: () =>
+      options.readOnlyBase === undefined ? {} : { "env-web": options.readOnlyBase },
     seedHistory: channel.seedHistory,
     chatModel: channel.chatModel,
     now: options.now ?? (() => 0),
@@ -417,13 +417,13 @@ async function harness(
   };
 }
 
-it("starts only the jobs Office marks read-only in a scratch folder, from an Office chat or a Slack thread", async () => {
+it("starts only the jobs Office marks read-only in a folder of links, from an Office chat or a Slack thread", async () => {
   const launchOf = async (
     act: (h: Awaited<ReturnType<typeof harness>>) => Promise<void>,
     slack?: ChatPlatform,
   ) => {
     await using h = await harness({
-      readOnlyRepository: "/ref/nextcard",
+      readOnlyBase: "office-job-base",
       ...(slack === undefined ? {} : { slack }),
     });
     await act(h);
@@ -440,15 +440,19 @@ it("starts only the jobs Office marks read-only in a scratch folder, from an Off
       commandSlack().platform,
     ),
   ]) {
-    assert.strictEqual(args.scratch, true);
-    assert.include(String(args.message), "/ref/nextcard/AGENTS.md");
+    assert.deepInclude(args, {
+      projectId: "project-1",
+      workspaceStrategy: { type: "worktree", baseRef: "office-job-base", startFromOrigin: false },
+    });
   }
   for (const args of [
     await launchOf((h) => h.send(request())),
     await launchOf(command({}), commandSlack().platform),
   ]) {
-    assert.notProperty(args, "scratch");
-    assert.containsAllKeys(args, ["projectId", "workspaceStrategy"]);
+    assert.deepInclude(args, {
+      projectId: "project-1",
+      workspaceStrategy: { type: "worktree", baseRef: "dev", startFromOrigin: true },
+    });
   }
 });
 

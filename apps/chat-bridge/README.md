@@ -461,7 +461,7 @@ the log says why. When routing changes, the bridge logs a line starting with
 - **Reloaded without a restart (for new chats):** `channelProjects`, `pools`,
   `dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
   `machines` (used by `chat_post`, `slack_start` and `threadMail`),
-  `readOnlyRepositories` and `slack.memberChannels`.
+  `readOnlyBases` and `slack.memberChannels`.
 - **Still need a restart (named in the log when edited):** everything else,
   including `t3Url`, `t3EnvironmentId`, `toolsPort`, `toolsHost`,
   `startTools`, `threadMail`, `runtimeMode`, `modelSelection`,
@@ -479,19 +479,21 @@ replaced follows the config from their next direct message.
 #### Read-only jobs
 
 Office marks the automations whose own producer only reads the repository. By
-default they start like any other chat. To start them in a scratch folder
-instead of a worktree, list each linked machine's read-only checkout:
+default they start like any other chat. To save each one a full checkout, a
+linked machine can keep a local ref to one commit whose files are links into a
+read-only checkout, and the bridge starts their worktrees from it:
 
 ```json
-"readOnlyRepositories": { "<environment id>": "/home/sprite/ref/nextcard" }
+"readOnlyBases": { "<environment id>": "office-job-base" }
 ```
 
-Such a thread gets a folder of its own from T3's `scratch` launch, and its first
-turn says where the repository and its skills are. The bridge never reads a
-prompt to decide this, and a person's request always keeps its route. The path
-must already be mounted read-only there: the bridge does not check it. Threads
-that started keep their folder. Remove a machine to send its new jobs back to
-worktrees.
+Such a thread still gets a worktree of its own, in the route's project and
+runtime mode, so what its agent may use doesn't change. Its first turn explains
+the links. The bridge never reads a prompt to decide this, and a person's
+request always starts as its route says. When the ref is missing, T3 refuses the
+launch before making a thread and the job starts on its usual route. The machine
+must drop the ref whenever its checkout isn't read-only. Remove a machine from
+the setting to send its new jobs back to the usual route.
 
 ### 4. Decide who may use it
 
@@ -1028,7 +1030,7 @@ you don't use:
 | `threadMail`             | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                               |
 | `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
 | `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
-| `readOnlyRepositories`   | none                   | Read-only checkouts by environment id, for Office jobs that only read the repository; see [Read-only jobs](#read-only-jobs).                                                                                                                                                       |
+| `readOnlyBases`          | none                   | Local refs by environment id that Office jobs which only read the repository start from; see [Read-only jobs](#read-only-jobs).                                                                                                                                                    |
 | `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                    |
 | `dmProjectId`            | unset                  | Project for Slack DMs. Unset (without `dmPool`) ignores DMs.                                                                                                                                                                                                                     |
 | `dmEnvironmentId`        | unset                  | Linked machine for `dmProjectId`. Unset runs DMs on the T3 server itself.                                                                                                                                                                                                        |
