@@ -1,7 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { assert, it } from "vite-plus/test";
 
 import type { T3Tools } from "./t3Client.ts";
-import { T3Threads } from "./threads.ts";
+import { readOnlyBaseRef, T3Threads } from "./threads.ts";
 
 interface Item {
   readonly itemId: string;
@@ -164,4 +169,60 @@ it("locates a thread on a linked machine only when it is not known elsewhere, an
   (await threads.locate("new", "env-b", false))(false);
   assert.strictEqual(environments.get("new"), "env-b", "a known route is never dropped");
   assert.deepStrictEqual(asked, ["env-missing", "env-b", "env-b"]);
+});
+
+it("asks for a read-only base that no other ref can stand in for, in a real repository", () => {
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "bridge-base-"));
+  const repo = NodePath.join(root, "repo");
+  const run = (args: ReadonlyArray<string>, input = "") =>
+    NodeChildProcess.spawnSync(
+      "git",
+      ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
+      { cwd: repo, input, encoding: "utf8" },
+    );
+  const git = (args: ReadonlyArray<string>, input?: string) => {
+    const result = run(args, input);
+    assert.strictEqual(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  // The two checks T3 makes before it accepts a launch (`ThreadLaunchService.checkWorktreeBase`,
+  // through `GitWorkflowService.hasCommit` and `hasRefNamed`).
+  const accepts = (ref: string) =>
+    run(["rev-parse", "--verify", `${ref}^{commit}`]).status === 0 ||
+    (!/[*?[\\]/.test(ref) &&
+      git(["for-each-ref", "--count=1", "--format=%(refname)", `refs/**/${ref}`]) !== "");
+  try {
+    NodeFS.mkdirSync(repo);
+    git(["init", "-q", "-b", "dev"]);
+    git(["commit", "-q", "--allow-empty", "-m", "Work"]);
+    const tag = "office-job-base";
+    const base = readOnlyBaseRef(tag);
+    assert.isFalse(accepts(base));
+
+    // A branch that ends in the name, and refs Git's own lookup would fall back to.
+    for (const ref of [
+      `refs/heads/feat/${tag}`,
+      `refs/remotes/origin/${tag}`,
+      ...["refs", "refs/tags", "refs/heads", "refs/remotes", "refs/remotes/origin"].map(
+        (parent) => `${parent}/refs/tags/${tag}`,
+      ),
+    ])
+      git(["update-ref", ref, "HEAD"]);
+    assert.isTrue(accepts(tag), "the short name is taken for the branch");
+    assert.isTrue(accepts(`refs/tags/${tag}~0`), "so is the full one");
+    assert.isFalse(accepts(base), "missing");
+
+    // What the host leaves while its checkout isn't read-only.
+    git(["update-ref", `refs/tags/${tag}`, git(["hash-object", "-w", "--stdin"], "down\n")]);
+    assert.isFalse(accepts(base), "down");
+
+    const job = git(["commit-tree", git(["mktree"]), "-m", "Office job folder"]);
+    git(["update-ref", `refs/tags/${tag}`, job]);
+    assert.isTrue(accepts(base));
+    const folder = NodePath.join(root, "job");
+    git(["worktree", "add", "-q", "-b", "job", folder, base]);
+    assert.strictEqual(git(["-C", folder, "rev-parse", "HEAD"]), job);
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
 });

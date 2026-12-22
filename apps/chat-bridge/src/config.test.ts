@@ -20,6 +20,7 @@ it("reads each machine's read-only base, reloads it without a restart and refuse
     [],
     "x",
     { "env-a": "-" },
+    { "env-a": "refs/tags/x" },
     { "env-a": ":/x" },
     { "env-a": "a b" },
     { "env-a": 1 },

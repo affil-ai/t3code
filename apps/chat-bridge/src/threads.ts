@@ -105,6 +105,12 @@ interface ReadResult {
 }
 
 /**
+ * T3 accepts a missing base when any ref ends in its name, then fails after making the thread. No
+ * ref can have this one, and only the host's own commit answers its message.
+ */
+export const readOnlyBaseRef = (tag: string): string => `refs/tags/${tag}^{/^Office job folder}`;
+
+/**
  * T3 refused the launch's base ref before it made anything, so no thread has this request's id.
  * Any other failure may have left one.
  */

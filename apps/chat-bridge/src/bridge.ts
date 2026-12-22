@@ -64,6 +64,7 @@ import {
   type Delivery,
   type ImportedFiles,
   type InboundFile,
+  readOnlyBaseRef,
   type RunStatus,
   TERMINAL_STATUSES,
   type T3Threads,
@@ -2325,7 +2326,9 @@ export class Bridge {
         attachments: imported.attachments,
         requestId: requestId(event.eventId),
         ...(to.worktreeFrom === undefined ? {} : { worktreeFrom: to.worktreeFrom }),
-        ...(to.readOnlyBase === undefined ? {} : { worktreeFromLocal: to.readOnlyBase }),
+        ...(to.readOnlyBase === undefined
+          ? {}
+          : { worktreeFromLocal: readOnlyBaseRef(to.readOnlyBase) }),
         ...(modelSelection === undefined ? {} : { modelSelection }),
       });
     const started = await launch(route).catch((error: unknown) => {

@@ -10,7 +10,7 @@ import { assert, expect, it, vi } from "vite-plus/test";
 import { Bridge, type InboundEvent, reviewTurnNote } from "../bridge.ts";
 import { ACKNOWLEDGE_FIRST, type ChatPlatform, type OutboundMessage } from "../platform.ts";
 import { BridgeStore, type ConversationSeed, ensureSchema } from "../store.ts";
-import { T3Threads, type RunStatus } from "../threads.ts";
+import { readOnlyBaseRef, T3Threads, type RunStatus } from "../threads.ts";
 import type { T3Tools } from "../t3Client.ts";
 import { callTool, type ToolDeps } from "../toolServer.ts";
 import { VISIBLE_REPLY_RULE } from "../slack/visibleReply.ts";
@@ -442,7 +442,11 @@ it("starts only the jobs Office marks read-only in a folder of links, from an Of
   ]) {
     assert.deepInclude(args, {
       projectId: "project-1",
-      workspaceStrategy: { type: "worktree", baseRef: "office-job-base", startFromOrigin: false },
+      workspaceStrategy: {
+        type: "worktree",
+        baseRef: readOnlyBaseRef("office-job-base"),
+        startFromOrigin: false,
+      },
     });
   }
   for (const args of [

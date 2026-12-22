@@ -58,7 +58,7 @@ export interface BridgeConfig {
   readonly machines: Readonly<Record<string, MachineFiles>>;
   /**
    * Linked machines that keep a commit of links into a read-only checkout, by environment id: the
-   * local ref it is under. An Office job that only reads the repository starts its worktree from
+   * local tag it is under. An Office job that only reads the repository starts its worktree from
    * it there; anywhere else it starts as its route says.
    */
   readonly readOnlyBases: Readonly<Record<string, string>>;
@@ -505,8 +505,8 @@ function parseReadOnlyBases(raw: unknown): Readonly<Record<string, string>> {
   if (!isRecord(raw)) return fail("readOnlyBases must be an object keyed by environment id.");
   const bases: Record<string, string> = {};
   for (const [environmentId, ref] of Object.entries(raw)) {
-    if (typeof ref !== "string" || !/^[a-z0-9][a-z0-9/_-]*$/i.test(ref))
-      return fail(`readOnlyBases.${environmentId} must be a tag or branch name.`);
+    if (typeof ref !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(ref))
+      return fail(`readOnlyBases.${environmentId} must be a tag name.`);
     bases[environmentId] = ref;
   }
   return bases;
