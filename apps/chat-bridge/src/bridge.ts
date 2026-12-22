@@ -167,6 +167,11 @@ export interface InboundEvent {
    * Its runs post nothing in any chat; see `ReviewRun`.
    */
   readonly review?: OfficeReview | undefined;
+  /**
+   * Set only by Office's `prepare`, from the job's own producer: it reads the repository and never
+   * changes it. A thread it starts takes a scratch folder where its machine has a read-only checkout.
+   */
+  readonly readOnlyWorkspace?: boolean | undefined;
 }
 
 /**
@@ -541,6 +546,15 @@ function messageHeading(platform: ChatPlatform, event: InboundEvent): string {
   return `${kind} ${event.messageId} from ${platform.person(event.author.userId, event.author.fullName || event.author.userName)}${bot}:`;
 }
 
+/** A scratch thread's own folder holds no repository, so its first turn says where to read one. */
+export function readOnlyRepositoryNote(path: string): string {
+  return [
+    `This job runs in its own scratch folder, the current directory. Keep every file you create here. The repository is at ${path}, mounted read-only.`,
+    `Before you start, read ${path}/AGENTS.md, and for each $name skill you use, read ${path}/.agents/skills/<name>/SKILL.md. Resolve their repository paths against ${path}.`,
+    "Never edit a checkout another task uses. If someone asks in this thread for repository changes, installs or builds, first create your own worktree from origin/dev and follow the host rules for heavy work.",
+  ].join("\n");
+}
+
 function turnText(
   platform: ChatPlatform,
   event: InboundEvent,
@@ -729,6 +743,7 @@ export class Bridge {
   /** Threads with no record here, by whether the bot had posted in them; in memory only. */
   private readonly ownThreads = new Map<string, boolean>();
   private readonly dmMachines: () => ReadonlyArray<DmMachineEntry>;
+  private readonly readOnlyRepositories: () => Readonly<Record<string, string>>;
   private readonly place:
     | ((route: ThreadRoute, eventId: string) => Promise<ThreadRoute>)
     | undefined;
@@ -756,6 +771,8 @@ export class Bridge {
      * every direct message, so a reloaded config applies without a restart.
      */
     readonly dmMachines?: ReadonlyArray<DmMachineEntry> | (() => ReadonlyArray<DmMachineEntry>);
+    /** The config's `readOnlyRepositories`, read for each new thread. */
+    readonly readOnlyRepositories?: () => Readonly<Record<string, string>>;
     /** Chooses the machine a pooled route's new chat starts on; see `MachinePools.place`. */
     readonly place?: (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
     /**
@@ -778,6 +795,7 @@ export class Bridge {
     this.chatModel = options.chatModel;
     this.onFollowedRunEnd = options.onFollowedRunEnd;
     const dmMachines = options.dmMachines ?? [];
+    this.readOnlyRepositories = options.readOnlyRepositories ?? (() => ({}));
     this.dmMachines = typeof dmMachines === "function" ? dmMachines : () => dmMachines;
     this.place = options.place;
     for (const reply of this.store.pendingReplies())
@@ -971,10 +989,22 @@ export class Bridge {
 
   /** Save placement before launch. A retry after a lost response can recover
    * the original thread only on the machine that accepted its request ID. */
-  private async launchRoute(resolved: ThreadRoute, eventId: string): Promise<ThreadRoute> {
+  private async launchRoute(
+    resolved: ThreadRoute,
+    eventId: string,
+    readOnly: boolean,
+  ): Promise<ThreadRoute> {
     const { pool, ...plain } = resolved;
-    const route =
+    const placed =
       pool === undefined || this.place === undefined ? plain : await this.place(resolved, eventId);
+    const repository = readOnly
+      ? this.readOnlyRepositories()[placed.environmentId ?? ""]
+      : undefined;
+    let route = placed;
+    if (repository !== undefined) {
+      const { worktreeFrom: _worktree, ...rest } = placed;
+      route = { ...rest, readOnlyRepository: repository };
+    }
     this.store.setMeta(launchTargetKey(eventId), JSON.stringify(route));
     return route;
   }
@@ -2270,8 +2300,8 @@ export class Bridge {
     this.store.setMeta(launchKey, chatKey);
     earlier ??= event.historyNote ? [] : await this.loadEarlier(event);
     // Chosen and saved only now, once the message is known to start a thread.
-    const route = pinned ?? (await this.launchRoute(resolved, event.eventId));
-    const projectId = route.projectId;
+    const route =
+      pinned ?? (await this.launchRoute(resolved, event.eventId, event.readOnlyWorkspace === true));
     // The mention's own files come first, so they are the ones kept when there are too many.
     const imported = await this.threads.importFiles(
       [...this.inboundFiles(platform, event.files), ...earlier.flatMap((message) => message.files)],
@@ -2282,7 +2312,7 @@ export class Bridge {
       this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
     // The retry key makes a relaunch after a crash return the same thread.
     const started = await this.threads.start({
-      projectId,
+      projectId: route.projectId,
       ...(route.environmentId === undefined ? {} : { environmentId: route.environmentId }),
       title: threadTitle(event.title ?? event.text, `${platform.name} request`),
       text: turnText(
@@ -2292,19 +2322,22 @@ export class Bridge {
         chatKey,
         true,
         earlierText(platform, earlier),
-        route.note,
+        [route.note, route.readOnlyRepository && readOnlyRepositoryNote(route.readOnlyRepository)]
+          .filter(Boolean)
+          .join("\n\n"),
         false,
         this.destinations(event.chatThreadKey),
       ),
       attachments: imported.attachments,
       requestId: requestId(event.eventId),
       ...(route.worktreeFrom === undefined ? {} : { worktreeFrom: route.worktreeFrom }),
+      ...(route.readOnlyRepository === undefined ? {} : { scratch: true }),
       ...(modelSelection === undefined ? {} : { modelSelection }),
     });
     const created = {
       chatThreadKey: event.chatThreadKey,
       channelId: event.channelId,
-      projectId,
+      projectId: started.projectId,
       threadId: started.threadId,
       chatKey,
       createdByUserId: event.author.userId,

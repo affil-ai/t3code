@@ -460,8 +460,8 @@ the log says why. When routing changes, the bridge logs a line starting with
 
 - **Reloaded without a restart (for new chats):** `channelProjects`, `pools`,
   `dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
-  `machines` (used by `chat_post`, `slack_start` and `threadMail`) and
-  `slack.memberChannels`.
+  `machines` (used by `chat_post`, `slack_start` and `threadMail`),
+  `readOnlyRepositories` and `slack.memberChannels`.
 - **Still need a restart (named in the log when edited):** everything else,
   including `t3Url`, `t3EnvironmentId`, `toolsPort`, `toolsHost`,
   `startTools`, `threadMail`, `runtimeMode`, `modelSelection`,
@@ -475,6 +475,23 @@ sent to, pooled or not, through route changes and restarts: T3 may have
 accepted the launch before its answer was lost, and only that machine can
 return the same thread. A person whose `dmMachines` entry is removed or
 replaced follows the config from their next direct message.
+
+#### Read-only jobs
+
+Office marks the automations whose own producer only reads the repository. By
+default they start like any other chat. To start them in a scratch folder
+instead of a worktree, list each linked machine's read-only checkout:
+
+```json
+"readOnlyRepositories": { "<environment id>": "/home/sprite/ref/nextcard" }
+```
+
+Such a thread gets a folder of its own from T3's `scratch` launch, and its first
+turn says where the repository and its skills are. The bridge never reads a
+prompt to decide this, and a person's request always keeps its route. The path
+must already be mounted read-only there: the bridge does not check it. Threads
+that started keep their folder. Remove a machine to send its new jobs back to
+worktrees.
 
 ### 4. Decide who may use it
 
@@ -1011,6 +1028,7 @@ you don't use:
 | `threadMail`             | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                               |
 | `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
 | `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
+| `readOnlyRepositories`   | none                   | Read-only checkouts by environment id, for Office jobs that only read the repository; see [Read-only jobs](#read-only-jobs).                                                                                                                                                       |
 | `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                    |
 | `dmProjectId`            | unset                  | Project for Slack DMs. Unset (without `dmPool`) ignores DMs.                                                                                                                                                                                                                     |
 | `dmEnvironmentId`        | unset                  | Linked machine for `dmProjectId`. Unset runs DMs on the T3 server itself.                                                                                                                                                                                                        |

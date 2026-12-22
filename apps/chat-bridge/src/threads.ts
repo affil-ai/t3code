@@ -206,17 +206,27 @@ export class T3Threads {
     readonly requestId: string;
     /** A new worktree from this branch on origin; without it, the project's checkout. */
     readonly worktreeFrom?: string | undefined;
+    /** A scratch folder of the thread's own, in T3's Scratch project, in place of `projectId`. */
+    readonly scratch?: boolean | undefined;
     /** Overrides the configured model for this thread. */
     readonly modelSelection?: ModelSelection | undefined;
-  }): Promise<{ readonly threadId: string; readonly runId: string | null }> {
-    const result = await this.call<{ threadId: string; runId: string | null }>(
+  }): Promise<{
+    readonly threadId: string;
+    readonly runId: string | null;
+    readonly projectId: string;
+  }> {
+    const result = await this.call<{
+      threadId: string;
+      runId: string | null;
+      projectId?: string;
+    }>(
       "t3_thread_launch",
       {
-        projectId: input.projectId,
+        ...(input.scratch ? { scratch: true } : { projectId: input.projectId }),
         title: input.title,
         message: input.text,
         ...(input.attachments.length > 0 ? { attachments: input.attachments } : {}),
-        ...(input.worktreeFrom === undefined
+        ...(input.scratch || input.worktreeFrom === undefined
           ? {}
           : {
               workspaceStrategy: {
@@ -237,7 +247,11 @@ export class T3Threads {
     );
     if (input.environmentId !== undefined)
       this.environments?.setThreadEnvironment(result.threadId, input.environmentId);
-    return { threadId: result.threadId, runId: result.runId };
+    return {
+      threadId: result.threadId,
+      runId: result.runId,
+      projectId: result.projectId ?? input.projectId,
+    };
   }
 
   /** T3 only supports queueing and retry keys on sends without attachments. */

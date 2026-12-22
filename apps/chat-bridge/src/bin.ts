@@ -410,6 +410,7 @@ async function start(): Promise<void> {
     },
     platforms,
     dmMachines: () => config.dmMachines,
+    readOnlyRepositories: () => config.readOnlyRepositories,
     place: (route, eventId) => pools.place(route, eventId),
     // A conversation moved from another server has no Office chat to ask; its own note is saved here.
     seedHistory: async (seed) => {

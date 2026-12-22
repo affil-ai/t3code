@@ -55,6 +55,8 @@ export interface PreparedRequest {
    * switch, an answer or an approval, and never echoed.
    */
   automated?: true;
+  /** The producer's own jobs only read the repository; never set for a person's request. */
+  workspace?: "readOnly";
   article?: {
     convexUrl: string;
     token: string;
@@ -103,6 +105,8 @@ export type PreparedSlackCommand =
        * linked to exactly this Slack thread. The review may run in their shared conversation.
        */
       legacyReviewChatId?: string;
+      /** As `PreparedRequest.workspace`. */
+      workspace?: "readOnly";
     };
 
 export interface OfficeMutations {

@@ -57,6 +57,12 @@ export interface BridgeConfig {
    */
   readonly machines: Readonly<Record<string, MachineFiles>>;
   /**
+   * Linked machines with a read-only repository checkout, by environment id: its absolute path
+   * there. An Office job that only reads the repository starts in a scratch folder on them;
+   * anywhere else it starts as its route says.
+   */
+  readonly readOnlyRepositories: Readonly<Record<string, string>>;
+  /**
    * Wake each machine in `machines` when one of its T3 scheduled tasks is due, and hold it awake
    * until the run ends. On by default when `machines` has any; `scheduleWakes: false` turns it off.
    */
@@ -475,6 +481,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
     dmMachines: parseDmMachines(raw.dmMachines),
     machines,
+    readOnlyRepositories: parseReadOnlyRepositories(raw.readOnlyRepositories),
     scheduleWakes: raw.scheduleWakes !== false && Object.keys(machines).length > 0,
     scheduleWakeMaxMinutes: scheduleWakeMaxMinutes as number,
     scheduleWakeMinSeconds: scheduleWakeMinSeconds as number,
@@ -491,6 +498,19 @@ export function parseConfig(raw: unknown): BridgeConfig {
     linear: parseLinear(raw.linear),
     slack: parseSlack(raw.slack, pools),
   };
+}
+
+function parseReadOnlyRepositories(raw: unknown): Readonly<Record<string, string>> {
+  if (raw === undefined) return {};
+  if (!isRecord(raw))
+    return fail("readOnlyRepositories must be an object keyed by environment id.");
+  const paths: Record<string, string> = {};
+  for (const [environmentId, path] of Object.entries(raw)) {
+    if (typeof path !== "string" || !/^\/\S+$/.test(path))
+      return fail(`readOnlyRepositories.${environmentId} must be an absolute path.`);
+    paths[environmentId] = path;
+  }
+  return paths;
 }
 
 function parseMachines(raw: unknown): Readonly<Record<string, MachineFiles>> {
@@ -574,6 +594,7 @@ const ROUTING_FIELDS = [
   "dmPool",
   "pools",
   "machines",
+  "readOnlyRepositories",
 ] as const satisfies ReadonlyArray<keyof BridgeConfig>;
 
 const same = (left: unknown, right: unknown): boolean =>

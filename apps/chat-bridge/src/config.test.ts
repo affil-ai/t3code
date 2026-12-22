@@ -7,6 +7,18 @@ import * as NodePath from "node:path";
 
 import { applyRouting, DEFAULT_TOOLS_PORT, dmRoute, parseConfig, reloadRouting } from "./config.ts";
 
+it("reads each machine's read-only checkout, reloads it without a restart and refuses a bad path", () => {
+  const raw = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
+  const running = parseConfig(raw);
+  assert.deepStrictEqual(running.readOnlyRepositories, {});
+  const readOnlyRepositories = { "env-a": "/home/sprite/ref/nextcard" };
+  const result = applyRouting(running, parseConfig({ ...raw, readOnlyRepositories }));
+  assert.deepStrictEqual(result, { changed: ["readOnlyRepositories"], needsRestart: [] });
+  assert.deepStrictEqual(running.readOnlyRepositories, readOnlyRepositories);
+  for (const bad of [[], "x", { "env-a": "ref/nextcard" }, { "env-a": "/a b" }, { "env-a": 1 }])
+    assert.throws(() => parseConfig({ ...raw, readOnlyRepositories: bad }), /readOnlyRepositories/);
+});
+
 it("fills defaults and rejects a bad config", () => {
   const config = parseConfig({
     t3Url: "http://127.0.0.1:3773",

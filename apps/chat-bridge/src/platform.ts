@@ -36,6 +36,12 @@ export interface ThreadRoute {
   readonly pool?: ReadonlyArray<PoolMachine> | undefined;
   /** Start each thread in a new worktree from this branch on origin, such as "dev". Without it, the project's checkout. */
   readonly worktreeFrom?: string | undefined;
+  /**
+   * Start each thread in a scratch folder of its own, reading this read-only checkout on its
+   * machine, in place of a worktree. Set only by `Bridge.launchRoute`, for an Office job that
+   * never changes a repository.
+   */
+  readonly readOnlyRepository?: string | undefined;
   /** Added to the thread's first turn, such as limits on what the agent may run. */
   readonly note?: string | undefined;
 }
