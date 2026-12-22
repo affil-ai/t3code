@@ -64,7 +64,6 @@ import {
   type Delivery,
   type ImportedFiles,
   type InboundFile,
-  readOnlyBaseRef,
   type RunStatus,
   TERMINAL_STATUSES,
   type T3Threads,
@@ -743,7 +742,9 @@ export class Bridge {
   /** Threads with no record here, by whether the bot had posted in them; in memory only. */
   private readonly ownThreads = new Map<string, boolean>();
   private readonly dmMachines: () => ReadonlyArray<DmMachineEntry>;
-  private readonly readOnlyBases: () => Readonly<Record<string, string>>;
+  private readonly readOnlyBase:
+    | ((environmentId: string) => Promise<string | undefined>)
+    | undefined;
   private readonly place:
     | ((route: ThreadRoute, eventId: string) => Promise<ThreadRoute>)
     | undefined;
@@ -771,8 +772,8 @@ export class Bridge {
      * every direct message, so a reloaded config applies without a restart.
      */
     readonly dmMachines?: ReadonlyArray<DmMachineEntry> | (() => ReadonlyArray<DmMachineEntry>);
-    /** The config's `readOnlyBases`, read for each new thread. */
-    readonly readOnlyBases?: () => Readonly<Record<string, string>>;
+    /** The commit a machine confirms for read-only jobs now, or nothing for the usual route. */
+    readonly readOnlyBase?: (environmentId: string) => Promise<string | undefined>;
     /** Chooses the machine a pooled route's new chat starts on; see `MachinePools.place`. */
     readonly place?: (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
     /**
@@ -795,7 +796,7 @@ export class Bridge {
     this.chatModel = options.chatModel;
     this.onFollowedRunEnd = options.onFollowedRunEnd;
     const dmMachines = options.dmMachines ?? [];
-    this.readOnlyBases = options.readOnlyBases ?? (() => ({}));
+    this.readOnlyBase = options.readOnlyBase;
     this.dmMachines = typeof dmMachines === "function" ? dmMachines : () => dmMachines;
     this.place = options.place;
     for (const reply of this.store.pendingReplies())
@@ -997,7 +998,10 @@ export class Bridge {
     const { pool, ...plain } = resolved;
     const placed =
       pool === undefined || this.place === undefined ? plain : await this.place(resolved, eventId);
-    const readOnlyBase = readOnly ? this.readOnlyBases()[placed.environmentId ?? ""] : undefined;
+    const readOnlyBase =
+      readOnly && placed.environmentId !== undefined
+        ? await this.readOnlyBase?.(placed.environmentId)
+        : undefined;
     const route = readOnlyBase === undefined ? placed : { ...placed, readOnlyBase };
     this.store.setMeta(launchTargetKey(eventId), JSON.stringify(route));
     return route;
@@ -2326,9 +2330,7 @@ export class Bridge {
         attachments: imported.attachments,
         requestId: requestId(event.eventId),
         ...(to.worktreeFrom === undefined ? {} : { worktreeFrom: to.worktreeFrom }),
-        ...(to.readOnlyBase === undefined
-          ? {}
-          : { worktreeFromLocal: readOnlyBaseRef(to.readOnlyBase) }),
+        ...(to.readOnlyBase === undefined ? {} : { worktreeFromCommit: to.readOnlyBase }),
         ...(modelSelection === undefined ? {} : { modelSelection }),
       });
     const started = await launch(route).catch((error: unknown) => {

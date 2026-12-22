@@ -10,7 +10,7 @@ import { assert, expect, it, vi } from "vite-plus/test";
 import { Bridge, type InboundEvent, reviewTurnNote } from "../bridge.ts";
 import { ACKNOWLEDGE_FIRST, type ChatPlatform, type OutboundMessage } from "../platform.ts";
 import { BridgeStore, type ConversationSeed, ensureSchema } from "../store.ts";
-import { readOnlyBaseRef, T3Threads, type RunStatus } from "../threads.ts";
+import { T3Threads, type RunStatus } from "../threads.ts";
 import type { T3Tools } from "../t3Client.ts";
 import { callTool, type ToolDeps } from "../toolServer.ts";
 import { VISIBLE_REPLY_RULE } from "../slack/visibleReply.ts";
@@ -305,7 +305,7 @@ async function harness(
     defaultModel?: ModelSelection;
     /** As the bridge's config gives it: defaults used before `defaultModel`. */
     formerModels?: ReadonlyArray<ModelSelection>;
-    /** As the bridge's config gives it, for the machine the route names. */
+    /** The commit the route's machine confirms. */
     readOnlyBase?: string;
     /** The model T3 reports for threads, when it isn't `defaultModel`. */
     threadModel?: ModelSelection;
@@ -372,8 +372,7 @@ async function harness(
       ...(options.formerModels ? { formerModelSelections: options.formerModels } : {}),
     },
     platforms: [channel.platform, ...(options.slack ? [options.slack] : [])],
-    readOnlyBases: () =>
-      options.readOnlyBase === undefined ? {} : { "env-web": options.readOnlyBase },
+    readOnlyBase: async () => options.readOnlyBase,
     seedHistory: channel.seedHistory,
     chatModel: channel.chatModel,
     now: options.now ?? (() => 0),
@@ -423,7 +422,7 @@ it("starts only the jobs Office marks read-only in a folder of links, from an Of
     slack?: ChatPlatform,
   ) => {
     await using h = await harness({
-      readOnlyBase: "office-job-base",
+      readOnlyBase: "a".repeat(40),
       ...(slack === undefined ? {} : { slack }),
     });
     await act(h);
@@ -444,7 +443,7 @@ it("starts only the jobs Office marks read-only in a folder of links, from an Of
       projectId: "project-1",
       workspaceStrategy: {
         type: "worktree",
-        baseRef: readOnlyBaseRef("office-job-base"),
+        baseRef: `${"a".repeat(40)}~0`,
         startFromOrigin: false,
       },
     });

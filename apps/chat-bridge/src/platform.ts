@@ -37,7 +37,7 @@ export interface ThreadRoute {
   /** Start each thread in a new worktree from this branch on origin, such as "dev". Without it, the project's checkout. */
   readonly worktreeFrom?: string | undefined;
   /**
-   * Start the thread's worktree from this local tag instead: a commit of links into the
+   * Start the thread's worktree from this commit instead, by full SHA: links into the
    * machine's read-only checkout. Set only by `Bridge.launchRoute`, for an Office job that never
    * changes the repository. The project, and so what the agent may use, stays the route's.
    */

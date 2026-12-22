@@ -7,23 +7,21 @@ import * as NodePath from "node:path";
 
 import { applyRouting, DEFAULT_TOOLS_PORT, dmRoute, parseConfig, reloadRouting } from "./config.ts";
 
-it("reads each machine's read-only base, reloads it without a restart and refuses a bad name", () => {
+it("reads each machine's read-only base, reloads it without a restart and refuses anything but a full SHA", () => {
   const raw = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
   const running = parseConfig(raw);
   assert.deepStrictEqual(running.readOnlyBases, {});
-  const readOnlyBases = { "env-a": "office-job-base" };
+  const entry = { commit: "a".repeat(40), readyFile: "/home/sprite/work/.job-base/ready" };
+  const readOnlyBases = { "env-a": entry };
   const result = applyRouting(running, parseConfig({ ...raw, readOnlyBases }));
   assert.deepStrictEqual(result, { changed: ["readOnlyBases"], needsRestart: [] });
   assert.deepStrictEqual(running.readOnlyBases, readOnlyBases);
-  // `-` and `:/text` mean other things to Git.
   for (const bad of [
     [],
-    "x",
-    { "env-a": "-" },
-    { "env-a": "refs/tags/x" },
-    { "env-a": ":/x" },
-    { "env-a": "a b" },
-    { "env-a": 1 },
+    { "env-a": "office-job-base" },
+    { "env-a": { ...entry, commit: "87bcbad2a6" } },
+    { "env-a": { ...entry, commit: "refs/tags/office-job-base" } },
+    { "env-a": { ...entry, readyFile: "ready" } },
   ])
     assert.throws(() => parseConfig({ ...raw, readOnlyBases: bad }), /readOnlyBases/);
 });

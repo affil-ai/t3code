@@ -105,12 +105,6 @@ interface ReadResult {
 }
 
 /**
- * T3 accepts a missing base when any ref ends in its name, then fails after making the thread. No
- * ref can have this one, and only the host's own commit answers its message.
- */
-export const readOnlyBaseRef = (tag: string): string => `refs/tags/${tag}^{/^Office job folder}`;
-
-/**
  * T3 refused the launch's base ref before it made anything, so no thread has this request's id.
  * Any other failure may have left one.
  */
@@ -222,12 +216,14 @@ export class T3Threads {
     readonly requestId: string;
     /** A new worktree from this branch on origin; without it, the project's checkout. */
     readonly worktreeFrom?: string | undefined;
-    /** A new worktree from this ref in the machine's own checkout, in place of `worktreeFrom`. */
-    readonly worktreeFromLocal?: string | undefined;
+    /** A new worktree from this commit in the machine's own checkout, in place of `worktreeFrom`. */
+    readonly worktreeFromCommit?: string | undefined;
     /** Overrides the configured model for this thread. */
     readonly modelSelection?: ModelSelection | undefined;
   }): Promise<{ readonly threadId: string; readonly runId: string | null }> {
-    const baseRef = input.worktreeFromLocal ?? input.worktreeFrom;
+    // `~0` keeps Git from starting at a branch or tag that is named like the SHA.
+    const baseRef =
+      input.worktreeFromCommit === undefined ? input.worktreeFrom : `${input.worktreeFromCommit}~0`;
     const result = await this.call<{ threadId: string; runId: string | null }>(
       "t3_thread_launch",
       {
@@ -241,7 +237,7 @@ export class T3Threads {
               workspaceStrategy: {
                 type: "worktree",
                 baseRef,
-                startFromOrigin: input.worktreeFromLocal === undefined,
+                startFromOrigin: input.worktreeFromCommit === undefined,
               },
             }),
         ...(this.launchOptions.runtimeMode ? { runtimeMode: this.launchOptions.runtimeMode } : {}),

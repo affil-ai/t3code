@@ -54,7 +54,7 @@ import {
 import { MachinePools, type MachineLoad } from "./pool.ts";
 import { BridgeStore, ensureSchema } from "./store.ts";
 import { T3ToolError, type T3Tools } from "./t3Client.ts";
-import { readOnlyBaseRef, type RunStatus, T3Threads } from "./threads.ts";
+import { type RunStatus, T3Threads } from "./threads.ts";
 
 /** Slack's wording, for helpers that format text without a connection. */
 const SLACK = slackPlatform({
@@ -429,7 +429,7 @@ function harness(
     slack?: Partial<ChatPlatform>;
     /** Chooses a pooled route's machine, as `MachinePools.place` does. */
     place?: (store: BridgeStore) => (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
-    /** The config's read-only bases by machine. */
+    /** The commit each machine confirms for read-only jobs. */
     readOnlyBases?: Record<string, string>;
   } = {},
 ) {
@@ -527,7 +527,7 @@ function harness(
     sleep: options.sleep ?? (async () => {}),
     now: options.now ?? (() => clock),
     ...(options.place === undefined ? {} : { place: options.place(store) }),
-    readOnlyBases: () => options.readOnlyBases ?? {},
+    readOnlyBase: async (environmentId) => options.readOnlyBases?.[environmentId],
   });
   return {
     t3,
@@ -4302,7 +4302,7 @@ it("starts a pooled channel's new chat on the least loaded machine and keeps the
   assert.deepStrictEqual(machines.went("t3_thread_launch"), ["env-b"]);
 });
 
-const JOB_BASE = "office-job-base";
+const JOB_BASE = "87bcbad2a6".padEnd(40, "0");
 const ON_MACHINE: ReadonlyArray<ChannelRoute> = [
   { channelId: "C1", projectId: "project-a", environmentId: "env-a", worktreeFrom: "dev" },
 ];
@@ -4325,7 +4325,7 @@ function failLaunches(machines: ReturnType<typeof machineT3>, errors: Array<Erro
 const refusedBase = () =>
   new T3ToolError(
     "t3_thread_launch",
-    `Base ref "${readOnlyBaseRef(JOB_BASE)}" does not resolve to a commit in project "nextcard" (/work/nextcard). No thread was created. Pass a branch, tag, or commit that exists there.`,
+    `Base ref "${JOB_BASE}~0" does not resolve to a commit in project "nextcard" (/work/nextcard). No thread was created. Pass a branch, tag, or commit that exists there.`,
     "invalid_request",
   );
 
@@ -4339,7 +4339,7 @@ it("starts a read-only Office job in a folder of links, with everything else abo
   const usual = await launch(false);
   assert.deepStrictEqual(job.args.workspaceStrategy, {
     type: "worktree",
-    baseRef: readOnlyBaseRef(JOB_BASE),
+    baseRef: `${JOB_BASE}~0`,
     startFromOrigin: false,
   });
   assert.include(String(job.args.message), READ_ONLY_FOLDER_NOTE);
