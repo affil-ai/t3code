@@ -17,6 +17,7 @@ import { startChatHost } from "./chatHost.ts";
 import { createChatState } from "./chatState.ts";
 import { dataDir, dmRoute, loadConfig, reloadRouting } from "./config.ts";
 import { MachinePools } from "./pool.ts";
+import { confirmReadOnlyBase } from "./readOnlyBase.ts";
 import { login, savedToken } from "./login.ts";
 import { createImessageAdapter } from "./imessage/adapter.ts";
 import { type LinearApi, issueKeyOf, linearPlatform, sessionIdOf } from "./linear/platform.ts";
@@ -410,6 +411,15 @@ async function start(): Promise<void> {
     },
     platforms,
     dmMachines: () => config.dmMachines,
+    readOnlyBase: async (environmentId) => {
+      const base = config.readOnlyBases[environmentId];
+      if (base === undefined) return undefined;
+      const machine = config.machines[environmentId];
+      return confirmReadOnlyBase(base, machine, { now: Date.now() }).catch((error: Error) => {
+        log(`Read-only jobs use the usual route on ${environmentId}: ${error.message}`);
+        return undefined;
+      });
+    },
     place: (route, eventId) => pools.place(route, eventId),
     // A conversation moved from another server has no Office chat to ask; its own note is saved here.
     seedHistory: async (seed) => {

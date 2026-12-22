@@ -7,6 +7,25 @@ import * as NodePath from "node:path";
 
 import { applyRouting, DEFAULT_TOOLS_PORT, dmRoute, parseConfig, reloadRouting } from "./config.ts";
 
+it("reads each machine's read-only base, reloads it without a restart and refuses anything but a full SHA", () => {
+  const raw = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
+  const running = parseConfig(raw);
+  assert.deepStrictEqual(running.readOnlyBases, {});
+  const entry = { commit: "a".repeat(40), readyFile: "/home/sprite/work/.job-base/ready" };
+  const readOnlyBases = { "env-a": entry };
+  const result = applyRouting(running, parseConfig({ ...raw, readOnlyBases }));
+  assert.deepStrictEqual(result, { changed: ["readOnlyBases"], needsRestart: [] });
+  assert.deepStrictEqual(running.readOnlyBases, readOnlyBases);
+  for (const bad of [
+    [],
+    { "env-a": "office-job-base" },
+    { "env-a": { ...entry, commit: "87bcbad2a6" } },
+    { "env-a": { ...entry, commit: "refs/tags/office-job-base" } },
+    { "env-a": { ...entry, readyFile: "ready" } },
+  ])
+    assert.throws(() => parseConfig({ ...raw, readOnlyBases: bad }), /readOnlyBases/);
+});
+
 it("fills defaults and rejects a bad config", () => {
   const config = parseConfig({
     t3Url: "http://127.0.0.1:3773",

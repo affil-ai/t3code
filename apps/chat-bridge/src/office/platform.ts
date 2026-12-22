@@ -150,6 +150,7 @@ export function createOfficeChannel(options: {
         ...(request.automated === true
           ? { automated: true, mirror: false, heading: automatedJobHeading(request.author.name) }
           : {}),
+        ...(request.workspace === "readOnly" ? { readOnlyWorkspace: true } : {}),
         slackMirrorText: request.slack?.mirrorText,
         historyNote:
           request.history || seed

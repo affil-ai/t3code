@@ -60,6 +60,7 @@ import type {
   OwedReply,
 } from "./store.ts";
 import {
+  baseRefused,
   type Delivery,
   type ImportedFiles,
   type InboundFile,
@@ -167,6 +168,11 @@ export interface InboundEvent {
    * Its runs post nothing in any chat; see `ReviewRun`.
    */
   readonly review?: OfficeReview | undefined;
+  /**
+   * Set only by Office's `prepare`, from the job's own producer: it reads the repository and never
+   * changes it. A thread it starts takes a folder of links where its machine has a read-only base.
+   */
+  readonly readOnlyWorkspace?: boolean | undefined;
 }
 
 /**
@@ -541,6 +547,13 @@ function messageHeading(platform: ChatPlatform, event: InboundEvent): string {
   return `${kind} ${event.messageId} from ${platform.person(event.author.userId, event.author.fullName || event.author.userName)}${bot}:`;
 }
 
+/** What a read-only job's first turn is told about its folder; see `ThreadRoute.readOnlyBase`. */
+export const READ_ONLY_FOLDER_NOTE = [
+  "This job has its own folder, the current directory. The repository's files in it are links into a shared, read-only checkout, so changing them fails. Create new files here, for example under .scratch/.",
+  "A search from the top of this folder doesn't follow the links; name the linked folder, for example `rg TEXT skills/`. This folder's Git history isn't the repository's; for that, run Git in the checkout the links point to.",
+  "Never edit a checkout another task uses. If someone asks in this thread for repository changes, installs or builds, first create your own worktree from origin/dev and follow the host rules for heavy work.",
+].join("\n");
+
 function turnText(
   platform: ChatPlatform,
   event: InboundEvent,
@@ -729,6 +742,9 @@ export class Bridge {
   /** Threads with no record here, by whether the bot had posted in them; in memory only. */
   private readonly ownThreads = new Map<string, boolean>();
   private readonly dmMachines: () => ReadonlyArray<DmMachineEntry>;
+  private readonly readOnlyBase:
+    | ((environmentId: string) => Promise<string | undefined>)
+    | undefined;
   private readonly place:
     | ((route: ThreadRoute, eventId: string) => Promise<ThreadRoute>)
     | undefined;
@@ -756,6 +772,8 @@ export class Bridge {
      * every direct message, so a reloaded config applies without a restart.
      */
     readonly dmMachines?: ReadonlyArray<DmMachineEntry> | (() => ReadonlyArray<DmMachineEntry>);
+    /** The commit a machine confirms for read-only jobs now, or nothing for the usual route. */
+    readonly readOnlyBase?: (environmentId: string) => Promise<string | undefined>;
     /** Chooses the machine a pooled route's new chat starts on; see `MachinePools.place`. */
     readonly place?: (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
     /**
@@ -778,6 +796,7 @@ export class Bridge {
     this.chatModel = options.chatModel;
     this.onFollowedRunEnd = options.onFollowedRunEnd;
     const dmMachines = options.dmMachines ?? [];
+    this.readOnlyBase = options.readOnlyBase;
     this.dmMachines = typeof dmMachines === "function" ? dmMachines : () => dmMachines;
     this.place = options.place;
     for (const reply of this.store.pendingReplies())
@@ -971,10 +990,19 @@ export class Bridge {
 
   /** Save placement before launch. A retry after a lost response can recover
    * the original thread only on the machine that accepted its request ID. */
-  private async launchRoute(resolved: ThreadRoute, eventId: string): Promise<ThreadRoute> {
+  private async launchRoute(
+    resolved: ThreadRoute,
+    eventId: string,
+    readOnly: boolean,
+  ): Promise<ThreadRoute> {
     const { pool, ...plain } = resolved;
-    const route =
+    const placed =
       pool === undefined || this.place === undefined ? plain : await this.place(resolved, eventId);
+    const readOnlyBase =
+      readOnly && placed.environmentId !== undefined
+        ? await this.readOnlyBase?.(placed.environmentId)
+        : undefined;
+    const route = readOnlyBase === undefined ? placed : { ...placed, readOnlyBase };
     this.store.setMeta(launchTargetKey(eventId), JSON.stringify(route));
     return route;
   }
@@ -2270,8 +2298,8 @@ export class Bridge {
     this.store.setMeta(launchKey, chatKey);
     earlier ??= event.historyNote ? [] : await this.loadEarlier(event);
     // Chosen and saved only now, once the message is known to start a thread.
-    const route = pinned ?? (await this.launchRoute(resolved, event.eventId));
-    const projectId = route.projectId;
+    const route =
+      pinned ?? (await this.launchRoute(resolved, event.eventId, event.readOnlyWorkspace === true));
     // The mention's own files come first, so they are the ones kept when there are too many.
     const imported = await this.threads.importFiles(
       [...this.inboundFiles(platform, event.files), ...earlier.flatMap((message) => message.files)],
@@ -2281,30 +2309,43 @@ export class Bridge {
     if (review === undefined)
       this.armFallback(event.chatThreadKey, event.eventId, this.asksForAnswer(event));
     // The retry key makes a relaunch after a crash return the same thread.
-    const started = await this.threads.start({
-      projectId,
-      ...(route.environmentId === undefined ? {} : { environmentId: route.environmentId }),
-      title: threadTitle(event.title ?? event.text, `${platform.name} request`),
-      text: turnText(
-        platform,
-        event,
-        imported,
-        chatKey,
-        true,
-        earlierText(platform, earlier),
-        route.note,
-        false,
-        this.destinations(event.chatThreadKey),
-      ),
-      attachments: imported.attachments,
-      requestId: requestId(event.eventId),
-      ...(route.worktreeFrom === undefined ? {} : { worktreeFrom: route.worktreeFrom }),
-      ...(modelSelection === undefined ? {} : { modelSelection }),
+    const launch = (to: ThreadRoute) =>
+      this.threads.start({
+        projectId: to.projectId,
+        ...(to.environmentId === undefined ? {} : { environmentId: to.environmentId }),
+        title: threadTitle(event.title ?? event.text, `${platform.name} request`),
+        text: turnText(
+          platform,
+          event,
+          imported,
+          chatKey,
+          true,
+          earlierText(platform, earlier),
+          [to.note, to.readOnlyBase === undefined ? undefined : READ_ONLY_FOLDER_NOTE]
+            .filter(Boolean)
+            .join("\n\n"),
+          false,
+          this.destinations(event.chatThreadKey),
+        ),
+        attachments: imported.attachments,
+        requestId: requestId(event.eventId),
+        ...(to.worktreeFrom === undefined ? {} : { worktreeFrom: to.worktreeFrom }),
+        ...(to.readOnlyBase === undefined ? {} : { worktreeFromCommit: to.readOnlyBase }),
+        ...(modelSelection === undefined ? {} : { modelSelection }),
+      });
+    const started = await launch(route).catch((error: unknown) => {
+      if (route.readOnlyBase === undefined || !baseRefused(error)) throw error;
+      // The machine has no read-only base just now. Nothing was made, so the job starts as its
+      // route says, and a later retry of this message does too.
+      const { readOnlyBase, ...normal } = route;
+      this.log(`${event.eventId}: ${readOnlyBase} is missing there; starting on the usual route.`);
+      this.store.setMeta(launchTargetKey(event.eventId), JSON.stringify(normal));
+      return launch(normal);
     });
     const created = {
       chatThreadKey: event.chatThreadKey,
       channelId: event.channelId,
-      projectId,
+      projectId: route.projectId,
       threadId: started.threadId,
       chatKey,
       createdByUserId: event.author.userId,

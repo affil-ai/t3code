@@ -305,6 +305,8 @@ async function harness(
     defaultModel?: ModelSelection;
     /** As the bridge's config gives it: defaults used before `defaultModel`. */
     formerModels?: ReadonlyArray<ModelSelection>;
+    /** The commit the route's machine confirms. */
+    readOnlyBase?: string;
     /** The model T3 reports for threads, when it isn't `defaultModel`. */
     threadModel?: ModelSelection;
   } = {},
@@ -335,7 +337,11 @@ async function harness(
     store,
     home,
     repositoryPath: home,
-    route: { projectId: "project-1", worktreeFrom: "dev" },
+    route: {
+      projectId: "project-1",
+      worktreeFrom: "dev",
+      ...(options.readOnlyBase === undefined ? {} : { environmentId: "env-web" }),
+    },
     slack: options.slack,
     localEnvironmentId: "env-local",
     schedule: (_ms, run) => {
@@ -366,6 +372,7 @@ async function harness(
       ...(options.formerModels ? { formerModelSelections: options.formerModels } : {}),
     },
     platforms: [channel.platform, ...(options.slack ? [options.slack] : [])],
+    readOnlyBase: async () => options.readOnlyBase,
     seedHistory: channel.seedHistory,
     chatModel: channel.chatModel,
     now: options.now ?? (() => 0),
@@ -408,6 +415,49 @@ async function harness(
     },
   };
 }
+
+it("starts only the jobs Office marks read-only in a folder of links, from an Office chat or a Slack thread", async () => {
+  const launchOf = async (
+    act: (h: Awaited<ReturnType<typeof harness>>) => Promise<void>,
+    slack?: ChatPlatform,
+  ) => {
+    await using h = await harness({
+      readOnlyBase: "a".repeat(40),
+      ...(slack === undefined ? {} : { slack }),
+    });
+    await act(h);
+    return h.t3.calls.find((call) => call.tool === "t3_thread_launch")!.args;
+  };
+  const command = (changed: object) => async (h: Awaited<ReturnType<typeof harness>>) => {
+    h.office.commands.set("c1", dispatchCommand(changed));
+    await h.commands(["c1"]);
+  };
+  for (const args of [
+    await launchOf((h) => h.send(request({ workspace: "readOnly" }))),
+    await launchOf(
+      command({ reviewOutput: "summary", workspace: "readOnly" }),
+      commandSlack().platform,
+    ),
+  ]) {
+    assert.deepInclude(args, {
+      projectId: "project-1",
+      workspaceStrategy: {
+        type: "worktree",
+        baseRef: `${"a".repeat(40)}~0`,
+        startFromOrigin: false,
+      },
+    });
+  }
+  for (const args of [
+    await launchOf((h) => h.send(request())),
+    await launchOf(command({}), commandSlack().platform),
+  ]) {
+    assert.deepInclude(args, {
+      projectId: "project-1",
+      workspaceStrategy: { type: "worktree", baseRef: "dev", startFromOrigin: true },
+    });
+  }
+});
 
 it("starts and follows an Office chat through the core, preserves attribution, and sends steps and plans", async () => {
   await using h = await harness();

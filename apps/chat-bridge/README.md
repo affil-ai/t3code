@@ -460,8 +460,8 @@ the log says why. When routing changes, the bridge logs a line starting with
 
 - **Reloaded without a restart (for new chats):** `channelProjects`, `pools`,
   `dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
-  `machines` (used by `chat_post`, `slack_start` and `threadMail`) and
-  `slack.memberChannels`.
+  `machines` (used by `chat_post`, `slack_start` and `threadMail`),
+  `readOnlyBases` and `slack.memberChannels`.
 - **Still need a restart (named in the log when edited):** everything else,
   including `t3Url`, `t3EnvironmentId`, `toolsPort`, `toolsHost`,
   `startTools`, `threadMail`, `runtimeMode`, `modelSelection`,
@@ -475,6 +475,28 @@ sent to, pooled or not, through route changes and restarts: T3 may have
 accepted the launch before its answer was lost, and only that machine can
 return the same thread. A person whose `dmMachines` entry is removed or
 replaced follows the config from their next direct message.
+
+#### Read-only jobs
+
+Office marks the automations whose own producer only reads the repository. By
+default they start like any other chat. To save each one a full checkout, a
+linked machine can keep a commit whose files are links into a read-only
+checkout. Pin its full SHA, and name the file under that machine's `~/work`
+where it confirms the commit while the checkout is read-only, as
+`<sha> <unix time>`:
+
+```json
+"readOnlyBases": {
+  "<environment id>": { "commit": "<full SHA>", "readyFile": "/home/me/work/.job-base/ready" }
+}
+```
+
+The bridge reads that file through the machine's `machines` entry before each
+such job. Unless it names the pinned commit and is under 35 minutes old, the job
+starts on its usual route and the log says why. The machine must keep the commit
+even while it can't confirm it. The worktree is in the route's project and
+runtime mode, so what its agent may use doesn't change. The bridge never reads a
+prompt to decide this.
 
 ### 4. Decide who may use it
 
@@ -1011,6 +1033,7 @@ you don't use:
 | `threadMail`             | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                               |
 | `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
 | `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
+| `readOnlyBases`          | none                   | Commits by environment id that Office jobs which only read the repository start from; see [Read-only jobs](#read-only-jobs).                                                                                                                                                       |
 | `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                    |
 | `dmProjectId`            | unset                  | Project for Slack DMs. Unset (without `dmPool`) ignores DMs.                                                                                                                                                                                                                     |
 | `dmEnvironmentId`        | unset                  | Linked machine for `dmProjectId`. Unset runs DMs on the T3 server itself.                                                                                                                                                                                                        |

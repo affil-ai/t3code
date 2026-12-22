@@ -10,6 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import type { ChannelRoute, PoolMachine, ThreadRoute } from "./platform.ts";
+import type { ReadOnlyBase } from "./readOnlyBase.ts";
 
 export interface BridgeConfig {
   /** The T3 server's origin, such as `http://127.0.0.1:3773`. */
@@ -56,6 +57,12 @@ export interface BridgeConfig {
    * `chat_post` can send a file from a thread that runs there.
    */
   readonly machines: Readonly<Record<string, MachineFiles>>;
+  /**
+   * Linked machines that keep a commit of links into a read-only checkout, by environment id. An
+   * Office job that only reads the repository starts its worktree from it there, while the
+   * machine confirms it; anywhere else it starts as its route says.
+   */
+  readonly readOnlyBases: Readonly<Record<string, ReadOnlyBase>>;
   /**
    * Wake each machine in `machines` when one of its T3 scheduled tasks is due, and hold it awake
    * until the run ends. On by default when `machines` has any; `scheduleWakes: false` turns it off.
@@ -475,6 +482,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
     dmMachines: parseDmMachines(raw.dmMachines),
     machines,
+    readOnlyBases: parseReadOnlyBases(raw.readOnlyBases),
     scheduleWakes: raw.scheduleWakes !== false && Object.keys(machines).length > 0,
     scheduleWakeMaxMinutes: scheduleWakeMaxMinutes as number,
     scheduleWakeMinSeconds: scheduleWakeMinSeconds as number,
@@ -491,6 +499,21 @@ export function parseConfig(raw: unknown): BridgeConfig {
     linear: parseLinear(raw.linear),
     slack: parseSlack(raw.slack, pools),
   };
+}
+
+function parseReadOnlyBases(raw: unknown): Readonly<Record<string, ReadOnlyBase>> {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return fail("readOnlyBases must be an object keyed by environment id.");
+  const bases: Record<string, ReadOnlyBase> = {};
+  for (const [environmentId, entry] of Object.entries(raw)) {
+    const { commit, readyFile } = isRecord(entry) ? entry : {};
+    if (typeof commit !== "string" || !/^[0-9a-f]{40}$/.test(commit))
+      return fail(`readOnlyBases.${environmentId}.commit must be a full commit SHA.`);
+    if (typeof readyFile !== "string" || !readyFile.startsWith("/"))
+      return fail(`readOnlyBases.${environmentId}.readyFile must be an absolute path.`);
+    bases[environmentId] = { commit, readyFile };
+  }
+  return bases;
 }
 
 function parseMachines(raw: unknown): Readonly<Record<string, MachineFiles>> {
@@ -574,6 +597,7 @@ const ROUTING_FIELDS = [
   "dmPool",
   "pools",
   "machines",
+  "readOnlyBases",
 ] as const satisfies ReadonlyArray<keyof BridgeConfig>;
 
 const same = (left: unknown, right: unknown): boolean =>

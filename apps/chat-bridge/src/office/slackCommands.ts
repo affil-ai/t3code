@@ -503,6 +503,7 @@ export function createSlackCommands(options: {
         title: command.title,
         requestNote: command.instructions,
         ...(command.modelSelection === undefined ? {} : { modelSelection: command.modelSelection }),
+        ...(command.workspace === "readOnly" ? { readOnlyWorkspace: true } : {}),
         review: output === undefined ? undefined : { commandId: id, output },
         mirror: false,
       };
