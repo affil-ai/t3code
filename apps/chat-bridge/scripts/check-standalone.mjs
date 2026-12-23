@@ -6,6 +6,7 @@ import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { checkConversation } from "./check-conversation.mjs";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "bridge-alone-"));
@@ -45,7 +46,12 @@ try {
     import { registerHooks } from "node:module";
     import { Socket } from "node:net";
     const reject = (what) => { process.stderr.write("Unexpected " + what + "\\n"); process.exit(9); };
-    Socket.prototype.connect = () => reject("network access during manifest generation");
+    const connect = Socket.prototype.connect;
+    Socket.prototype.connect = function (...args) {
+      const options = Array.isArray(args[0]) ? args[0][0] : args[0];
+      if (process.env.TEST_LOOPBACK !== "1" || options.host !== "127.0.0.1") reject("network access");
+      return connect.apply(this, args);
+    };
     registerHooks({ resolve(name, context, next) {
       if (name === "convex" || name.startsWith("convex/") || name.includes("/office/")) reject("application dependency");
       return next(name, context);
@@ -77,6 +83,7 @@ try {
   NodeAssert.strict.deepEqual(JSON.parse(held), [
     { eventId: "a", chatThreadKey: "slack:C1:1.2", at: 42 },
   ]);
+  await checkConversation(dir);
   console.log("Clean install, typecheck, tests and isolated production CLI passed");
 } finally {
   NodeFS.rmSync(dir, { recursive: true, force: true });

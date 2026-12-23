@@ -1143,8 +1143,10 @@ note under "Inbox retries").
 npm ci
 npm run typecheck
 npm test
-npm run check:standalone  # clean export, install, tests, production CLI
+npm run check:standalone  # clean install, tests, production CLI and restart
 ```
+
+The standalone check starts the pruned production CLI twice with local Slack and MCP test servers. It verifies that a signed mention, duplicate delivery, restart and follow-up produce one T3 launch and two answers under the same Slack root. No Slack credentials are needed.
 
 | File                   | What it does                                                                   |
 | ---------------------- | ------------------------------------------------------------------------------ |
