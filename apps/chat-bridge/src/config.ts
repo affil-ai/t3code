@@ -87,6 +87,11 @@ export interface BridgeConfig {
   readonly startTools: boolean;
   /** Enable the signed-in Office fleet file and message relay. */
   readonly threadMail?: boolean;
+  /**
+   * Serve `release_approval_request` and `release_approval_check`, and wake a thread when Office
+   * decides its request. Needs the Office connection. Off unless set to true.
+   */
+  readonly releaseApprovals?: boolean;
   /** For new threads; T3 caps it at what the login was granted. Omit for T3's default. */
   readonly runtimeMode?: string | undefined;
   /**
@@ -442,6 +447,9 @@ export function parseConfig(raw: unknown): BridgeConfig {
   if (raw.startTools !== undefined && typeof raw.startTools !== "boolean") {
     fail("startTools must be true or false.");
   }
+  if (raw.releaseApprovals !== undefined && typeof raw.releaseApprovals !== "boolean") {
+    fail("releaseApprovals must be true or false.");
+  }
   if (raw.runtimeMode !== undefined && typeof raw.runtimeMode !== "string") {
     fail("runtimeMode must be a string.");
   }
@@ -492,6 +500,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     toolsHost: optionalText(raw, "toolsHost") ?? "127.0.0.1",
     startTools: raw.startTools === true,
     ...(raw.threadMail === true ? { threadMail: true } : {}),
+    ...(raw.releaseApprovals === true ? { releaseApprovals: true } : {}),
     runtimeMode: raw.runtimeMode as string | undefined,
     modelSelection: raw.modelSelection as ModelSelection | undefined,
     formerModelSelections: raw.formerModelSelections as ReadonlyArray<ModelSelection> | undefined,

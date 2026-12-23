@@ -47,6 +47,10 @@ it("fills defaults and rejects a bad config", () => {
   );
   assert.isFalse(config.allowEveryone, "the allowlist is the default");
   assert.isFalse(config.startTools, "slack_start and linear_start are off unless enabled");
+  assert.isUndefined(config.releaseApprovals, "release approvals are off unless enabled");
+  const minimal = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
+  assert.isTrue(parseConfig({ ...minimal, releaseApprovals: true }).releaseApprovals);
+  assert.throws(() => parseConfig({ ...minimal, releaseApprovals: "true" }), /releaseApprovals/);
   assert.throws(
     () =>
       parseConfig({ t3Url: "http://x", channelProjects: [], allowedUserIds: [], startTools: 1 }),

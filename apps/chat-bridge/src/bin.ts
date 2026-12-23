@@ -45,6 +45,7 @@ import { T3Threads } from "./threads.ts";
 import { OfficeClient } from "./office/client.ts";
 import { createThreadChannelReporter } from "./office/threadChannels.ts";
 import { createSlackReplyReporter } from "./office/slackReplies.ts";
+import { createReleaseApprovals } from "./office/releaseApprovals.ts";
 import { createOfficeChannel } from "./office/platform.ts";
 import { runOfficeImport } from "./office/importCommand.ts";
 import {
@@ -103,6 +104,8 @@ async function start(): Promise<void> {
   const office = takeOfficeSettings();
   const botToken = process.env.SLACK_BOT_TOKEN;
   const appToken = process.env.SLACK_APP_TOKEN;
+  if (config.releaseApprovals && office === undefined)
+    throw new Error("releaseApprovals needs Office: set its connection variables.");
   const relayed = config.slack.transport === "office-relay";
   let slackTransport: SlackTransport | undefined;
   if (relayed) {
@@ -323,6 +326,17 @@ async function start(): Promise<void> {
   }
   const officeApi =
     office === undefined ? undefined : new OfficeClient(office.convexUrl, office.serviceToken);
+  const releaseApprovals =
+    config.releaseApprovals && officeApi
+      ? createReleaseApprovals({
+          api: officeApi.releaseApprovals,
+          store,
+          t3,
+          localEnvironmentId,
+          knowsMachine: (environmentId) => Object.hasOwn(config.machines, environmentId),
+          log,
+        })
+      : undefined;
   // Office links each task to the Slack thread or Linear issue its owner thread is bound to.
   const threadChannels =
     officeApi === undefined
@@ -502,6 +516,7 @@ async function start(): Promise<void> {
         ),
       react: (reaction) => core.reactFromAgent(reaction),
       acknowledged: new Set(),
+      releaseApprovals,
       setStatus: (chatThreadKey, status) => core.statusFromAgent(chatThreadKey, status),
       askOrchestrator:
         config.orchestratorThreadFile === undefined
@@ -657,6 +672,7 @@ async function start(): Promise<void> {
   // What a restart left in the inbox first, then what Slack sent while the bridge was down.
   await officeChannel?.start(core);
   await core.resume();
+  releaseApprovals?.start();
   // Reads each machine's schedules in the background; startup never waits on a sleeping machine.
   scheduleWakes?.start();
   // Office's relay sends what Slack posted while the bridge was down first, then live traffic.
@@ -705,6 +721,7 @@ async function start(): Promise<void> {
     scheduleWakes?.stop();
     threadChannels?.stop();
     slackReplies?.stop();
+    releaseApprovals?.stop();
     await slackRelay?.close();
     await officeChannel?.close();
     tools.close();

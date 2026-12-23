@@ -1,10 +1,12 @@
+// @effect-diagnostics globalTimers:off -- A plain Node app; it does not use Effect.
 import { ConvexClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
-import { ConvexError } from "convex/values";
+import { ConvexError, type Value } from "convex/values";
 
 import type { ReviewOutput } from "../bridge.ts";
 import type { ModelSelection } from "../modelCommand.ts";
 import type { SlackInboxRow, SlackRelaySource } from "../slack/relay.ts";
+import type { PendingRelease, ReleaseApprovalApi, ReleaseDecision } from "./releaseApprovals.ts";
 
 export type InboxEvent =
   | { id: string; kind: "message"; chatId: string; messageId: string; createdAt: number }
@@ -210,6 +212,9 @@ export function describeConvexError(error: unknown, token: string): string {
   return text.length > 300 ? `${text.slice(0, 300)}…` : text || "unknown error";
 }
 
+/** A call made while the socket is down waits for it; an agent waiting on the answer should not. */
+const RELEASE_TIMEOUT_MS = 30_000;
+
 /** Convex owns socket reconnects. Neither its logger nor thrown errors may expose arguments. */
 export class OfficeClient implements OfficeApi, SlackRelaySource {
   private readonly client: ConvexClient;
@@ -334,6 +339,63 @@ export class OfficeClient implements OfficeApi, SlackRelaySource {
     } catch {
       throw new Error(`Office ${name} failed.`);
     }
+  }
+
+  /** The `releaseApprovals` module: decisions only Office makes and stores. */
+  readonly releaseApprovals: ReleaseApprovalApi = {
+    request: (args) =>
+      this.release("request", (name) =>
+        this.client.mutation(
+          makeFunctionReference<"mutation", Record<string, Value>, { requestId: string }>(name),
+          { ...args, serviceToken: this.token },
+        ),
+      ),
+    check: (args) =>
+      this.release("check", (name) =>
+        this.client.query(
+          makeFunctionReference<"query", Record<string, Value>, ReleaseDecision | null>(name),
+          { ...args, serviceToken: this.token },
+        ),
+      ),
+    delivered: async (requestId) => {
+      await this.release("delivered", (name) =>
+        this.client.mutation(
+          makeFunctionReference<"mutation", Record<string, Value>, unknown>(name),
+          { requestId, serviceToken: this.token },
+        ),
+      );
+    },
+    subscribePending: (onRows, onError) =>
+      this.client.onUpdate(
+        makeFunctionReference<"query", { serviceToken: string }, Array<PendingRelease>>(
+          "releaseApprovals:pendingDeliveries",
+        ),
+        { serviceToken: this.token },
+        (rows) => onRows(rows),
+        (error) => onError(describeConvexError(error, this.token)),
+      ),
+  };
+
+  /** Only a ConvexError's text, which Office wrote for the caller, goes into what is thrown. */
+  private async release<T>(name: string, run: (reference: string) => Promise<T>): Promise<T> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let reason = "";
+    try {
+      return await Promise.race([
+        run(`releaseApprovals:${name}`),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new ConvexError("Office didn't answer in time.")),
+            RELEASE_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } catch (error) {
+      if (error instanceof ConvexError) reason = ` ${describeConvexError(error, this.token)}`;
+    } finally {
+      clearTimeout(timeout);
+    }
+    throw new Error(`Office release approval ${name} failed.${reason}`);
   }
 
   async close(): Promise<void> {

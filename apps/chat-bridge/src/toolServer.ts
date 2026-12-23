@@ -30,6 +30,7 @@ import {
   type Reaction,
 } from "./platform.ts";
 import { MachineFileError } from "./machineFiles.ts";
+import { RELEASE_APPROVAL_TOOLS, type ReleaseApprovals } from "./office/releaseApprovals.ts";
 import type { Binding } from "./store.ts";
 import { VISIBLE_REPLY_RULE } from "./slack/visibleReply.ts";
 import { SLACK_ACKNOWLEDGE } from "./slack/platform.ts";
@@ -97,6 +98,8 @@ export interface ToolDeps {
         readonly requestId: string;
       }) => Promise<string>)
     | undefined;
+  /** Release approvals Office decides; absent unless the config turns them on. */
+  readonly releaseApprovals?: Pick<ReleaseApprovals, "call"> | undefined;
 }
 
 export interface LinearStartRequest {
@@ -490,6 +493,8 @@ export async function callTool(
   invocationId: string = NodeCrypto.randomUUID(),
 ): Promise<CallToolResult> {
   try {
+    const release = deps.releaseApprovals?.call(name, args);
+    if (release !== undefined) return await release;
     if (name === "linear_start") {
       if (deps.startLinear === undefined) return text("Linear isn't set up on this bridge.", true);
       return text(await deps.startLinear(linearStartRequest(args)));
@@ -679,6 +684,7 @@ function mcpServer(deps: ToolDeps): Server {
       ...(deps.startLinear === undefined ? [] : [LINEAR_START_TOOL]),
       ...(deps.startSlack === undefined ? [] : [SLACK_START_TOOL]),
       ...(deps.askOrchestrator === undefined ? [] : [ORCHESTRATOR_ASK_TOOL]),
+      ...(deps.releaseApprovals === undefined ? [] : RELEASE_APPROVAL_TOOLS),
     ],
   }));
   server.setRequestHandler(CallToolRequestSchema, (request) =>

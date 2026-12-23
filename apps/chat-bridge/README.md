@@ -884,6 +884,31 @@ CLI fallback (reads `T3CODE_THREAD_ID` from the environment):
   (50 MiB each); 5-minute envelope window; 24-hour staged-file expiry (swept
   hourly); requires >1 GiB free disk on the bridge.
 
+## Release approvals
+
+With `"releaseApprovals": true` and the Office connection set, agents can ask
+Office for the human approval a PR needs before release. Office decides who may
+approve, asks them, checks who answered and keeps the decision. The bridge only
+carries the request and reads the decision back.
+
+- `release_approval_request` sends the PR, its full head SHA, its size, a
+  summary and a rollback plan. A chat's thread passes its chat key. Any other
+  thread passes its own `threadId` and `environmentId`, and the bridge confirms
+  the thread is there. Repeating the same call returns the same request.
+- `release_approval_check` reads the decision for exactly that thread, PR and
+  head. An agent must call it with the PR's current head right before it merges
+  or releases. Only `approved: true` counts.
+
+Once a request is decided, the bridge sends one message to the thread that
+asked. It says to run the check and never says what was decided. The bridge
+tells Office once T3 has taken the message, so a restart neither loses nor
+repeats it. A failed send is retried with waits of up to an hour, for 7 days or
+until the bridge restarts.
+
+A caller with access to the tools server can name another thread, as with the
+other tools that take a `threadId`. That can start a request or read a decision,
+but can't make one. `orchestrator_ask` is separate and keeps working.
+
 ## Running always on
 
 Everything restarts by itself once set up; only macOS permission prompts and
@@ -1031,6 +1056,7 @@ you don't use:
 | `modelSelection`         | project default        | For new threads: `{ instanceId, model, options? }`.                                                                                                                                                                                                                                |
 | `startTools`             | `false`                | Serve `slack_start` and `linear_start`.                                                                                                                                                                                                                                            |
 | `threadMail`             | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                               |
+| `releaseApprovals`       | `false`                | Serve `release_approval_request` and `release_approval_check`; see [Release approvals](#release-approvals). Needs the Office connection and a restart.                                                                                                                            |
 | `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
 | `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
 | `readOnlyBases`          | none                   | Commits by environment id that Office jobs which only read the repository start from; see [Read-only jobs](#read-only-jobs).                                                                                                                                                       |
