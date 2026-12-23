@@ -6,11 +6,9 @@ const RESUBSCRIBE_MS = 2_000;
 const RESUBSCRIBE_MAX_MS = 60_000;
 
 /**
- * Follows one of Office's pending lists through its subscription, and reads it directly every
- * minute. The direct read is handled like a snapshot, so rows still pending are looked at again
- * even when the list never changes, and a subscription that went quiet loses nothing. One that
- * missed the same row in two reads is replaced, as is one that failed: Convex doesn't rerun a
- * query that threw. `onRows` sees the same rows again and again, and must allow it.
+ * Subscribes to one of Office's pending lists and also reads it every minute, so rows still
+ * pending are seen again even when the list never changes; `onRows` must allow repeats.
+ * A subscription that failed, or missed a row in two reads, is replaced: Convex won't rerun it.
  */
 export function followFeed<Row>(options: {
   /** As logs name it, such as "inbox". */
