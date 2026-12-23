@@ -1,0 +1,1138 @@
+#!/usr/bin/python3 -I
+"""Worker broker: temporary workers for the registered permanent Sprites of one deployment.
+
+  worker-broker serve     poll the allowed Sprites every pollSeconds (the keeper service)
+  worker-broker tick      one poll; waits for the work it started, then prints a summary
+  worker-broker status    owners and the served Sprites, without polling
+  worker-broker check     what the settings and this host still need; exits 1 when enabled and incomplete
+
+Trust: a request counts only when it is read from an allowed Sprite's own front proxy, over TLS to
+the host in the private registry, with that Sprite's own hold key, and when this host's own T3
+server, asked over its MCP endpoint, lists the named thread as running on that Sprite right now. Nothing in the request body can
+choose the environment. The lease owner is broker:<environment>:<thread>, so a thread can act only
+on its own lease. This host runs nothing from a request except the configured runner with a fixed
+action and validated arguments; a run COMMAND executes on the worker only. Temporary workers and the
+template are never polled, so a worker cannot provision workers.
+
+Settings: ~/.config/worker-broker/config.json, private to the deployment (see README.md). A missing
+file or "enabled": false serves nothing; an enabled file with missing or invalid settings is refused.
+State: ~/.local/state/worker-broker (requests/<id>.json, owners.json, events.jsonl).
+"""
+
+import argparse
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = 1
+HOME = Path.home()
+CONFIG = HOME / ".config/worker-broker/config.json"
+STATE = HOME / ".local/state/worker-broker"
+
+DEFAULTS = {
+    "enabled": False,
+    "sprites": [],
+    # Identity and policy of one deployment. These have no usable default; see config_problems.
+    "permanentPrefix": "",
+    "workerPrefix": "",
+    "reservedNames": [],
+    "hostPatterns": [],
+    "profileSpaceGiB": {},
+    "defaultProfile": "",
+    "profiles": [],
+    "deniedRunArguments": {},
+    "t3Url": "",
+    "t3Login": "",
+    "hostLabel": "Worker host",
+    "maxLeasesPerEnvironment": 1,
+    "maxLeasesTotal": 4,
+    "maxLeaseSeconds": 3 * 3600,
+    "maxRequestAgeSeconds": 600,
+    "pollSeconds": 20,
+    "maxConcurrent": 4,
+    "allowLink": True,
+    "releaseSprite": str(HOME / ".local/bin/release-sprite"),
+    "spritesDir": str(HOME / "ops/sprites"),
+    "registryDir": str(HOME / ".config/sprites"),
+    "leasesDir": str(HOME / ".config/sprites/release-leases"),
+    "remoteHome": "/home/sprite",
+    "remoteRoot": "/home/sprite/work/.worker-broker",
+}
+
+ACTIONS = ("acquire", "resize", "prepare", "run", "gate", "wait", "release")
+JOB_ACTIONS = ("prepare", "run", "gate", "wait")
+FINAL = ("done", "failed", "refused", "reaped")
+# T3 run statuses that count as running.
+ACTIVE = ("preparing", "queued", "starting", "running", "waiting")
+TIMEOUTS = {
+    "acquire": 1200,
+    "resize": 1200,
+    "prepare": 3300,
+    "run": 3300,
+    "gate": 3300,
+    "wait": 3300,
+    "release": 900,
+}
+MAX_OUTBOX = 65536
+MAX_PENDING = 8
+MAX_T3_ANSWER = 4 << 20
+MAX_THREAD_PAGES = 10
+MAX_ARGV = 64
+MAX_ARG = 512
+MAX_ARGV_BYTES = 8192
+MAX_REDELIVERIES = 3
+REDELIVER_SECONDS = 120
+KEEP_SECONDS = 14 * 86400
+
+PREFIX = re.compile(r"[a-z][a-z0-9-]{0,38}-")
+PERMANENT_TAIL = re.compile(r"[a-z0-9-]{1,40}")
+WORKER_TAIL = re.compile(r"[0-9a-f]{16}")
+PROFILE = re.compile(r"[a-z][a-z0-9-]{0,30}")
+# A machine's host: {name} is its registered name, * is text inside one label. The last two labels
+# are literal, so no pattern spans a whole top-level domain.
+HOST_PATTERN = re.compile(r"((?:[a-z0-9*-]|\{name\})+\.)*LABEL\.LABEL(:[1-9][0-9]{0,4})?".replace(
+    "LABEL", "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"))
+T3_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{1,8192}")
+# Remote paths are written into shell scripts, so they hold no character a shell would interpret.
+REMOTE_PATH = re.compile(r"(/[A-Za-z0-9._-]+)+")
+RID = re.compile(r"[0-9a-f]{32}")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+THREAD = re.compile(r"[A-Za-z0-9:%._-]{1,200}")
+SHA = re.compile(r"[0-9a-f]{40}")
+PR = re.compile(r"[1-9][0-9]{0,6}")
+PRINTABLE = re.compile(r"[\x20-\x7e]*")
+PAIRING = re.compile(r"[A-Za-z0-9_-]{8,200}")
+STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})")
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_time(text):
+    if not isinstance(text, str) or not STAMP.fullmatch(text):
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def owner_of(env, thread):
+    return f"broker:{env}:{thread}"
+
+
+def lease_file(owner):
+    # release-sprite keys a lease by the sha256 of T3CODE_THREAD_ID; the broker passes the owner.
+    return hashlib.sha256(owner.encode()).hexdigest() + ".json"
+
+
+def digest(request):
+    fields = {k: request.get(k) for k in ("action", "profile", "sha", "pr", "argv", "link", "thread", "createdAt")}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def sanitize(text):
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    line = lines[-1] if lines else "release-sprite failed"
+    line = re.sub(r"https?://\S+", "[url]", line)
+    line = re.sub(r"[^\x20-\x7e]", "", line)
+    return line[:300]
+
+
+def write_json(path, data, mode=0o600):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + "." + secrets.token_hex(4) + ".tmp")
+    with open(tmp, "w", opener=lambda p, f: os.open(p, f, mode)) as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+class ConfigError(Exception):
+    pass
+
+
+def permanent_name(cfg, name):
+    prefix = cfg["permanentPrefix"]
+    return bool(prefix and name.startswith(prefix) and PERMANENT_TAIL.fullmatch(name[len(prefix):])
+                and name not in cfg["reservedNames"])
+
+
+def worker_name(cfg, name):
+    prefix = cfg["workerPrefix"]
+    return bool(prefix and name.startswith(prefix) and WORKER_TAIL.fullmatch(name[len(prefix):]))
+
+
+def machine_host(cfg, name, host):
+    """Whether a machine of this name may be reached at this host. Keys are only sent to such hosts."""
+    for pattern in cfg["hostPatterns"]:
+        if isinstance(pattern, str) and HOST_PATTERN.fullmatch(pattern):
+            expected = re.escape(pattern).replace(re.escape("{name}"), re.escape(name))
+            if re.fullmatch(expected.replace(re.escape("*"), "[a-z0-9-]+"), host):
+                return True
+    return False
+
+
+def loopback_origin(url):
+    """The origin of a plain T3 URL on this machine, or None. The login is sent to no other place."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname
+    if (parts.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1") or "@" in parts.netloc
+            or parts.path not in ("", "/") or parts.query or parts.fragment):
+        return None
+    return f"http://{'[::1]' if host == '::1' else host}:{80 if port is None else port}"
+
+
+def t3_token(cfg):
+    """The T3 login: a file holding only the token, or a saved login {"t3Url", "accessToken"}, which
+    counts only for the T3 server it was made for. Read for every check, so a renewed login needs no
+    restart. Errors name the setting, never the content."""
+    try:
+        with open(cfg["t3Login"]) as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid not in (os.geteuid(), 0) or info.st_mode & 0o077:
+                raise ConfigError("t3Login must be a regular file that only its owner can read (mode 0600)")
+            text = f.read(65536).strip()
+    except (OSError, UnicodeDecodeError):
+        raise ConfigError("t3Login is missing or unreadable") from None
+    if text.startswith("{"):
+        try:
+            saved = json.loads(text)
+            made_for, text = loopback_origin(saved["t3Url"]), saved["accessToken"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ConfigError("t3Login is not a saved T3 login") from None
+        if made_for is None or made_for != loopback_origin(cfg["t3Url"]):
+            raise ConfigError("t3Login was made for another T3 server than t3Url")
+    if not isinstance(text, str) or not T3_TOKEN.fullmatch(text):
+        raise ConfigError("t3Login holds no token")
+    return text
+
+
+def load_config(path=CONFIG):
+    cfg = dict(DEFAULTS)
+    try:
+        given = json.loads(path.read_text())
+    except FileNotFoundError:
+        given = {}
+    except ValueError:
+        raise ConfigError("not valid JSON") from None
+    if not isinstance(given, dict):
+        raise ConfigError("not a JSON object")
+    for key, default in DEFAULTS.items():
+        if key in given and type(given[key]) is not type(default):
+            raise ConfigError(f"{key} must be a {type(default).__name__}")
+    cfg.update(given)
+    cfg["profiles"] = [p for p in cfg["profiles"] if isinstance(p, str) and p in cfg["profileSpaceGiB"]]
+    cfg["sprites"] = [s for s in cfg["sprites"] if isinstance(s, str) and permanent_name(cfg, s)]
+    return cfg
+
+
+def config_problems(cfg):
+    """What stops these settings from being served. Names the setting only, never its value."""
+    out = []
+
+    def need(ok, message):
+        if not ok:
+            out.append(message)
+
+    permanent, worker = cfg["permanentPrefix"], cfg["workerPrefix"]
+    need(PREFIX.fullmatch(permanent), "permanentPrefix must be a lowercase name prefix ending in -")
+    need(PREFIX.fullmatch(worker), "workerPrefix must be a lowercase name prefix ending in -")
+    # Overlapping prefixes would let a temporary worker pass as a permanent Sprite and be polled.
+    need(not (permanent and worker and (permanent.startswith(worker) or worker.startswith(permanent))),
+         "permanentPrefix and workerPrefix must not overlap")
+    need(all(isinstance(n, str) and n for n in cfg["reservedNames"]), "reservedNames must hold names")
+    need(cfg["hostPatterns"] and all(isinstance(p, str) and HOST_PATTERN.fullmatch(p) for p in cfg["hostPatterns"]),
+         "hostPatterns must list host names such as {name}-*.machines.example, ending in two literal labels")
+    space = cfg["profileSpaceGiB"]
+    need(space and all(PROFILE.fullmatch(p) and type(g) is int and g >= 0 for p, g in space.items()),
+         "profileSpaceGiB must map each runner profile to its checkout space in whole GiB")
+    need(cfg["defaultProfile"] in space, "defaultProfile must be in profileSpaceGiB")
+    need(cfg["profiles"], "profiles must allow at least one profile from profileSpaceGiB")
+    need(all(a and isinstance(m, str) and m and PRINTABLE.fullmatch(a + m) for a, m in cfg["deniedRunArguments"].items()),
+         "deniedRunArguments must map argument text to a message")
+    need(PRINTABLE.fullmatch(cfg["hostLabel"]) and 0 < len(cfg["hostLabel"]) <= 60, "hostLabel must be short printable text")
+    need(loopback_origin(cfg["t3Url"]), "t3Url must be this machine's own T3 server, such as http://127.0.0.1:3773")
+    for key in ("t3Login", "releaseSprite", "spritesDir", "registryDir", "leasesDir"):
+        need(cfg[key].startswith("/"), f"{key} must be an absolute path")
+    for key in ("remoteHome", "remoteRoot"):
+        need(REMOTE_PATH.fullmatch(cfg[key]) and ".." not in cfg[key].split("/"), f"{key} must be a plain absolute path")
+    need(cfg["pollSeconds"] >= 1, "pollSeconds must be at least 1")
+    return out
+
+
+def host_problems(cfg):
+    """Private files and programs this host must provide. Checks presence only."""
+    files = {
+        "spritesDir/sprite-api.mjs": Path(cfg["spritesDir"]) / "sprite-api.mjs",
+        "registryDir/registry.tsv": Path(cfg["registryDir"]) / "registry.tsv",
+    }
+    out = [f"{name} is missing" for name, path in files.items() if not path.is_file()]
+    if not os.access(cfg["releaseSprite"], os.X_OK):
+        out.append("releaseSprite is not executable")
+    try:
+        t3_token(cfg)
+    except ConfigError as e:
+        out.append(str(e))
+    return out
+
+
+def client_config(cfg):
+    """The client's settings, taken from the broker's so both sides agree. Nothing here is secret."""
+    return {
+        "v": VERSION,
+        "root": cfg["remoteRoot"],
+        **{k: cfg[k] for k in ("hostLabel", "workerPrefix", "reservedNames", "profileSpaceGiB",
+                               "defaultProfile", "deniedRunArguments")},
+    }
+
+
+class Sprite:
+    def __init__(self, name, host, env, project):
+        self.name, self.host, self.env, self.project = name, host, env, project
+
+    def __repr__(self):
+        return f"Sprite({self.name})"
+
+
+def allowed_sprites(cfg, registry_text, has_key):
+    """The configured permanent Sprites that the registry describes completely. Release workers,
+    reserved names and anything else outside permanentPrefix never qualify, whatever "sprites" says."""
+    rows = {}
+    for line in registry_text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 5:
+            rows.setdefault(parts[0], []).append(parts)
+    hosts = [r[1] for found in rows.values() for r in found]
+    worker_envs = {r[0][2] for n, r in rows.items() if not permanent_name(cfg, n)}
+    out = []
+    for name in cfg["sprites"]:
+        found = rows.get(name, [])
+        if len(found) != 1:
+            continue
+        _, host, env, project, label = found[0]
+        if (
+            label == name
+            and machine_host(cfg, name, host)
+            and hosts.count(host) == 1
+            and UUID.fullmatch(env)
+            and env not in worker_envs
+            and project
+            and has_key(name)
+        ):
+            out.append(Sprite(name, host, env, project))
+    return out
+
+
+def problem(request, now, cfg):
+    """Why a request is refused, or None. Checks the shape only; ownership is checked separately."""
+    if request.get("v") != VERSION:
+        return "Unsupported request version"
+    if not THREAD.fullmatch(str(request.get("thread", ""))):
+        return "Invalid thread"
+    action = request.get("action")
+    if action not in ACTIONS:
+        return "Unknown action"
+    created = parse_time(request.get("createdAt"))
+    if created is None:
+        return "Invalid createdAt"
+    if created > now + 120:
+        return "Request from the future"
+    if now - created > cfg["maxRequestAgeSeconds"]:
+        return "Request expired"
+    if action in ("acquire", "resize"):
+        if request.get("profile") not in cfg["profileSpaceGiB"]:
+            return "Unknown profile"
+        if request.get("profile") not in cfg["profiles"]:
+            return "Profile not allowed for Sprites"
+    if action in ("prepare", "run", "gate") and not SHA.fullmatch(str(request.get("sha", ""))):
+        return "SHA must be a full pushed commit"
+    if action == "gate" and not PR.fullmatch(str(request.get("pr", ""))):
+        return "Invalid PR"
+    if action == "run":
+        argv = request.get("argv")
+        if not isinstance(argv, list) or not 1 <= len(argv) <= MAX_ARGV:
+            return "Invalid command"
+        if any(not isinstance(a, str) or len(a) > MAX_ARG or not PRINTABLE.fullmatch(a) for a in argv):
+            return "Invalid command argument"
+        if len(json.dumps(argv)) > MAX_ARGV_BYTES:
+            return "Command too long"
+        for denied, message in cfg["deniedRunArguments"].items():
+            if any(denied in a for a in argv):
+                return message
+    if "link" in request and not isinstance(request["link"], bool):
+        return "Invalid link"
+    return None
+
+
+def release_args(request):
+    action = request["action"]
+    if action in ("acquire", "resize"):
+        return [action, request["profile"]]
+    if action == "prepare":
+        return ["prepare", request["sha"]]
+    if action == "run":
+        return ["run", request["sha"], "--", *request["argv"]]
+    if action == "gate":
+        return ["gate", request["pr"], request["sha"]]
+    return [action]
+
+
+def last_json(text):
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                return None
+            return value if isinstance(value, dict) else None
+    return None
+
+
+LINK_SCRIPT = """set -u
+export PATH="$HOME/.local/bin:$PATH"
+t3=$(command -v t3 || ls -d /.sprite/languages/node/nvm/versions/node/*/bin/t3 2>/dev/null | tail -1)
+f={root}/{pair}
+trap 'rm -f "$f"' EXIT
+"$t3" environment link --base-dir "$HOME/.t3" --from - --access full-access < "$f" >/dev/null 2>&1 || true
+"$t3" environment list --base-dir "$HOME/.t3" --json 2>/dev/null | grep -q '"environmentId": *"{env}"' && echo linked || echo missing
+"""
+
+UNLINK_SCRIPT = """set -u
+export PATH="$HOME/.local/bin:$PATH"
+t3=$(command -v t3 || ls -d /.sprite/languages/node/nvm/versions/node/*/bin/t3 2>/dev/null | tail -1)
+"$t3" environment unlink --base-dir "$HOME/.t3" {env} >/dev/null 2>&1 || true
+"$t3" environment list --base-dir "$HOME/.t3" --json 2>/dev/null | grep -q '"environmentId": *"{env}"' && echo still-linked || echo unlinked
+"""
+
+
+class Broker:
+    def __init__(self, cfg, deps, state=STATE, log=None):
+        self.cfg, self.deps, self.state = cfg, deps, state
+        self.lock = threading.RLock()
+        self.busy = set()
+        self.reserved = {}
+        self.seen = {}
+        self.pool = ThreadPoolExecutor(max_workers=max(1, int(cfg["maxConcurrent"])))
+        self.futures = []
+        self.log = log or (lambda event, **f: print(json.dumps({"at": iso(time.time()), "event": event, **f}), flush=True))
+        (state / "requests").mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    # --- durable state -----------------------------------------------------------------------
+
+    def record_path(self, rid):
+        return self.state / "requests" / (rid + ".json")
+
+    def load_record(self, rid):
+        try:
+            return json.loads(self.record_path(rid).read_text())
+        except FileNotFoundError:
+            return None
+
+    def save_record(self, record):
+        with self.lock:
+            write_json(self.record_path(record["id"]), record)
+            with open(self.state / "events.jsonl", "a") as f:
+                f.write(json.dumps({"at": iso(self.deps.now()), "id": record["id"], "sprite": record["sprite"],
+                                    "action": record["action"], "state": record.get("state")}) + "\n")
+
+    def owners(self):
+        try:
+            return json.loads((self.state / "owners.json").read_text())
+        except FileNotFoundError:
+            return {}
+
+    def save_owners(self, owners):
+        write_json(self.state / "owners.json", owners)
+
+    def update_owner(self, owner, fn):
+        with self.lock:
+            owners = self.owners()
+            value = fn(owners.get(owner))
+            if value is None:
+                owners.pop(owner, None)
+            else:
+                owners[owner] = value
+            self.save_owners(owners)
+            return value
+
+    # --- responses ---------------------------------------------------------------------------
+
+    def response(self, record, state, result=None, error=None):
+        owner = self.owners().get(record["owner"]) or {}
+        worker = None
+        if owner.get("worker"):
+            worker = {k: owner.get(k) for k in ("worker", "profile", "phase", "environmentId", "projectId", "linked")}
+        return {
+            "v": VERSION,
+            "id": record["id"],
+            "state": state,
+            "action": record["action"],
+            "thread": record["thread"],
+            "environmentId": record["env"],
+            "sprite": record["sprite"],
+            "at": iso(self.deps.now()),
+            "result": result,
+            "error": error,
+            "worker": worker,
+        }
+
+    def deliver(self, sprite, record):
+        try:
+            self.deps.put(sprite, f"inbox/{record['id']}.json", json.dumps(record["response"]))
+            record["delivered"] = record.get("delivered", 0) + 1
+            record["lastDelivery"] = self.deps.now()
+            return True
+        except Exception as e:  # noqa: BLE001 - delivery is retried; the record keeps the answer
+            record["deliveryError"] = type(e).__name__
+            self.log("deliver-failed", sprite=sprite.name, id=record["id"], error=type(e).__name__)
+            return False
+
+    def finish(self, sprite, record, state, result=None, error=None):
+        record["state"] = state
+        record["finalAt"] = self.deps.now()
+        record["response"] = self.response(record, state, result, error)
+        # An automatic release that could not run yet is retried later; only its success is news.
+        if not record.get("automatic") or state == "done":
+            self.deliver(sprite, record)
+        self.save_record(record)
+        self.log("request", sprite=sprite.name, id=record["id"], action=record["action"], state=state,
+                 **({"error": error} if error else {}))
+
+    # --- one poll ----------------------------------------------------------------------------
+
+    def tick(self, sprites, wait=False):
+        with self.lock:
+            horizon = self.deps.now() - 6 * 3600
+            self.seen = {rid: t for rid, t in self.seen.items() if t > horizon}
+        self.reconcile(sprites)
+        for sprite in sprites:
+            try:
+                raw = self.deps.fetch_outbox(sprite)
+            except Exception as e:  # noqa: BLE001 - an unreachable Sprite must not stop the others
+                self.log("fetch-failed", sprite=sprite.name, error=type(e).__name__)
+                continue
+            if raw is None:
+                continue
+            if len(raw) > MAX_OUTBOX:
+                self.log("outbox-too-large", sprite=sprite.name, bytes=len(raw))
+                continue
+            try:
+                data = json.loads(raw)
+                requests = data["requests"]
+                if data.get("v") != VERSION or not isinstance(requests, list) or len(requests) > MAX_PENDING:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                self.log("outbox-invalid", sprite=sprite.name)
+                continue
+            for request in requests:
+                if isinstance(request, dict):
+                    self.consider(sprite, request)
+        if wait:
+            self.drain()
+
+    def drain(self):
+        while True:
+            with self.lock:
+                pending = [f for f in self.futures if not f.done()]
+                self.futures = pending
+            if not pending:
+                return
+            for f in pending:
+                f.result()
+
+    def consider(self, sprite, request):
+        rid = request.get("id")
+        if not isinstance(rid, str) or not RID.fullmatch(rid):
+            return
+        now = self.deps.now()
+        thread = str(request.get("thread", ""))
+        record = self.load_record(rid)
+        if record:
+            if record["sprite"] != sprite.name:
+                self.refuse_replay(sprite, rid, thread)
+            elif record["digest"] != digest(request):
+                # Same Sprite, altered request: answering would overwrite the owner's own answer.
+                self.log("replay-ignored", sprite=sprite.name, id=rid)
+            elif record.get("state") in FINAL:
+                self.redeliver(sprite, record)
+            return
+        record = {
+            "id": rid,
+            "sprite": sprite.name,
+            "env": sprite.env,
+            "thread": thread,
+            "owner": owner_of(sprite.env, thread),
+            "digest": digest(request),
+            "action": request.get("action") if request.get("action") in ACTIONS else "unknown",
+            "request": {k: request.get(k) for k in ("action", "profile", "sha", "pr", "argv", "link", "createdAt")},
+            "firstSeen": now,
+        }
+        # Freshness counts from when this broker first saw the request, so a request queued behind
+        # its owner's long job does not expire while it waits.
+        with self.lock:
+            first_seen = self.seen.setdefault(rid, now)
+        why = problem(request, first_seen, self.cfg)
+        if why:
+            self.finish(sprite, record, "refused", error=why)
+            return
+        owner = record["owner"]
+        with self.lock:
+            if owner in self.busy:
+                return  # one request per owner at a time, in outbox order; this one waits
+        try:
+            running = self.deps.thread_running(sprite.env, thread)
+        except Exception as e:  # noqa: BLE001 - an unverified thread is never served
+            running = None
+            why = str(e) if isinstance(e, (ConfigError, T3Error)) else type(e).__name__
+            self.log("thread-check-failed", sprite=sprite.name, id=rid, error=why)
+        if running is not True:
+            created = parse_time(request["createdAt"])
+            if now - created >= self.cfg["maxRequestAgeSeconds"] * 0.5:
+                self.finish(sprite, record, "refused",
+                            error="Thread is not running on this Sprite" if running is False else "Thread could not be verified")
+            return
+        with self.lock:
+            if owner in self.busy:
+                return
+            why = self.over_budget(sprite, owner) if request["action"] == "acquire" else None
+            if not why:
+                if request["action"] == "acquire":
+                    self.reserved[owner] = sprite.env
+                self.busy.add(owner)
+                record["state"] = "accepted"
+                record["response"] = self.response(record, "accepted")
+                self.save_record(record)
+        if why:
+            self.finish(sprite, record, "refused", error=why)
+            return
+        self.deliver(sprite, record)
+        self.save_record(record)
+        future = self.pool.submit(self.process, sprite, record, request)
+        with self.lock:
+            self.futures.append(future)
+
+    def over_budget(self, sprite, owner):
+        owners = self.owners()
+        if owner in owners and self.deps.lease_exists(owner):
+            return None  # release-sprite returns the existing lease
+        per_env = sum(1 for key, o in owners.items()
+                      if key != owner and o.get("env") == sprite.env and not o.get("released"))
+        per_env += sum(1 for key, env in self.reserved.items() if env == sprite.env and key not in owners)
+        if per_env >= self.cfg["maxLeasesPerEnvironment"]:
+            return "Worker budget for this Sprite is in use"
+        total = self.deps.lease_count() + sum(1 for o in self.reserved if not self.deps.lease_exists(o))
+        if total >= self.cfg["maxLeasesTotal"]:
+            return f"{self.cfg['hostLabel']} worker budget is in use; try again later"
+        return None
+
+    def refuse_replay(self, sprite, rid, thread):
+        marker = self.state / "replays" / f"{sprite.name}-{rid}"
+        if marker.exists():
+            return
+        marker.parent.mkdir(mode=0o700, exist_ok=True)
+        marker.touch()
+        self.log("replay-refused", sprite=sprite.name, id=rid)
+        response = {"v": VERSION, "id": rid, "state": "refused", "action": None, "thread": thread,
+                    "environmentId": sprite.env, "sprite": sprite.name, "at": iso(self.deps.now()),
+                    "result": None, "error": "Request id already used by another owner", "worker": None}
+        try:
+            self.deps.put(sprite, f"inbox/{rid}.json", json.dumps(response))
+        except Exception:  # noqa: BLE001 - best effort; never touches the original record
+            pass
+
+    def redeliver(self, sprite, record):
+        if record.get("delivered", 0) >= MAX_REDELIVERIES and record.get("lastDelivery"):
+            return
+        if record.get("lastDelivery") and self.deps.now() - record["lastDelivery"] < REDELIVER_SECONDS:
+            return
+        self.deliver(sprite, record)
+        self.save_record(record)
+
+    # --- processing --------------------------------------------------------------------------
+
+    def process(self, sprite, record, request):
+        owner, action = record["owner"], request["action"]
+        try:
+            if action == "acquire":
+                self.update_owner(owner, lambda o: o or {
+                    "sprite": sprite.name, "env": sprite.env, "thread": record["thread"],
+                    "phase": "acquiring", "created": self.deps.now()})
+            rc, out, err = self.deps.release_sprite(owner, release_args(request), TIMEOUTS[action])
+            result = last_json(out)
+            done = rc == 0 or (action in JOB_ACTIONS and result is not None and "exit" in result)
+            if not done:
+                if action == "acquire" and not self.deps.lease_exists(owner):
+                    self.update_owner(owner, lambda o: None if (o or {}).get("phase") == "acquiring" else o)
+                self.finish(sprite, record, "failed", result=result, error=sanitize(err))
+                return
+            if action in ("acquire", "resize"):
+                self.after_acquire(sprite, owner, request, result or {})
+            elif action == "release" and (result or {}).get("verifiedAbsent"):
+                self.after_release(sprite, owner)
+            self.finish(sprite, record, "done", result=result)
+        except Exception as e:  # noqa: BLE001 - every request gets a final answer
+            self.finish(sprite, record, "failed", error=f"Broker error ({type(e).__name__})")
+        finally:
+            with self.lock:
+                self.busy.discard(owner)
+                self.reserved.pop(owner, None)
+
+    def after_acquire(self, sprite, owner, request, lease):
+        name, env = lease.get("name", ""), lease.get("environmentId", "")
+        previous = self.owners().get(owner) or {}
+        entry = {
+            "sprite": sprite.name, "env": sprite.env, "thread": owner.split(":", 2)[2],
+            "created": previous.get("created", self.deps.now()), "phase": lease.get("phase", "ready"),
+            "worker": name if worker_name(self.cfg, name) else None, "profile": lease.get("profile"),
+            "environmentId": env if UUID.fullmatch(env) else None, "projectId": lease.get("projectId"),
+            "linked": previous.get("linked", False) and previous.get("environmentId") == env,
+        }
+        if (request.get("link") and self.cfg["allowLink"] and not entry["linked"] and entry["worker"]
+                and entry["environmentId"] and machine_host(self.cfg, entry["worker"], lease.get("host", ""))):
+            entry["linked"] = self.link(sprite, entry["worker"], lease["host"], env)
+        self.update_owner(owner, lambda o: entry)
+
+    def link(self, sprite, worker, host, env):
+        try:
+            code = self.deps.pair_code(worker, host)
+            if not PAIRING.fullmatch(code or ""):
+                return False
+            pair = "pair-" + secrets.token_hex(8)
+            self.deps.put(sprite, pair, f"https://{host} {code}\n")
+            out = self.deps.run_remote(sprite, LINK_SCRIPT.format(root=self.cfg["remoteRoot"], pair=pair, env=env))
+            ok = out.strip().endswith("linked") and not out.strip().endswith("missing")
+            self.log("link", sprite=sprite.name, worker=worker, linked=ok)
+            return ok
+        except Exception as e:  # noqa: BLE001 - the lease is still usable through the broker
+            self.log("link-failed", sprite=sprite.name, worker=worker, error=type(e).__name__)
+            return False
+
+    def unlink(self, sprite, env):
+        try:
+            out = self.deps.run_remote(sprite, UNLINK_SCRIPT.format(env=env))
+            return out.strip().endswith("unlinked")
+        except Exception as e:  # noqa: BLE001 - retried by reconcile
+            self.log("unlink-failed", sprite=sprite.name, error=type(e).__name__)
+            return False
+
+    def after_release(self, sprite, owner):
+        entry = self.owners().get(owner) or {}
+        if entry.get("linked") and entry.get("environmentId") and not self.unlink(sprite, entry["environmentId"]):
+            # The worker is gone; reconcile retries the unlink and sends no "reaped" notice.
+            self.update_owner(owner, lambda o: {**(o or entry), "released": True, "phase": "absent"})
+            return
+        self.update_owner(owner, lambda o: None)
+
+    # --- reconcile ---------------------------------------------------------------------------
+
+    def reconcile(self, sprites):
+        by_name = {s.name: s for s in sprites}
+        for owner, entry in list(self.owners().items()):
+            with self.lock:
+                if owner in self.busy:
+                    continue
+            sprite = by_name.get(entry.get("sprite"))
+            if sprite is None:
+                continue
+            if not self.deps.lease_exists(owner):
+                if entry.get("phase") == "acquiring" and self.deps.now() - entry.get("created", 0) < TIMEOUTS["acquire"]:
+                    continue
+                self.reaped(sprite, owner, entry)
+            elif self.deps.now() - entry.get("created", self.deps.now()) > self.cfg["maxLeaseSeconds"]:
+                self.expire(sprite, owner, entry)
+
+    def reaped(self, sprite, owner, entry):
+        """The lease is gone (the reaper released an idle worker, or it was released elsewhere)."""
+        if entry.get("linked") and entry.get("environmentId") and not self.unlink(sprite, entry["environmentId"]):
+            return  # retried on the next poll; the entry stays as it is
+        if entry.get("worker") and not entry.get("released"):
+            rid = hashlib.sha256(f"{owner}|{entry['worker']}|reaped".encode()).hexdigest()[:32]
+            if not self.load_record(rid):
+                record = {"id": rid, "sprite": sprite.name, "env": sprite.env, "thread": entry.get("thread", ""),
+                          "owner": owner, "digest": "", "action": "release", "request": None,
+                          "firstSeen": self.deps.now()}
+                self.update_owner(owner, lambda o: {**(o or entry), "worker": None, "linked": False})
+                self.finish(sprite, record, "reaped", result={"name": entry["worker"], "phase": "absent"},
+                            error="Worker released after idling; acquire again if needed")
+        self.update_owner(owner, lambda o: None)
+
+    def expire(self, sprite, owner, entry):
+        rid = hashlib.sha256(f"{owner}|{entry.get('created')}|max-age|{int(self.deps.now() // 600)}".encode()).hexdigest()[:32]
+        if self.load_record(rid):
+            return
+        record = {"id": rid, "sprite": sprite.name, "env": sprite.env, "thread": entry.get("thread", ""),
+                  "owner": owner, "digest": "", "action": "release", "request": {"action": "release", "reason": "max-age"},
+                  "firstSeen": self.deps.now(), "state": "accepted", "automatic": True}
+        with self.lock:
+            if owner in self.busy:
+                return
+            self.busy.add(owner)
+        self.save_record(record)
+        self.log("max-age-release", sprite=sprite.name, worker=entry.get("worker"))
+        future = self.pool.submit(self.process, sprite, record, {"action": "release"})
+        with self.lock:
+            self.futures.append(future)
+
+    def recover(self):
+        """Requests a previous broker accepted but never finished: answer them, never re-run them."""
+        for path in (self.state / "requests").glob("*.json"):
+            try:
+                record = json.loads(path.read_text())
+            except ValueError:
+                continue
+            if record.get("state") == "accepted":
+                record["state"] = "failed"
+                record["finalAt"] = self.deps.now()
+                record["response"] = self.response(record, "failed", error=(
+                    "Broker restarted during this request; check worker status, or worker wait for a job"))
+                record["delivered"] = 0
+                record.pop("lastDelivery", None)
+                self.save_record(record)
+
+    def prune(self):
+        cutoff = self.deps.now() - KEEP_SECONDS
+        for path in (self.state / "requests").glob("*.json"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
+
+
+# --- live dependencies ---------------------------------------------------------------------------
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Requests carry a Sprite's hold key (header or path). A redirect would hand it to another
+    origin, so any 3xx fails the request instead of being followed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+# No proxies either: these requests go only to the registered Sprite hosts and this host's own T3
+# server, directly.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
+class T3Error(Exception):
+    """T3 gave no usable answer. The message never holds the token or a response body."""
+
+
+class T3Session:
+    """One MCP session with this machine's T3 server, over the endpoint any outside agent uses."""
+
+    PROTOCOL = "2025-06-18"
+
+    def __init__(self, cfg, seconds=60):
+        self.url = loopback_origin(cfg["t3Url"])
+        if self.url is None:
+            raise ConfigError("t3Url is not this machine's own T3 server")
+        self.url += "/mcp"
+        self.headers = {"Authorization": "Bearer " + t3_token(cfg), "Content-Type": "application/json",
+                        "Accept": "application/json, text/event-stream"}
+        self.deadline = time.monotonic() + seconds
+        self.last_id = 0
+
+    def __enter__(self):
+        try:
+            version = self.request("initialize", {"protocolVersion": self.PROTOCOL, "capabilities": {},
+                                                  "clientInfo": {"name": "worker-broker", "version": str(VERSION)}})
+            if version.get("protocolVersion") != self.PROTOCOL:
+                raise T3Error("T3 speaks another MCP version")
+            self.headers["Mcp-Protocol-Version"] = self.PROTOCOL
+            self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        if "Mcp-Session-Id" in self.headers:
+            try:
+                OPENER.open(urllib.request.Request(self.url, headers=self.headers, method="DELETE"), timeout=5).close()
+            except (OSError, http.client.HTTPException):
+                pass  # T3 drops an idle session by itself
+
+    def send(self, message):
+        """Posts one message and returns the messages T3 answered with."""
+        req = urllib.request.Request(self.url, json.dumps(message).encode(), self.headers)
+        body = b""
+        try:
+            with OPENER.open(req, timeout=self.left()) as res:
+                session = res.headers.get("Mcp-Session-Id")
+                if session:
+                    self.headers["Mcp-Session-Id"] = session
+                stream = "text/event-stream" in res.headers.get("Content-Type", "")
+                while chunk := res.read1(65536):
+                    body += chunk
+                    if len(body) > MAX_T3_ANSWER:
+                        raise T3Error("T3 answer is too large")
+                    self.left()
+        except urllib.error.HTTPError as e:
+            e.close()
+            raise T3Error("T3 refused the login; renew it" if e.code == 401 else f"T3 answered HTTP {e.code}") from None
+        except (OSError, http.client.HTTPException) as e:
+            raise T3Error(f"T3 could not be reached ({type(e).__name__})") from None
+        try:
+            text = body.decode()
+            if stream:
+                events = re.split(r"\r?\n\r?\n", text)
+                texts = ["\n".join(line[5:].strip() for line in event.splitlines() if line.startswith("data:"))
+                         for event in events]
+            else:
+                texts = [text]
+            return [json.loads(t) for t in texts if t.strip()]
+        except ValueError:
+            raise T3Error("T3 answer is not valid JSON") from None
+
+    def left(self):
+        seconds = self.deadline - time.monotonic()
+        if seconds <= 0:
+            raise T3Error("T3 took too long")
+        return min(seconds, 30)
+
+    def request(self, method, params):
+        self.last_id += 1
+        answers = self.send({"jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params})
+        for answer in answers:
+            if isinstance(answer, dict) and answer.get("id") == self.last_id:
+                if isinstance(answer.get("result"), dict):
+                    return answer["result"]
+                break
+        raise T3Error(f"T3 did not answer {method}")
+
+    def call(self, tool, args):
+        result = self.request("tools/call", {"name": tool, "arguments": args})
+        value = result.get("structuredContent")
+        if result.get("isError") or not isinstance(value, dict):
+            raise T3Error(f"{tool} failed")
+        return value
+
+
+def thread_running(cfg, env, thread):
+    """Whether T3 lists this thread as active in that environment now. Raises when T3 gives no clear
+    answer. Reads thread lists only: reading a thread could mark a delegate's result delivered."""
+    with T3Session(cfg) as t3:
+        # The environment names itself, so a T3 that ignores environmentId and answers about its own
+        # threads is not mistaken for the linked one.
+        if t3.call("t3_environment_read", {"environmentId": env}).get("environmentId") != env:
+            raise T3Error("T3 answered for another environment")
+        cursor = 0
+        for _ in range(MAX_THREAD_PAGES):
+            page = t3.call("t3_thread_list", {"environmentId": env, "allProjects": True, "includeSubagents": True,
+                                              "limit": 100, "statuses": list(ACTIVE), "cursor": cursor})
+            threads, following = page.get("threads"), page.get("nextCursor")
+            if not isinstance(threads, list) or not all(isinstance(t, dict) for t in threads):
+                raise T3Error("t3_thread_list has another shape than expected")
+            if any(t.get("threadId") == thread and t.get("status") in ACTIVE for t in threads):
+                return True
+            if following is None:
+                return False
+            if type(following) is not int or following <= cursor:
+                raise T3Error("t3_thread_list has another shape than expected")
+            cursor = following
+    raise T3Error("Too many active threads to check")
+
+
+class Live:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.sprites_dir = Path(cfg["spritesDir"])
+        self.registry_dir = Path(cfg["registryDir"])
+        self.leases = Path(cfg["leasesDir"])
+        self.tmp = STATE / "tmp"
+        self.tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    @staticmethod
+    def now():
+        return time.time()
+
+    def key(self, name):
+        return (self.registry_dir / f"{name}.hold").read_text().strip()
+
+    def fetch_outbox(self, sprite):
+        query = urllib.parse.urlencode({"root": self.cfg["remoteRoot"], "path": "outbox.json", "max": MAX_OUTBOX})
+        req = urllib.request.Request(f"https://{sprite.host}/__file?{query}",
+                                     headers={"Authorization": "Bearer " + self.key(sprite.name)})
+        try:
+            with OPENER.open(req, timeout=20) as res:
+                return res.read(MAX_OUTBOX + 1)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):  # no outbox yet (the front proxy refuses a missing folder)
+                return None
+            raise
+
+    def api(self, sprite_name, *args, timeout=150):
+        api_cfg = (self.registry_dir / f"{sprite_name}.api").read_text().strip()
+        # The broker only runs and copies files (no approvals). "!" never starts a Sprite name, so
+        # nothing here can auto-approve a create, fork or delete; an empty prefix would approve all.
+        env = dict(os.environ, SPRITES_API_CONFIG=api_cfg, SPRITE_AUTO_APPROVE="!none")
+        out = subprocess.run(["node", str(self.sprites_dir / "sprite-api.mjs"), *args], env=env,
+                             capture_output=True, text=True, timeout=timeout)
+        if out.returncode:
+            raise RuntimeError(f"sprite-api {args[0]} exited {out.returncode}")
+        return out.stdout
+
+    def put(self, sprite, rel, text):
+        if not re.fullmatch(r"inbox/[0-9a-f]{32}\.json|pair-[0-9a-f]{16}", rel):
+            raise ValueError("unexpected remote path")
+        fd, local = tempfile.mkstemp(dir=self.tmp)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            self.api(sprite.name, "put", sprite.name, f"{self.cfg['remoteRoot']}/{rel}", local, "600")
+        finally:
+            os.unlink(local)
+
+    def run_remote(self, sprite, script):
+        return self.api(sprite.name, "run", sprite.name, script, "100")
+
+    def pair_code(self, worker, host):
+        if not (worker_name(self.cfg, worker) and machine_host(self.cfg, worker, host)):
+            raise ValueError("unexpected worker host")
+        req = urllib.request.Request(f"https://{host}/__pair/{self.key(worker)}")
+        with OPENER.open(req, timeout=60) as res:
+            return res.read(512).decode().strip()
+
+    def thread_running(self, env, thread):
+        return thread_running(self.cfg, env, thread)
+
+    def release_sprite(self, owner, args, timeout):
+        env = dict(os.environ, T3CODE_THREAD_ID=owner)
+        child = subprocess.Popen([self.cfg["releaseSprite"], *args], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            out, err = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # release-sprite stops its own provisioning children on SIGTERM.
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                out, err = child.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                out, err = child.communicate()
+            return 124, out or "", "Timed out; check worker status before retrying"
+        return child.returncode, out, err
+
+    def lease_exists(self, owner):
+        return (self.leases / lease_file(owner)).exists()
+
+    def lease_count(self):
+        return len(list(self.leases.glob("*.json")))
+
+
+def live_sprites(cfg):
+    registry_dir = Path(cfg["registryDir"])
+    try:
+        registry = (registry_dir / "registry.tsv").read_text()
+    except FileNotFoundError:
+        return []
+
+    def has_key(name):
+        return all((registry_dir / f"{name}.{ext}").is_file() and (registry_dir / f"{name}.{ext}").stat().st_size
+                   for ext in ("hold", "api"))
+
+    return allowed_sprites(cfg, registry, has_key)
+
+
+def single_instance():
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = open(STATE / "broker.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Another worker-broker is running")
+    return lock
+
+
+def servable_config():
+    cfg = load_config()
+    problems = config_problems(cfg) if cfg["enabled"] else []
+    if problems:
+        raise ConfigError("; ".join(problems))
+    return cfg
+
+
+def main():
+    try:
+        return run()
+    except ConfigError as e:
+        sys.exit(f"{CONFIG}: {e}")
+
+
+def run():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=("serve", "tick", "status", "check"))
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.action == "check":
+        cfg = load_config()
+        problems = config_problems(cfg) + host_problems(cfg)
+        print(json.dumps({"enabled": cfg["enabled"], "problems": problems}))
+        return 1 if cfg["enabled"] and problems else 0
+    if args.action == "status":
+        cfg = load_config()
+        broker_state = {"enabled": cfg["enabled"], "sprites": [s.name for s in live_sprites(cfg)],
+                        "problems": config_problems(cfg)}
+        try:
+            broker_state["owners"] = json.loads((STATE / "owners.json").read_text())
+        except FileNotFoundError:
+            broker_state["owners"] = {}
+        print(json.dumps(broker_state))
+        return 0
+    cfg = servable_config()
+    if not cfg["enabled"]:
+        print(json.dumps({"event": "disabled"}))
+        if args.action == "serve":
+            while not load_config()["enabled"]:
+                time.sleep(60)
+            return 0  # the keeper starts it again with the new settings
+        return 0
+    held = single_instance()  # noqa: F841 - held for the life of the process
+    broker = Broker(cfg, Live(cfg))
+    broker.recover()
+    if args.action == "tick":
+        broker.tick(live_sprites(cfg), wait=True)
+        return 0
+    last_prune = 0
+    while True:
+        cfg_now = servable_config()
+        if not cfg_now["enabled"]:
+            broker.drain()
+            return 0
+        broker.cfg = cfg_now
+        broker.tick(live_sprites(cfg_now))
+        if time.time() - last_prune > 3600:
+            broker.prune()
+            last_prune = time.time()
+        time.sleep(cfg["pollSeconds"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

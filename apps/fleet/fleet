@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Match a private list of sandbox owners to verified, linked T3 projects."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+CONFIG = HOME / ".config/sprites"
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def unique(rows, keys):
+    for key in keys:
+        values = [row[key] for row in rows if key in row]
+        require(len(values) == len(set(values)), f"Duplicate {key}")
+
+
+def assignments(path):
+    rows = json.loads(path.read_text())
+    require(isinstance(rows, list) and rows, "Expected a list of people")
+    for row in rows:
+        require(isinstance(row, dict) and set(row) <= {"owner", "sandbox", "slackUserId", "environmentId"},
+                "Unknown owner setting")
+        for key in ("owner", "sandbox"):
+            value = row.get(key)
+            require(isinstance(value, str) and re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", value),
+                    f"Invalid {key}")
+        require(not row["sandbox"].startswith("v2-release-"), "Temporary worker in people file")
+        if "slackUserId" in row:
+            require(re.fullmatch(r"[UW][A-Z0-9]+", row["slackUserId"]), "Invalid slackUserId")
+        if "environmentId" in row:
+            require(re.fullmatch(r"[a-zA-Z0-9._:-]+", row["environmentId"]), "Invalid environmentId")
+    unique(rows, ("owner", "sandbox", "slackUserId", "environmentId"))
+    return rows
+
+
+def registry():
+    path = CONFIG / "registry.tsv"
+    rows = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            parts = line.split("\t")
+            require(len(parts) == 5 and all(parts), "Invalid registry row")
+            rows.append(dict(zip(("sandbox", "host", "environmentId", "projectId", "owner"), parts)))
+    unique(rows, ("sandbox", "host", "environmentId"))
+    return {r["sandbox"]: r for r in rows}
+
+
+def resolve(people, registered):
+    for row in people:
+        name = row["sandbox"]
+        actual = registered.get(name)
+        if not actual:
+            require("environmentId" not in row, f"{name}: pinned environment unavailable")
+            yield {**row, "state": "missing"}
+            continue
+        require(row["owner"] == actual["owner"], f"{name}: registered to a different label")
+        require(row.get("environmentId", actual["environmentId"]) == actual["environmentId"],
+                f"{name}: linked environment changed")
+        yield {**row, "environmentId": actual["environmentId"],
+               "projectId": actual["projectId"], "state": "registered"}
+
+
+def check(people, rows, run):
+    for row in rows:
+        require(row["state"] == "registered", f"{row['sandbox']}: provision first")
+        run(["bash", HERE / "sprites/sprite-check", row["sandbox"]], check=True, stdout=sys.stderr)
+    # Verification can span multiple machines. Never return an obsolete binding.
+    require(rows == list(resolve(people, registry())), "Registry changed during verification")
+
+
+def main(run=subprocess.run):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--people", type=Path, default=CONFIG / "people.json")
+    cli.add_argument("action", choices=("plan", "provision", "check", "routes"))
+    cli.add_argument("owner", nargs="?", help="one owner for provision, optional for plan and check")
+    args = cli.parse_args()
+    people = assignments(args.people)
+    if args.owner:
+        require(args.action != "routes", "A partial route map could omit other users")
+        people = [row for row in people if row["owner"] == args.owner]
+        require(people, "Unknown owner")
+    rows = list(resolve(people, registry()))
+    if args.action == "plan":
+        print(json.dumps(rows, indent=2))
+        return
+    api = ["node", HERE / "sprites/sprite-api.mjs"]
+    settings = json.loads(run([*api, "config", "json"], check=True, capture_output=True).stdout)
+    require(all(row["sandbox"] != settings["template"] for row in rows),
+            "The template cannot be assigned to a person")
+    if args.action == "provision":
+        require(args.owner, "Select one owner to provision")
+        row = rows[0]
+        if row["state"] == "missing":
+            name = row["sandbox"]
+            # Use the same backend selection as sprite-new. Never refresh or take over an
+            # unregistered sandbox on a retry. Recover interrupted setups explicitly.
+            probe = 'source "$1"; use_backend "$2" new; sprite_json "$2"'
+            found = run(["bash", "-eu", "-c", probe, "fleet", HERE / "sprites/sprite-lib.sh", name],
+                        capture_output=True, check=True)
+            require(json.loads(found.stdout) is None, f"{name}: already exists outside the registry")
+            run(["bash", HERE / "sprites/sprite-new", name, row["owner"], "--create-only"], check=True, stdout=sys.stderr)
+            rows = list(resolve(people, registry()))
+    check(people, rows, run)
+    if args.action == "routes":
+        require(all("slackUserId" in row and "environmentId" in person
+                    for row, person in zip(rows, people)), "Pin every environmentId and slackUserId first")
+        print(json.dumps({"dmMachines": [
+            dict(userId=row["slackUserId"], environmentId=row["environmentId"], projectId=row["projectId"])
+            for row in rows
+        ]}, indent=2))
+    else:
+        print(json.dumps(rows, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"fleet: {exc}")

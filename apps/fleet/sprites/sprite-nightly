@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# On the main machine, outside the servers being updated. A busy host retries on the next pass.
+# sprite-nightly --all | NAME | --provision NAME | --checkpoint
+set -euo pipefail
+. "$(dirname "$0")/sprite-lib.sh"
+latest() {
+  local version
+  version=$(timeout 60 npm view t3@nightly version --prefer-online --silent)
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]] || die "invalid t3@nightly"
+  echo "$version"
+}
+# Snapshot only the template. The last known checkpoint stays usable through API errors.
+checkpoint() {
+  can checkpoint || { log "this platform has no checkpoints; $GOLDEN was only updated"; return 0; }
+  local id snapshot tmp
+  id="golden-$(date -u +%Y%m%d-%H%M%S)"
+  api checkpoint "$GOLDEN" "$id" >/dev/null
+  listed() { api checkpoints "$GOLDEN" | jq -e --arg id "$id" 'any(.[]; .id==$id)' >/dev/null; }
+  retry listed || die "cannot verify $id"
+  snapshot="$SPRITES_CFG/$GOLDEN.checkpoint"
+  tmp=$(mktemp "$snapshot.XXXXXX")
+  printf '%s\n' "$id" > "$tmp"
+  mv "$tmp" "$snapshot"
+  printf '%s %s\n' "$id" "$want" > "$SPRITES_CFG/$GOLDEN.nightly"
+  log "$GOLDEN published $id ($want)"
+}
+idle() {
+  [[ -z "$registered" ]] && return 0
+  [[ "$(timeout 45 node "$SPRITES_HERE/sprite-project.ts" "$identity" --idle)" == idle ]] ||
+    { log "$name deferred (busy or link unavailable)"; exit 75; }
+}
+remote() {
+  SPRITE_RUN_SECONDS=230 api script "$name" "$SPRITES_HERE/sprite-t3.sh" "$1" "$name" "$want" "$identity"
+}
+ready() {
+  remote verify >/dev/null 2>&1 &&
+    { [[ "$mode" == --provision ]] || curl -fsS -o /dev/null -m 12 "https://$host/health"; } &&
+    { [[ -z "$registered" ]] || [[ "$(project_of "$identity")" == "$project" ]]; }
+}
+update() {
+  local name=$1 want=$2 mode=$3 registered host identity project result
+  [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid Sprite"
+  if [[ "$mode" != --provision ]]; then
+    exec 7>"$SPRITES_CFG/$name.maintenance.lock"
+    flock -n 7 || exit 75
+    ! is_lease "$name" || die "leased workers update at provisioning only"
+  fi
+  use_backend "$name"
+  registered=$(awk -F '\t' -v n="$name" '$1==n {print $0}' "$SPRITES_REGISTRY" 2>/dev/null || true)
+  if [[ -n "$registered" ]]; then
+    IFS=$'\t' read -r _ host identity project _ <<< "$registered"
+  else
+    [[ "$mode" == --provision ]] || die "unregistered Sprite $name"
+    host=$(<"$SPRITES_CFG/$name.host")
+    identity=$(on "$name" 'cat ~/.t3/userdata/environment-id')
+  fi
+  [[ "$identity" =~ ^[a-f0-9-]{36}$ && "$host" =~ ^[a-zA-Z0-9.-]+$ && "$host" == *"$FLEET_HOST_SUFFIX" ]] || die "invalid registry record for $name"
+  if [[ "$mode" == --all && "$name" == "$GOLDEN" && -s "$SPRITES_CFG/$name.nightly" &&
+        "$(cat "$SPRITES_CFG/$name.nightly")" == "$(cat "$SPRITES_CFG/$name.checkpoint") $want" ]]; then
+    return 0 # Don't keep the template awake.
+  fi
+  if [[ "$mode" == --provision && -n "$registered" ]]; then
+    idle
+  fi
+  result=$(remote stage)
+  if [[ "${result##*$'\n'}" == staged ]]; then
+    idle
+    log "$name activating $want"
+    remote apply
+    # Database migrations can outlive the service command. Never restart on a slow response.
+    RETRIES=9 retry ready || die "$name did not become ready"
+  elif [[ "${result##*$'\n'}" != current ]]; then
+    die "unrecognized stage result for $name"
+  elif [[ "$mode" == --provision ]]; then
+    return 0
+  else
+    ready || die "$name failed runtime or link check"
+  fi
+  log "$name verified $want"
+  if [[ "$name" == "$GOLDEN" && ( "$mode" == --checkpoint || "$mode" == --all ) ]]; then
+    idle
+    checkpoint
+  fi
+}
+case "${1:-}" in
+  --all)
+    want=$(latest)
+    # Use the template as a canary before rolling a new build through the fleet.
+    "$0" --sweep-one "$GOLDEN" "$want"
+    rc=0
+    while IFS=$'\t' read -r name _; do
+      [[ -n "$name" && "$name" != "$GOLDEN" ]] && ! is_lease "$name" || continue
+      # Separate shells keep backend selection, locks and errexit isolated.
+      "$0" --sweep-one "$name" "$want" || { status=$?; log "$name deferred or failed ($status)"; rc=1; }
+    done < "$SPRITES_REGISTRY"
+    exit "$rc" ;;
+  --sweep-one) update "$2" "$3" --all ;;
+  --provision) update "$2" "$(latest)" --provision ;;
+  --checkpoint) update "$GOLDEN" "$(latest)" --checkpoint ;;
+  *) update "${1:?name or --all}" "$(latest)" manual ;;
+esac

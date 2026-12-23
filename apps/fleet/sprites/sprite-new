@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# On the main machine: take a Sprite from nothing to a linked T3 sandbox, verified.
+#   sprite-new <name> "<label>" [--refresh]
+#
+# Fast path: when the template Sprite has a checkpoint (~/.config/sprites/<template>.checkpoint,
+# written by sprite-golden-refresh) and the platform can fork, the new Sprite is forked from it and
+# given its own identity (sprite-reidentify.sh). Otherwise the full install runs: sprite-base.sh,
+# then the setup bundle from this machine (send-bundle.sh) and sprite-install.sh inside the Sprite.
+#
+# Then, either way: rules and credential hooks, a full-access link from this machine, the T3
+# project, a registry row and the full verification. Safe to run again on a half-made Sprite: each
+# step checks first.
+#
+# --refresh sends the setup bundle again and pulls the project. It restarts T3 inside the Sprite,
+# which ends running chats there: use it on an idle Sprite.
+#
+# Status 3 from a call means a person has to approve it first; see README.md, "Approvals".
+set -euo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/sprite-lib.sh"
+trap 'log "FAILED at line $LINENO: $BASH_COMMAND"' ERR
+name="${1:?usage: sprite-new <name> \"<label>\" [--refresh]}"; label="${2:?label}"; refresh="${3:-}"
+case "$name" in *[!a-z0-9-]*|-*|*--*) die "name: lowercase letters, digits and single dashes" ;; esac
+case "$label" in *[!A-Za-z0-9._-]*|"") die "label: letters, digits, '.', '_' and '-'" ;; esac
+if ! is_lease "$name"; then
+  exec 7>"$SPRITES_CFG/$name.maintenance.lock"
+  flock -n 7 || die "$name maintenance in progress"
+fi
+use_backend "$name" new
+t0=$(date +%s)
+path=existing
+
+# 1. The Sprite itself.
+json="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
+# A Sprite being deleted still reads back for a while; wait until its name is free.
+for _ in $(seq 1 40); do
+  [ "$(jq -r '.status // ""' <<< "$json")" = deleting ] || break
+  log "$name is being deleted; waiting"; sleep 5; json="$(retry sprite_json "$name")"
+done
+# The controller may create a machine, never adopt one found after its initial probe.
+if [ "$refresh" = --create-only ]; then
+  [ "$name" != "$GOLDEN" ] && [ "$json" = null ] || die "reserved or existing sandbox"
+  refresh=""
+fi
+if is_lease "$name"; then
+  # The lease owner forks and pins the provider ID before this helper runs.
+  [[ "$name" =~ ^v2-release-[0-9a-f]{16}$ && "$name" == "$label" && -z "$refresh" ]] || die "Use release-sprite"
+  [[ -n "${SPRITE_EXPECT_ID:-}" && "$(jq -r '.id' <<< "$json")" == "$SPRITE_EXPECT_ID" ]] || die "Unexpected lease identity"
+  [[ "${SPRITE_CPUS:-}" =~ ^[1-9][0-9]?$ && "${SPRITE_RAM_GB:-}" =~ ^[1-9][0-9]?$ ]] || die "Lease capacity required"
+elif [ "$json" = null ]; then
+  checkpoint="$(cat "$SPRITES_CFG/$GOLDEN.checkpoint" 2>/dev/null || true)"
+  if [ -n "$checkpoint" ] && [ "$name" != "$GOLDEN" ] && [ -z "${SPRITE_NO_FORK:-}" ] && can fork; then
+    log "forking $GOLDEN checkpoint $checkpoint into $name"
+    retry api fork "$GOLDEN" "$checkpoint" "$name" >/dev/null || die "fork failed"
+    path=fork
+  else
+    log "creating $name"
+    retry api create "$name" "$label" >/dev/null || die "create failed"
+    path=full
+  fi
+fi
+# Check before any existing host can cold restart or change its service settings.
+if [ "$path" = existing ] && ! is_lease "$name"; then
+  registered_env=$(awk -F '\t' -v n="$name" '$1==n {print $3}' "$SPRITES_REGISTRY" 2>/dev/null || true)
+  if [[ -n "$registered_env" ]]; then
+    [[ "$(timeout 45 node "$SPRITES_HERE/sprite-project.ts" "$registered_env" --idle)" == idle ]] ||
+      die "$name busy or unreachable"
+  fi
+fi
+# Its own label and the standard size, always on (a fork copies the template's). A new size needs a
+# cold restart.
+if can configure; then
+  # Read the state instead of the path, so a run after an interruption still sets it.
+  if [ "$name" != "$GOLDEN" ] && [ "$(sprite_value "$name" label)" != "$label" ]; then
+    api configure "$name" "{\"label\":\"$label\"}" || die "cannot set the Sprite label"
+  fi
+  cpus="${SPRITE_CPUS:-$FLEET_CPUS}"; ram="${SPRITE_RAM_GB:-$FLEET_RAM_GIB}"
+  # The template stays idle: it keeps its own size and sleeps, so it costs storage only.
+  if [ "$name" = "$GOLDEN" ]; then :
+  elif [ "$(sprite_value "$name" alwaysOn)" != true ] || [ "$(sprite_value "$name" cpus)" != "$cpus" ] || [ "$(sprite_value "$name" ramGiB)" != "$ram" ]; then
+    log "setting $cpus CPUs, $ram GB, always on (cold restart)"
+    api configure "$name" "{\"cpus\":$cpus,\"ramGiB\":$ram,\"alwaysOn\":true}"
+  fi
+fi
+host="$(retry sprite_host "$name")"; [ -n "$host" ] || die "no URL for $name"
+[[ "$host" =~ ^[a-zA-Z0-9.-]+$ && "$host" == "$name"[-.]* && "$host" == *"$FLEET_HOST_SUFFIX" ]] || die "unexpected host $host; check hostSuffix"
+printf '%s\n' "$host" > "$SPRITES_CFG/$name.host"
+log "$name is https://$host ($path)"
+
+# 2. Awake, and what is already there.
+retry on "$name" 'echo awake' >/dev/null || die "$name does not answer exec"
+state="$(on "$name" 'echo "name=$(cat ~/.sprite-name 2>/dev/null)"; test -x ~/t3-serve.sh && test -f ~/t3-front.mjs && echo base=yes; echo "baselog=$(tail -1 ~/base.log 2>/dev/null)"; echo "install=$(tail -1 ~/install.log 2>/dev/null)"')"
+had_name="$(printf '%s\n' "$state" | sed -n 's/^name=//p')"
+has_base="$(printf '%s\n' "$state" | grep -c '^base=yes' || true)"
+install_last="$(printf '%s\n' "$state" | sed -n 's/^install=//p')"
+base_last="$(printf '%s\n' "$state" | sed -n 's/^baselog=//p')"
+
+# The guest scripts below read these settings.
+retry push_guest "$name" || die "cannot send the guest settings"
+
+# 3. Base (T3, front proxy, install service) or, on a fork, a new identity.
+if [ "$path" != existing ] || [ "$has_base" = 0 ] || { [ -n "$had_name" ] && [ "$had_name" != "$name" ]; }; then
+  retry api script "$name" "$SPRITES_HERE/sprite-node.sh" || die "Node pin failed"
+fi
+# A lease is a fork of the template. Only a platform that cannot fork installs one from nothing.
+if is_lease "$name" && [ -z "${SPRITE_LEASE_INSTALL:-}" ]; then
+  [[ "$has_base" == 1 && ( "$had_name" == "$GOLDEN" || "$had_name" == "$name" ) ]] || die "Not an installed fork"
+fi
+if [ "$has_base" = 0 ] || { [ -n "$base_last" ] && [ "$base_last" != "base exit 0" ]; }; then
+ if [ -n "$base_last" ] && [ "${base_last#base exit}" = "$base_last" ]; then
+  log "base install already running; waiting for it"
+ else
+  log "base install (T3 server, front proxy)"
+  retry api put "$name" t3-front.mjs "$SPRITES_HERE/t3-front.mjs" 644 || die "copy t3-front.mjs"
+  retry api put "$name" sprite-base.sh "$SPRITES_HERE/sprite-base.sh" 755 || die "copy sprite-base.sh"
+  # As a service: work an exec starts is ended about a minute after the exec returns.
+  on "$name" "cat > ~/run-base.sh <<'SH'
+#!/bin/bash
+PUBLIC_HOST='$host' LABEL='$label' bash \$HOME/sprite-base.sh > \$HOME/base.log 2>&1; echo \"base exit \$?\" >> \$HOME/base.log
+exec sleep infinity
+SH
+chmod 700 ~/run-base.sh; rm -f ~/base.log
+timeout 20 sprite-env services delete base >/dev/null 2>&1; timeout 20 sprite-env services create base --cmd \$HOME/run-base.sh --dir \$HOME --env HOME=\$HOME >/dev/null 2>&1; echo started" >/dev/null
+ fi
+  for _ in $(seq 1 60); do
+    last="$(on "$name" 'tail -1 ~/base.log 2>/dev/null' | tail -1 || true)"
+    case "$last" in "base exit 0") break ;; "base exit"*) die "sprite-base.sh: $last (see ~/base.log there)" ;; esac
+    sleep 10
+  done
+  [ "$last" = "base exit 0" ] || die "sprite-base.sh did not finish in 10 minutes"
+  on "$name" "timeout 20 sprite-env services delete base >/dev/null 2>&1; printf '%s\n' '$name' > ~/.sprite-name" >/dev/null
+elif [ -n "$had_name" ] && [ "$had_name" != "$name" ]; then
+  log "fork of $had_name: new T3 identity, hold key, label and public host"
+  SPRITE_RUN_SECONDS=110 api script "$name" "$SPRITES_HERE/sprite-reidentify.sh" "$name" "$host" "$label" | tail -1 >&2 || die "reidentify failed"
+  install_last="exit 0"
+elif [ -z "$had_name" ]; then
+  on "$name" "printf '%s\n' '$name' > ~/.sprite-name" >/dev/null
+fi
+# Even a resumed or historic fork must run the current nightly before handoff.
+"$SPRITES_HERE/sprite-nightly" --provision "$name"
+# A label change on an existing Sprite.
+on "$name" "[ \"\$(cat ~/.t3-label 2>/dev/null)\" = '$label' ] || { printf '%s\n' '$label' > ~/.t3-label; echo changed; }" | grep -q changed \
+  && { log "label changed; restarting T3"; restart_guest_t3 "$name"; }
+# The Sprite has its own identity now, so its address may open. A lease opens later, once checked.
+if { ! is_lease "$name" || [ -n "${SPRITE_LEASE_INSTALL:-}" ]; } &&
+   [ "$(sprite_value "$name" public)" != true ] && can expose; then
+  api expose "$name" || die "cannot open the public URL"
+fi
+retry save_hold_key "$name" || die "cannot read the hold key"
+
+# 4. The setup bundle and install, unless done (or --refresh).
+if [ "$install_last" != "exit 0" ] || [ "$refresh" = "--refresh" ]; then
+  ! is_lease "$name" || [ -n "${SPRITE_LEASE_INSTALL:-}" ] || die "release worker needs an installed template"
+  log "install (bundle from this machine, project, tools)"
+  on "$name" 'cd ~; [ -f install.log ] && mv install.log install.log.$(date +%s); rm -f .install-tries; rm -rf .drop
+(umask 077; openssl rand -hex 24 > .oneshot-nonce)
+if timeout 20 sprite-env services list | grep -q "\"install\""; then timeout 30 sprite-env services restart install >/dev/null 2>&1 || timeout 30 sprite-env services start install >/dev/null 2>&1
+else timeout 20 sprite-env services create install --cmd $HOME/run-install.sh --dir $HOME --env HOME=$HOME >/dev/null 2>&1; fi; echo ok' >/dev/null
+  nonce="$(on "$name" 'cat ~/.oneshot-nonce' | tr -dc 'a-f0-9')"
+  [ ${#nonce} -ge 32 ] || die "no drop nonce"
+  holder="$(hold_start "$name" "$host" 5)"
+  sent=""
+  for _ in 1 2 3 4; do
+    if bash "$SPRITES_HERE/send-bundle.sh" "https://$host/__oneshot/$nonce" >/dev/null 2>&1; then sent=yes; break; fi
+    sleep 15
+  done
+  [ -n "$holder" ] && kill "$holder" 2>/dev/null
+  unset nonce
+  [ -n "$sent" ] || die "bundle upload failed four times"
+  result="$(wait_install "$name" "$host" 50)"
+  [ "$result" = "exit 0" ] || die "install ended with '$result'; run sprite-new again to retry (it resumes)"
+fi
+# Every time: a fork may carry old rules even when its checkpoint installed cleanly.
+retry bash "$SPRITES_HERE/sprite-rules" "$name" || die "rules update failed"
+
+# 5. Its own credential. Runs every time: the bundle and a fork both bring a shared one.
+retry own_credential "$name" "$label" || die "credential"
+if is_lease "$name"; then
+  # Size the memory guard for this lease. A small fork must not inherit 32 GB thresholds.
+  api put "$name" .local/bin/sprite-memguard "$SPRITES_HERE/sprite-memguard.sh" 755 >/dev/null
+  on "$name" "printf '%s\n' '$SPRITE_RAM_GB' > ~/.lease-ram-gb; timeout 25 sprite-env services restart memguard >/dev/null && echo guard-ready" | grep -qx guard-ready || die "memory guard"
+  on "$name" "test \$(nproc) = $SPRITE_CPUS && echo size-ready" | grep -qx size-ready || die "Lease not ready"
+  # Open only the authenticated T3 front after reidentifying the fork. No dev URLs.
+  if can expose; then api expose "$name"; fi
+elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ]; then
+  # The three dev server names open to the internet, so dev-url links need no Sprites login.
+  "$SPRITES_HERE/sprite-dev-open" "$name" >&2 || log "dev names not opened; run sprite-dev-open $name"
+fi
+
+# 6. T3 answering on the public URL.
+for _ in $(seq 1 40); do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -m 20 "https://$host/health")" = 200 ] && break
+  sleep 6
+done
+sprite_env="$(on "$name" 'cat ~/.t3/userdata/environment-id 2>/dev/null' | tr -dc 'a-f0-9-')"
+[ -n "$sprite_env" ] || die "T3 in $name has no environment id"
+
+# 7. Link from this machine, and the project.
+env=""
+for _ in 1 2 3 4 5 6; do env="$(link_sprite "$name" "$host" "$sprite_env" || true)"; [ "$env" = "$sprite_env" ] && break; sleep 15; done
+[ "$env" = "$sprite_env" ] || die "link failed (Sprite is $sprite_env, link is '${env:-none}')"
+project=""
+for _ in 1 2 3 4; do
+  project="$(project_of "$env")"
+  case "$project" in ""|NONE) on "$name" 'PATH="$HOME/.local/bin:$PATH"; . ~/.config/sprite-fleet/guest.env; t3 project add --base-dir ~/.t3 --title "$FLEET_PROJECT_TITLE" "$HOME/$FLEET_PROJECT_DIR" >/dev/null 2>&1; true' >/dev/null; sleep 5 ;; *) break ;; esac
+done
+case "$project" in ""|NONE) die "no project on $env" ;; esac
+registry_set "$name" "$host" "$env" "$project" "$label"
+log "linked: environment $env, project $project"
+
+if has_hook post-provision; then run_hook post-provision "$name" "$host" "$env" "$project" "$label" >&2 || die "post-provision hook"; fi
+
+# 8. Verify everything, deep.
+rc=0
+mode=deep
+! is_lease "$name" || mode=quick
+verify_sprite "$name" "$host" "$label" "$mode" || rc=1
+echo
+echo "$name: $path path, $(( ($(date +%s) - t0) / 60 )) min $(( ($(date +%s) - t0) % 60 )) s, $([ $rc = 0 ] && echo READY || echo 'NOT READY: see FAIL lines')"
+exit $rc

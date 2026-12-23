@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# On the main machine: install or update these scripts in ~/ops/sprites and put release-sprite on
+# PATH. Checks the fleet settings first and changes nothing when they are wrong.
+#   install-sprites [--reaper] [--nightly]
+# --reaper and --nightly also enable the keeper services that clean up leases and update T3. They need
+# ~/ops/services/keeper.sh, which runs every script in ~/ops/services/enabled.
+set -euo pipefail
+cd "$(dirname "$0")"
+dest="$HOME/ops/sprites"; enabled="$HOME/ops/services/enabled"
+reaper="" nightly=""
+for arg in "$@"; do
+  case "$arg" in --reaper) reaper=1 ;; --nightly) nightly=1 ;; *) echo "usage: install-sprites [--reaper] [--nightly]" >&2; exit 64 ;; esac
+done
+[ -z "$reaper$nightly" ] || test -x "$HOME/ops/services/keeper.sh"
+node ./sprite-api.mjs config json > /dev/null
+files=(drivers/fly-sprites.mjs drivers/local-example.mjs t3-front.mjs sprite-api.mjs sprite-project.ts *.sh
+  sprite-new sprite-delete sprite-check sprite-rules sprite-nightly sprite-golden-refresh sprite-dev-open release-sprite)
+mkdir -p "$dest/drivers" "$HOME/.local/bin"
+for f in "${files[@]}"; do
+  install -m 700 "$f" "$dest/$f.new"
+  mv "$dest/$f.new" "$dest/$f"
+done
+ln -sfn "$dest/release-sprite" "$HOME/.local/bin/release-sprite"
+[ -z "$reaper$nightly" ] || mkdir -p "$enabled"
+[ -z "$reaper" ] || ln -sfn "$dest/release-reaper.sh" "$enabled/release-sprite-reaper.sh"
+[ -z "$nightly" ] || ln -sfn "$dest/sprite-nightly-keeper.sh" "$enabled/sprite-nightly.sh"

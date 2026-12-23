@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# On the main machine: check that a Sprite has everything its T3 threads need, one line per item
+# ("ok ..." or "FAIL ..."), without changing anything on it. Wakes the Sprite for the few
+# seconds the checks take.
+#   sprite-check <name> [deep]     deep also asks the verify hooks for their slow checks
+#   sprite-check --all [deep]      every Sprite in the registry
+set -uo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/sprite-lib.sh"
+export SPRITE_AUTO_APPROVE="!none"   # no Sprite name starts with "!"; never approve anything from here
+
+check_one() {
+  local name="$1" mode="$2" host label
+  unset SPRITES_API_CONFIG; use_backend "$name"
+  host="$(cat "$SPRITES_CFG/$name.host" 2>/dev/null || sprite_host "$name")"
+  [ -n "$host" ] || { echo "FAIL $name: no such Sprite"; return 1; }
+  label="$(awk -F'\t' -v n="$name" '$1==n {print $5}' "$SPRITES_REGISTRY" 2>/dev/null)"
+  [ -n "$label" ] || label="$(on "$name" 'cat ~/.t3-label 2>/dev/null' | tail -1)"
+  echo "== $name ($host, label $label)"
+  verify_sprite "$name" "$host" "$label" "$mode"
+}
+
+if [ "${1:-}" = "--all" ]; then
+  rc=0
+  for name in $(cut -f1 "$SPRITES_REGISTRY"); do check_one "$name" "${2:-quick}" || rc=1; echo; done
+  exit $rc
+fi
+check_one "${1:?usage: sprite-check <name>|--all [deep]}" "${2:-quick}"
