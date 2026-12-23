@@ -88,6 +88,8 @@ export function slackPlatform(options: {
    * Office app, guests and Slack Connect users included; bots stay out.
    */
   readonly eligibility?: "workspace" | "person";
+  /** Member ids of verified active staff an agent may DM; see `slack.teammateDms`. Read each time. */
+  readonly teammates?: (() => ReadonlyArray<string>) | undefined;
   /** Told of each post once Slack confirmed it, such as Office's reply receipts. */
   readonly onPosted?: ((message: OutboundMessage) => void) | undefined;
 }): ChatPlatform {
@@ -184,6 +186,14 @@ export function slackPlatform(options: {
     },
     silentByDefault: true,
     backgroundStatus: true,
+    teammateDms: {
+      // Both must hold: listed as staff, and a full member of this workspace.
+      isTeammate: async (userId) =>
+        (options.teammates?.() ?? []).includes(userId) &&
+        (await connected().isWorkspaceMember(userId)),
+      send: (message) => connected().sendDirect(message),
+      tagOf: (chatThreadKey) => connected().directTag(chatThreadKey),
+    },
     startConversation: (channel, text, replyTo) => connected().startThread(channel, text, replyTo),
   };
 }

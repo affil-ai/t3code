@@ -44,6 +44,7 @@ import { fakeSlackApi } from "./slack/fakeSlackApi.ts";
 import { modelShortcut } from "./slack/modelShortcut.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
 import { startSlackThread } from "./slack/start.ts";
+import { sendTeammateDm } from "./slack/teammateDm.ts";
 import { callTool } from "./toolServer.ts";
 import {
   connectSlackRelay,
@@ -5159,4 +5160,78 @@ it("sends a visible public answer once and never forwards the private wrap-up", 
     posted.map((p) => p.text),
     ["Your preview is ready."],
   );
+});
+
+it("brings a teammate's relayed DM reply back to the worker, and nothing to its channel", async () => {
+  const api = await fakeSlackApi({
+    "auth.test": () => ({ ok: true, team_id: "T1", user_id: "UBOT", bot_id: "BBOT" }),
+    "users.info": (args) => ({ ok: true, user: { id: args.user, name: "jen", team_id: "T1" } }),
+    "chat.postMessage": () => ({ ok: true, channel: "D0JEN", ts: "1794300000.000100" }),
+  });
+  const db = freshDatabase();
+  let host: ReturnType<Parameters<typeof slackPlatform>[0]["host"]>;
+  const { teammateDms } = slackPlatform({
+    host: () => host,
+    access: { allowedUserIds: [] },
+    channelRoutes: [],
+    teammates: () => ["U0JEN"],
+  });
+  const h = harness(db, { slack: { silentByDefault: true, teammateDms } });
+  const slack = await relayedSlack(h.bridge, db, { apiUrl: api.apiUrl });
+  host = slack.host;
+  try {
+    await h.bridge.receive(event("100.1"));
+    h.t3.finish("run-1", "completed", "Asked.");
+    await h.bridge.idle();
+    const posted = h.posted.length;
+    await sendTeammateDm(
+      { store: h.store, core: h.bridge, platform: { teammateDms } },
+      {
+        binding: h.store.binding("slack:C1:100.1")!,
+        recipient: "U0JEN",
+        text: "Is the copy final?",
+        requestId: "ask-1",
+        authorization: "Ada: ask Jen",
+      },
+    );
+    slack.push([
+      {
+        id: "row-dm",
+        kind: "event",
+        contentType: "application/json",
+        retryNum: 0,
+        rawBody: JSON.stringify({
+          type: "event_callback",
+          team_id: "T1",
+          event_id: "EvDm",
+          event: {
+            type: "message",
+            team: "T1",
+            user: "U0JEN",
+            channel: "D0JEN",
+            channel_type: "im",
+            ts: "1794300100.000100",
+            thread_ts: "1794300000.000100",
+            text: "Not until legal signs off",
+          },
+        }),
+      },
+    ]);
+    await slack.idle();
+    h.t3.finish("run-2", "completed", "Jen says legal must sign off.");
+    await h.bridge.idle();
+    const sends = h.t3.calls.filter((call) => call.tool === "t3_thread_send");
+    assert.lengthOf(sends, 1);
+    assert.strictEqual(sends[0]!.args.threadId, THREAD);
+    assert.include(String(sends[0]!.args.message), "Not until legal signs off");
+    assert.lengthOf(h.posted, posted);
+    assert.isFalse(h.store.isOwed("run-2"));
+    assert.lengthOf(
+      h.t3.calls.filter((call) => call.tool === "t3_thread_launch"),
+      1,
+    );
+  } finally {
+    await slack.close();
+    await api.close();
+  }
 });

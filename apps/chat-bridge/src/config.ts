@@ -133,6 +133,11 @@ export interface SlackConfig {
    * may post there. Omit to serve only `channelProjects`.
    */
   readonly memberChannels?: ThreadRoute | undefined;
+  /**
+   * Slack member ids of verified, active Office staff an agent may DM with `slack_dm_teammate`.
+   * Each must also be a full member of the workspace. Omit, or leave empty, to turn it off.
+   */
+  readonly teammateDms?: ReadonlyArray<string> | undefined;
 }
 
 export interface LinearConfig {
@@ -392,7 +397,14 @@ function parseSlack(raw: unknown, pools: Pools = {}): SlackConfig {
             ? parseThreadRoute(raw.memberChannels, "slack.memberChannels", pools)
             : fail("slack.memberChannels must be an object."),
         }),
+    ...(raw.teammateDms === undefined ? {} : { teammateDms: parseTeammates(raw.teammateDms) }),
   };
+}
+
+function parseTeammates(raw: unknown): ReadonlyArray<string> {
+  const ids = stringList(raw, "slack.teammateDms");
+  const wrong = ids.find((id) => !/^[UW][A-Z0-9]{2,20}$/.test(id) || id === "USLACKBOT");
+  return wrong === undefined ? ids : fail(`slack.teammateDms: ${wrong} is not a member id (U…).`);
 }
 
 export function parseConfig(raw: unknown): BridgeConfig {
@@ -606,8 +618,8 @@ const same = (left: unknown, right: unknown): boolean =>
 /**
  * Copies `next`'s routing into `current`, in place, so everything that holds the running
  * config sees it: channel routes, the direct-message route and machines, pools, machine
- * file addresses and `slack.memberChannels`. Returns what changed, and which other
- * settings differ and still need a restart.
+ * file addresses, `slack.memberChannels` and `slack.teammateDms`. Returns what changed, and
+ * which other settings differ and still need a restart.
  */
 export function applyRouting(
   current: BridgeConfig,
@@ -622,15 +634,19 @@ export function applyRouting(
     changed.push(field);
     (target as Record<string, unknown>)[field] = next[field];
   }
-  const { memberChannels: currentMember, ...currentSlack } = current.slack;
-  const { memberChannels: nextMember, ...nextSlack } = next.slack;
-  if (!same(currentMember, nextMember)) {
-    changed.push("slack.memberChannels");
-    target.slack = {
-      ...currentSlack,
-      ...(nextMember === undefined ? {} : { memberChannels: nextMember }),
-    };
-  }
+  const {
+    memberChannels: currentMember,
+    teammateDms: currentTeammates,
+    ...currentSlack
+  } = current.slack;
+  const { memberChannels: nextMember, teammateDms: nextTeammates, ...nextSlack } = next.slack;
+  if (!same(currentMember, nextMember)) changed.push("slack.memberChannels");
+  if (!same(currentTeammates, nextTeammates)) changed.push("slack.teammateDms");
+  target.slack = {
+    ...currentSlack,
+    ...(nextMember === undefined ? {} : { memberChannels: nextMember }),
+    ...(nextTeammates === undefined ? {} : { teammateDms: nextTeammates }),
+  };
   if (!same(currentSlack, nextSlack)) needsRestart.push("slack");
   for (const field of new Set([...Object.keys(current), ...Object.keys(next)])) {
     if (routing.has(field) || field === "slack") continue;

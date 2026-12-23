@@ -322,3 +322,17 @@ it("allows Slack channels to opt into routing Office starts", () => {
   assert.isUndefined(parse(false).channelProjects[0]?.routeOffice);
   assert.throws(() => parse("true"), /routeOffice/);
 });
+
+it("reads slack.teammateDms as member ids, off without it, and reloads it", () => {
+  const parse = (slack?: unknown) =>
+    parseConfig({ t3Url: "http://x", allowedUserIds: [], channelProjects: [], slack });
+  assert.isUndefined(parse().slack.teammateDms);
+  for (const bad of ["U0JEN", ["jen"], ["C0123"], ["USLACKBOT"], [""]])
+    assert.throws(() => parse({ teammateDms: bad }), /slack.teammateDms/);
+  const running = parse({ teammateDms: ["U0JEN", "U0BO"] });
+  const removed = applyRouting(running, parse({ teammateDms: ["U0BO"] }));
+  assert.deepStrictEqual(removed, { changed: ["slack.teammateDms"], needsRestart: [] });
+  assert.deepStrictEqual(running.slack.teammateDms, ["U0BO"]);
+  applyRouting(running, parse({}));
+  assert.isUndefined(running.slack.teammateDms);
+});

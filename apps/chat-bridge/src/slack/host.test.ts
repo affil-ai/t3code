@@ -724,3 +724,68 @@ it("checks an exact reply against its parent even when a bot posted it", async (
     await api.close();
   }
 });
+
+it("sends a teammate DM in one attempt, and tells a refusal from an unknown outcome", async () => {
+  let answer: Record<string, unknown> = { ok: true, channel: "DJEN", ts: "500.1" };
+  const { api, host } = await hostOn({ "chat.postMessage": () => answer });
+  const send = () => host.sendDirect({ userId: "UJEN", text: "**Final?**", tag: "tag-1" });
+  try {
+    assert.deepStrictEqual(await send(), { kind: "sent", chatThreadKey: "slack:DJEN:500.1" });
+    assert.deepStrictEqual(api.calls[0]!.args as unknown, {
+      channel: "UJEN",
+      text: "*Final?*",
+      metadata: { event_type: "office_teammate_dm", event_payload: { id: "tag-1" } },
+    });
+    answer = { ok: false, error: "messages_tab_disabled" };
+    assert.deepStrictEqual(await send(), { kind: "refused", code: "messages_tab_disabled" });
+    for (answer of [
+      { ok: false, error: "internal_error" },
+      { ok: true, channel: "C1", ts: "500.1" },
+      { ok: true, channel: "DJEN" },
+      {},
+    ])
+      assert.deepStrictEqual(await send(), { kind: "unknown" });
+    assert.lengthOf(api.calls, 6);
+  } finally {
+    await api.close();
+  }
+  // Nothing answers now: the message may or may not have left.
+  assert.deepStrictEqual(await send(), { kind: "unknown" });
+});
+
+it("reads a teammate DM's tag only from the bot's own message", async () => {
+  let root: Record<string, unknown> = {};
+  const { api, host } = await hostOn({
+    "auth.test": () => ({ ok: true, user_id: "UBOT", bot_id: "BBOT" }),
+    "conversations.replies": () => ({ ok: true, messages: [root] }),
+  });
+  const metadata = { event_type: "office_teammate_dm", event_payload: { id: "tag-1" } };
+  try {
+    root = { ts: "500.1", bot_id: "BBOT", metadata };
+    assert.strictEqual(await host.directTag("slack:DJEN:500.1"), "tag-1");
+    root = { ts: "500.1", bot_id: "BOTHER", user: "UOTHER", metadata };
+    assert.isUndefined(await host.directTag("slack:DJEN:500.1"));
+    root = { ts: "500.1", bot_id: "BBOT" };
+    assert.isUndefined(await host.directTag("slack:DJEN:500.1"));
+  } finally {
+    await api.close();
+  }
+});
+
+it("counts a teammate only when listed as staff and a full member of the workspace", async () => {
+  const host = {
+    isWorkspaceMember: async (userId: string) => userId !== "UGUEST",
+  } as unknown as SlackChatHost;
+  let teammates: ReadonlyArray<string> | undefined = ["UJEN", "UGUEST"];
+  const { teammateDms } = slackPlatform({
+    host: () => host,
+    access: { allowedUserIds: ["UBO"], allowEveryone: true },
+    channelRoutes: [],
+    teammates: () => teammates ?? [],
+  });
+  assert.isTrue(await teammateDms!.isTeammate("UJEN"));
+  assert.isFalse(await teammateDms!.isTeammate("UGUEST"));
+  assert.isFalse(await teammateDms!.isTeammate("UBO"));
+  teammates = undefined;
+  assert.isFalse(await teammateDms!.isTeammate("UJEN"));
+});

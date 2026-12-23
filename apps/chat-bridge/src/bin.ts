@@ -37,6 +37,7 @@ import {
 import { connectSlackRelay, currentRelayedRow, isChatSdkDedupeKey } from "./slack/relay.ts";
 import { slackEligibility, slackPlatform } from "./slack/platform.ts";
 import { startSlackThread } from "./slack/start.ts";
+import { sendTeammateDm, type TeammateDmRequest } from "./slack/teammateDm.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
 import { BridgeStore, openDatabase } from "./store.ts";
 import { T3Client } from "./t3Client.ts";
@@ -184,6 +185,7 @@ async function start(): Promise<void> {
             memberRoute: () => config.slack.memberChannels,
             directRoute: () => dmRoute(config),
             adoptOwnThreads: config.slack.adoptOwnThreads,
+            teammates: () => config.slack.teammateDms ?? [],
             eligibility: slackEligibility(slackTransport),
             // Set below, before Slack connects.
             onPosted: (message) => slackReplies?.posted(message),
@@ -547,6 +549,12 @@ async function start(): Promise<void> {
               });
               return 'Sent to the orchestrator. Tell the person in one line that the request is with Vivek\'s orchestrator, then end your turn. The answer arrives in this thread as a message that starts with "Orchestrator decision:".';
             },
+      // Read on each call: the list reloads without a restart, and an empty one is off.
+      get dmTeammate() {
+        if (slack === undefined || !config.slack.teammateDms?.length) return undefined;
+        const platform = platforms.find((each) => each.id === "slack");
+        return (request: TeammateDmRequest) => sendTeammateDm({ store, core, platform }, request);
+      },
       startSlack: !config.startTools
         ? undefined
         : (request) =>

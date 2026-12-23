@@ -58,7 +58,9 @@ import type {
   DelegatedFollow,
   OwedDispatch,
   OwedReply,
+  TeammateDm,
 } from "./store.ts";
+import { teammateReplyText } from "./slack/teammateDm.ts";
 import {
   baseRefused,
   type Delivery,
@@ -856,6 +858,101 @@ export class Bridge {
     return this.reviewRefusal(threadId)?.then((refusal) => {
       if (refusal !== undefined) throw new Error(refusal);
     });
+  }
+
+  /** Throws while `slack_dm_teammate` may not send from this conversation, as `chat_post` may not. */
+  async allowPrivateSend(chatThreadKey: string): Promise<void> {
+    await this.refuseDuringReview(chatThreadKey);
+  }
+
+  /**
+   * The teammate DM this event replies to. A send Slack never confirmed is recognized by the tag
+   * on the thread's first message, so its reply doesn't start a thread of its own.
+   */
+  private async teammateDmOf(
+    platform: ChatPlatform,
+    event: InboundEvent,
+  ): Promise<TeammateDm | undefined> {
+    if (platform.teammateDms === undefined || !event.direct) return undefined;
+    const known = this.store.teammateDm(event.chatThreadKey);
+    if (known !== undefined) return known;
+    if (
+      event.chatThreadKey.endsWith(`:${event.messageId}`) ||
+      this.store.binding(event.chatThreadKey) !== undefined ||
+      !this.store.hasUnconfirmedTeammateDm()
+    )
+      return undefined;
+    const tag = await platform.teammateDms.tagOf(event.chatThreadKey);
+    return tag === undefined ? undefined : this.store.confirmTeammateDm(tag, event.chatThreadKey);
+  }
+
+  /**
+   * Hands the recipient's reply to the thread that sent the DM, as a run of its own: joined to a
+   * chat's run, its final message could be posted there. It is never a command, an answer to a
+   * question or an approval, and changes no binding.
+   */
+  private async teammateReplied(
+    platform: ChatPlatform,
+    dm: TeammateDm,
+    event: InboundEvent,
+  ): Promise<InboundOutcome> {
+    if (
+      event.author.userId !== dm.recipient ||
+      event.author.isBot === true ||
+      event.preparedBy !== undefined ||
+      event.automated === true ||
+      event.contextOnly === true ||
+      event.reaction === true
+    )
+      return { type: "ignored", reason: "not_allowed" };
+    if ((await platform.teammateDms?.isTeammate(dm.recipient)) !== true) {
+      await this.notify(event, "I can't pass this reply on.");
+      return { type: "ignored", reason: "not_allowed" };
+    }
+    // Only a linked machine takes files without an attachment send, which always steers.
+    const environmentId = this.threads.environmentOf(dm.threadId);
+    const imported =
+      environmentId === undefined || event.files.length === 0
+        ? undefined
+        : await this.threads.importFiles(this.inboundFiles(platform, event.files), environmentId, {
+            thread: dm.threadId,
+          });
+    const pickups = imported?.pickups ?? [];
+    const sent = await this.threads.send({
+      queue: true,
+      threadId: dm.threadId,
+      text: teammateReplyText({
+        person: platform.person(
+          event.author.userId,
+          event.author.fullName || event.author.userName,
+        ),
+        requestId: dm.requestId,
+        text: event.text,
+        files:
+          pickups.length > 0
+            ? [
+                ...pickups,
+                ...(imported?.skipped ?? []).map((file) => `File ${file.name}: ${file.reason}`),
+              ]
+            : event.files.map((file) => `File ${file.name}: not passed on; ask for it as text.`),
+      }),
+      attachments: [],
+      requestId: requestId(event.eventId),
+    });
+    this.store.transaction(() => {
+      this.markPrivateRun(sent.runId);
+      this.store.markDelivered(event.eventId, dm.threadId);
+    });
+    return { type: "followed_up", threadId: dm.threadId, delivery: sent.delivery };
+  }
+
+  /** A teammate's private reply started this run: nothing of it is shown or posted in a chat. */
+  private markPrivateRun(runId: string): void {
+    this.store.setMeta(`private_run:${runId}`, "1");
+  }
+
+  private isPrivateRun(runId: string): boolean {
+    return this.store.meta(`private_run:${runId}`) !== undefined;
   }
 
   /**
@@ -1722,14 +1819,21 @@ export class Bridge {
    * A notification names no run: while a review's run or work may still report, it is the
    * review's, even after a person's message.
    */
-  private markNotificationRun(threadId: string, runId: string): void {
+  private markNotificationRun(threadId: string, runId: string): boolean {
     const saved = this.store.meta(`turn_run:${threadId}`);
     const turn = saved?.slice(saved.indexOf(" ") + 1);
+    // False: it follows a teammate's private run, so it is private too, and owed to no chat.
+    if (this.isPrivateRun(runId)) return false;
+    if (turn !== undefined && this.isPrivateRun(turn)) {
+      this.markPrivateRun(runId);
+      return false;
+    }
     // A review's delegated work reports in a review run too, without the review's verdict.
     const review =
       (turn === undefined ? undefined : this.reviewRun(turn)) ?? this.reviewWithWork(threadId);
     if (review !== undefined) this.saveReviewRun(runId, { ...review, verdict: false });
     else if (turn === undefined || this.isChatRun(turn)) this.markChatRun(runId);
+    return true;
   }
 
   /**
@@ -1920,6 +2024,8 @@ export class Bridge {
     let event = received;
     if (this.store.isHandled(event.eventId)) return { type: "ignored", reason: "duplicate" };
     const platform = this.platform(event.chatThreadKey);
+    const teammateDm = await this.teammateDmOf(platform, event);
+    if (teammateDm !== undefined) return this.teammateReplied(platform, teammateDm, event);
     // An Office job in a Slack thread is authorized by Office's prepare alone, for exactly
     // this conversation; anything else claiming one is refused.
     const commanded = event.preparedBy !== undefined;
@@ -2064,10 +2170,18 @@ export class Bridge {
       // While a review may still report, every message does: T3 can start or continue the
       // review's run, unread here, at any moment before the send.
       const reviewWork = this.reviewWithWork(binding.threadId) !== undefined;
+      // Any platform's message waits behind a teammate's private run, and so gets its own answer.
+      const mayBePrivate = this.store.sentTeammateDm(binding.threadId);
       const active =
-        platform.id === "slack" ? await this.threads.activeRun(binding.threadId) : undefined;
+        platform.id === "slack" || mayBePrivate
+          ? await this.threads.activeRun(binding.threadId)
+          : undefined;
       const queue =
-        reviewWork || (active !== undefined && !this.isSlackRun(active, binding.chatThreadKey));
+        reviewWork ||
+        (active !== undefined &&
+          (platform.id === "slack"
+            ? !this.isSlackRun(active, binding.chatThreadKey)
+            : !this.isChatRun(active)));
       // Stock T3 attachment sends always steer. Hold the event in our durable inbox instead.
       if (queue && event.files.length && this.threads.environmentOf(binding.threadId) === undefined)
         throw new RetryAfter(
@@ -2188,12 +2302,13 @@ export class Bridge {
       if (
         // A desktop turn can start during dispatch. Never authorize its private final message.
         review === undefined &&
-        platform.id === "slack" &&
-        (sent.delivery === "steered" || sent.delivery === "sent") &&
-        !this.isSlackRun(sent.runId, binding.chatThreadKey)
+        (this.isPrivateRun(sent.runId) ||
+          (platform.id === "slack" &&
+            (sent.delivery === "steered" || sent.delivery === "sent") &&
+            !this.isSlackRun(sent.runId, binding.chatThreadKey)))
       ) {
         this.store.deleteMeta("answer_wanted:" + binding.chatThreadKey);
-        this.log("Slack delivery raced a private turn. Automatic reply suppressed.");
+        this.log("Delivery raced a private turn. Automatic reply suppressed.");
       } else if (review === undefined) {
         this.markChatRun(sent.runId, event, binding.chatKey);
       }
@@ -2593,6 +2708,9 @@ export class Bridge {
             ...new Set([
               ...bindings.map((binding) => binding.chatThreadKey),
               ...this.store.seedKeys(`${platformId}:`),
+              ...(platform.teammateDms === undefined
+                ? []
+                : this.store.teammateDmKeys(startedAt - CATCH_UP_WINDOW_MS, CATCH_UP_THREAD_LIMIT)),
             ]),
           ],
           channels: [...channels],
@@ -2686,9 +2804,10 @@ export class Bridge {
     const key = replyKey(reply);
     if (this.watching.has(key)) return;
     // A review shows nothing in the chat: no state, status or progress.
-    const shown = this.reviewRun(reply.runId) === undefined;
+    const review = this.reviewRun(reply.runId) !== undefined;
+    const shown = !review && !this.isPrivateRun(reply.runId);
     if (shown) this.runStarted(reply.chatThreadKey);
-    else this.reviewing.set(key, reply);
+    if (review) this.reviewing.set(key, reply);
     const before = this.answerQueue.get(reply.chatThreadKey);
     let answered = () => {};
     const mine = new Promise<void>((resolve) => (answered = resolve));
@@ -2987,10 +3106,10 @@ export class Bridge {
       this.noteTurn(binding.threadId, item);
       if (item.type !== "notification" || item.runId === null) continue;
       if (this.store.isOwed(item.runId)) continue;
+      if (!this.markNotificationRun(binding.threadId, item.runId)) continue;
       this.log(
         `${item.runId} started from a notification; its answer goes to ${binding.chatThreadKey}.`,
       );
-      this.markNotificationRun(binding.threadId, item.runId);
       this.owe({
         runId: item.runId,
         threadId: binding.threadId,
@@ -3068,10 +3187,10 @@ export class Bridge {
             this.store.binding(reply.chatThreadKey)?.threadId !== reply.threadId
           )
             continue;
+          if (!this.markNotificationRun(reply.threadId, item.runId)) continue;
           this.log(
             `${item.runId} started from a notification; its answer goes to ${reply.chatThreadKey}.`,
           );
-          this.markNotificationRun(reply.threadId, item.runId);
           this.owe({
             ...reply,
             runId: item.runId,
@@ -3405,6 +3524,11 @@ export class Bridge {
     readonly chatThreadKey?: string | undefined;
     readonly replace: boolean;
   }): Promise<string | undefined> {
+    if (
+      input.chatThreadKey !== undefined &&
+      this.store.teammateDm(input.chatThreadKey) !== undefined
+    )
+      return `${input.chatThreadKey} is a private DM another tool sent; its replies go only to the thread that sent it.`;
     // Reading it checks the thread exists.
     await this.threads.shape(input.threadId);
     const own = this.store.bindingByThreadId(input.threadId);
@@ -3665,6 +3789,7 @@ export class Bridge {
       if (!ended && (feed.asking || feed.askingPermission)) await this.stopReview(reply, runId);
       return;
     }
+    if (this.isPrivateRun(reply.runId)) return;
     this.syncTitle(key, feed.title);
     if (ended) {
       await this.listSteps(reply, feed);
@@ -3792,11 +3917,20 @@ export class Bridge {
       // A review is heard of only in its own conversation; one linked to it, such as an earlier
       // review's Office chat, gets nothing from it.
       const elsewhere = review !== undefined && reply.chatThreadKey !== review.chatThreadKey;
-      const silent = this.platform(reply.chatThreadKey).silentByDefault === true;
+      // A private run's final message is not the chat's either, on any platform.
+      const silent =
+        this.platform(reply.chatThreadKey).silentByDefault === true ||
+        this.isPrivateRun(reply.runId);
       // The fallback posts the final message of the latest run a chat message started, joined
       // or continued, if the thread goes idle unanswered; never one another thread started.
       // Never a review's, even one joined to a person's run: its text is not the chat's.
-      if (silent && status === "completed" && this.isChatRun(reply.runId) && review === undefined)
+      if (
+        silent &&
+        status === "completed" &&
+        this.isChatRun(reply.runId) &&
+        !this.isPrivateRun(reply.runId) &&
+        review === undefined
+      )
         this.store.transaction(() => {
           this.store.setMeta(`answer_run:${reply.chatThreadKey}`, finalRunId);
           this.store.setMeta(`answer_run_at:${reply.chatThreadKey}`, String(this.now()));

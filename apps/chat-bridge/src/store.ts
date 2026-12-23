@@ -73,6 +73,21 @@ export interface AskedRecord {
   readonly closed: boolean;
 }
 
+/** A private Slack DM an agent sent a teammate; see `slack/teammateDm.ts`. Never a binding. */
+export interface TeammateDm {
+  /** Random; the Slack message carries it, so an unconfirmed send can be recognized later. */
+  readonly id: string;
+  /** The T3 thread that sent it, which alone gets the replies. */
+  readonly threadId: string;
+  readonly requestId: string;
+  readonly recipient: string;
+  /** Of the recipient and text; the text itself is not kept. */
+  readonly digest: string;
+  readonly authorization: string;
+  /** The Slack thread the DM starts; absent until Slack confirmed the send. */
+  readonly chatThreadKey?: string | undefined;
+}
+
 /** A scheduled task's next run on a linked machine, as last read; see `scheduleWakes.ts`. */
 export interface ScheduleWake {
   readonly environmentId: string;
@@ -267,6 +282,19 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
       retry_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS slack_reply_receipt_due ON slack_reply_receipt (retry_at);
+    -- Private DMs agents sent teammates, apart from binding so nothing syncs or posts through them.
+    -- chat_thread_key is null until Slack confirmed the send.
+    CREATE TABLE IF NOT EXISTS teammate_dm (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      recipient TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      authorization TEXT NOT NULL,
+      chat_thread_key TEXT UNIQUE,
+      created_at INTEGER NOT NULL,
+      UNIQUE (thread_id, request_id)
+    );
   `);
   // Databases made before threads could be muted, or replies knew who asked.
   addColumn(db, "binding", "muted", "INTEGER NOT NULL DEFAULT 0");
@@ -353,6 +381,16 @@ const fromRow = (row: Record<string, unknown>): Binding => ({
   chatKey: String(row.chat_key),
   createdByUserId: String(row.created_by_user_id),
   muted: row.muted === 1,
+});
+
+const teammateDmFromRow = (row: Record<string, unknown>): TeammateDm => ({
+  id: String(row.id),
+  threadId: String(row.thread_id),
+  requestId: String(row.request_id),
+  recipient: String(row.recipient),
+  digest: String(row.digest),
+  authorization: String(row.authorization),
+  ...(row.chat_thread_key === null ? {} : { chatThreadKey: String(row.chat_thread_key) }),
 });
 
 const questionFromRow = (row: Record<string, unknown>): AskedRecord => ({
@@ -570,10 +608,92 @@ export class BridgeStore {
   slackDmThread(ts: string): string | undefined {
     const rows = this.db
       .prepare(
-        "SELECT chat_thread_key FROM binding WHERE chat_thread_key LIKE ? ESCAPE '!' LIMIT 2",
+        `SELECT chat_thread_key FROM binding WHERE chat_thread_key LIKE ?1 ESCAPE '!'
+          UNION SELECT chat_thread_key FROM teammate_dm WHERE chat_thread_key LIKE ?1 ESCAPE '!'
+          LIMIT 2`,
       )
       .all(`slack:D%:${ts.replace(/[!%_]/g, "!$&")}`);
     return rows.length === 1 ? String(rows[0]!.chat_thread_key) : undefined;
+  }
+
+  teammateDmRequest(threadId: string, requestId: string): TeammateDm | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM teammate_dm WHERE thread_id = ? AND request_id = ?")
+      .get(threadId, requestId);
+    return row === undefined ? undefined : teammateDmFromRow(row);
+  }
+
+  /** Saves a DM about to be sent, or returns the one its request already has. */
+  claimTeammateDm(dm: Omit<TeammateDm, "chatThreadKey">): TeammateDm | undefined {
+    return this.transaction(() => {
+      const earlier = this.teammateDmRequest(dm.threadId, dm.requestId);
+      if (earlier !== undefined) return earlier;
+      this.db
+        .prepare(
+          `INSERT INTO teammate_dm
+            (id, thread_id, request_id, recipient, digest, authorization, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          dm.id,
+          dm.threadId,
+          dm.requestId,
+          dm.recipient,
+          dm.digest,
+          dm.authorization,
+          this.now(),
+        );
+      return undefined;
+    });
+  }
+
+  /** Records where Slack put the DM, and returns it; nothing when no DM has this id. */
+  confirmTeammateDm(id: string, chatThreadKey: string): TeammateDm | undefined {
+    this.db
+      .prepare(
+        "UPDATE teammate_dm SET chat_thread_key = ? WHERE id = ? AND chat_thread_key IS NULL",
+      )
+      .run(chatThreadKey, id);
+    return this.teammateDm(chatThreadKey);
+  }
+
+  /** Forgets a DM Slack refused, so its request may be tried again. */
+  releaseTeammateDm(id: string): void {
+    this.db.prepare("DELETE FROM teammate_dm WHERE id = ? AND chat_thread_key IS NULL").run(id);
+  }
+
+  /** The DM that starts this Slack thread. */
+  teammateDm(chatThreadKey: string): TeammateDm | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM teammate_dm WHERE chat_thread_key = ?")
+      .get(chatThreadKey);
+    return row === undefined ? undefined : teammateDmFromRow(row);
+  }
+
+  hasUnconfirmedTeammateDm(): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM teammate_dm WHERE chat_thread_key IS NULL LIMIT 1").get() !==
+      undefined
+    );
+  }
+
+  /** Whether the T3 thread ever sent a teammate a DM, so a run there may be a private one. */
+  sentTeammateDm(threadId: string): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM teammate_dm WHERE thread_id = ? LIMIT 1").get(threadId) !==
+      undefined
+    );
+  }
+
+  /** The Slack threads of DMs sent since `since` (epoch ms), newest first. */
+  teammateDmKeys(since: number, limit: number): Array<string> {
+    return this.db
+      .prepare(
+        `SELECT chat_thread_key FROM teammate_dm
+          WHERE chat_thread_key IS NOT NULL AND created_at >= ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(since, limit)
+      .map((row) => String(row.chat_thread_key));
   }
 
   /** Binds the conversation to another thread, replacing its binding if it has one. */

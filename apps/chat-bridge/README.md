@@ -249,6 +249,34 @@ Markdown), and three optional arguments:
   thread elsewhere). Without it, the bridge looks for the thread on its own T3
   server.
 
+### Private DMs to a teammate
+
+With `slack.teammateDms` set, the bridge serves `slack_dm_teammate`, which sends
+one private Slack DM from a Slack or Office chat's agent. It takes the chat's
+`chatKey`, the `recipient`'s member id, `text`, a `requestId` the agent makes up,
+and `authorization`: who explicitly asked for the DM, and their words. The
+bridge can't check that last one; it is kept in `bridge.db` as a record.
+
+- **Who can get one:** only someone listed in `slack.teammateDms` who is also a
+  full member of the workspace. Guests, bots, deactivated accounts and people
+  from other organizations are refused, and so is everyone when a check fails.
+  `allowedUserIds` and `allowEveryone` don't count here. Office has no staff
+  lookup for the bridge yet, so list only people you have checked are active
+  in Office, and remove them when they leave.
+- **Replies:** only the recipient's reply in that DM's thread goes back, to the
+  T3 thread that sent it, as a run of its own. It is always plain text to the
+  agent: never a command, an answer to a question or an approval. A new
+  top-level DM takes its usual route. Files reach only threads on a linked
+  machine with `threadMail`; otherwise the agent gets their names.
+- **Privacy:** the DM is not a binding. It is never synced, mirrored or posted
+  in the original chat, and neither is the final message of the run a reply
+  starts, nor of runs its background work starts. The agent is told to keep the
+  reply out of the chat, but can still post there with `chat_post`. Anyone who
+  can open the T3 thread can read the reply.
+- **Retries:** the same `requestId` never sends twice. When Slack's answer is
+  lost, the tool says delivery is unconfirmed and refuses to send that request
+  again. A reply to such a DM is still recognized and delivered.
+
 ## Prerequisites
 
 ### A stock T3 server
@@ -461,7 +489,7 @@ the log says why. When routing changes, the bridge logs a line starting with
 - **Reloaded without a restart (for new chats):** `channelProjects`, `pools`,
   `dmProjectId`, `dmEnvironmentId`, `dmPool`, `dmWorktreeFrom`, `dmMachines`,
   `machines` (used by `chat_post`, `slack_start` and `threadMail`),
-  `readOnlyBases` and `slack.memberChannels`.
+  `readOnlyBases`, `slack.memberChannels` and `slack.teammateDms`.
 - **Still need a restart (named in the log when edited):** everything else,
   including `t3Url`, `t3EnvironmentId`, `toolsPort`, `toolsHost`,
   `startTools`, `threadMail`, `runtimeMode`, `modelSelection`,
@@ -1043,6 +1071,7 @@ you don't use:
 | `slack.transport`        | `"socket"`             | Use `"socket"` (Socket Mode, needs `SLACK_APP_TOKEN`). `"office-relay"` is only for a deployment where another app owns the Slack app's Request URLs and relays events (needs the relay environment variables below).                                                            |
 | `slack.deliverBots`      | `[]`                   | Other apps' bots, by bot user id (`U…`) or bot id (`B…`), whose replies in bound threads reach the agent.                                                                                                                                                                          |
 | `slack.memberChannels`   | unset                  | Route (`projectId` or `pool`, plus optional `worktreeFrom`, `note`) for every non-Slack-Connect channel the bot is a member of without a `channelProjects` entry; also allows `slack_start` there.                                                                               |
+| `slack.teammateDms`      | off                    | Member ids of active Office staff agents may DM; see [Private DMs to a teammate](#private-dms-to-a-teammate).                                                                                                                                                                      |
 | `linear.*`               | off                    | See [Linear](#linear). `projectId` is required; `allowEveryone` defaults to `true`.                                                                                                                                                                                                |
 | `imessage.*`             | off                    | See [iMessage](#imessage). `projectId` is required.                                                                                                                                                                                                                                |
 

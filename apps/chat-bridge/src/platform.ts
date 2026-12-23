@@ -178,7 +178,28 @@ export interface BlockMessage {
   readonly blocks: ReadonlyArray<Record<string, unknown>>;
 }
 
+/** What became of a private DM. `unknown`: it may have been sent, so it is never sent again. */
+export type DirectSend =
+  | { readonly kind: "sent"; readonly chatThreadKey: string }
+  | { readonly kind: "refused"; readonly code: string }
+  | { readonly kind: "unknown" };
+
+/** Private DMs from an agent to a teammate; see `slack/teammateDm.ts`. */
+export interface TeammateDms {
+  /** Whether this person is an active teammate the bridge may DM. A failed lookup throws. */
+  readonly isTeammate: (userId: string) => Promise<boolean>;
+  /** Sends one DM, once. `tag` travels with it, unseen. */
+  readonly send: (message: {
+    readonly userId: string;
+    readonly text: string;
+    readonly tag: string;
+  }) => Promise<DirectSend>;
+  /** The tag of the bot's own message that starts this DM thread, if it has one. */
+  readonly tagOf: (chatThreadKey: string) => Promise<string | undefined>;
+}
+
 export interface ChatPlatform {
+  readonly teammateDms?: TeammateDms | undefined;
   /** The chat thread key prefix, such as "slack". */
   readonly id: string;
   /** As people and agents know it, such as "Slack". */

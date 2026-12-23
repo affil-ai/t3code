@@ -29,6 +29,7 @@ import {
 
 export { splitMarkdown };
 import { slackPosts, type SlackPost } from "./tables.ts";
+import type { TeammateDms } from "../platform.ts";
 import type { InboundFile } from "../threads.ts";
 import { relayedWebhookVerifier } from "./relay.ts";
 
@@ -40,6 +41,17 @@ interface SlackMember {
   readonly is_restricted?: boolean;
   readonly is_ultra_restricted?: boolean;
 }
+
+/** Marks a teammate DM's message metadata; the payload holds only the DM's random id. */
+const DIRECT_EVENT = "office_teammate_dm";
+const DIRECT_TIMEOUT_MS = 30_000;
+/** Slack errors after which the message may exist all the same. */
+const MAYBE_POSTED = new Set([
+  "internal_error",
+  "fatal_error",
+  "service_unavailable",
+  "request_timeout",
+]);
 
 const MEMBER_CACHE_MS = 10 * 60 * 1000;
 /** A "not a member" answer is kept briefly, so an invite takes effect within a minute. */
@@ -141,6 +153,12 @@ export interface SlackChatHost {
    * key of the Slack thread it starts.
    */
   readonly startThread: (channel: string, text: string, replyTo?: string) => Promise<string>;
+  /**
+   * Sends one DM in a single attempt. The adapter's client retries a lost connection, which
+   * could send a private message twice.
+   */
+  readonly sendDirect: TeammateDms["send"];
+  readonly directTag: TeammateDms["tagOf"];
   /** Follows a channel thread, so its replies arrive without a mention. */
   readonly follow: (chatThreadKey: string) => Promise<void>;
   /**
@@ -1112,6 +1130,59 @@ export function createSlackHost(options: SlackChatHostOptions): {
         // the root, and Slack then posts under the root, so take the thread Slack reports.
         const threadTs = posted.message?.thread_ts ?? replyTo ?? posted.ts;
         return slack.encodeThreadId({ channel: posted.channel, threadTs });
+      },
+      sendDirect: async ({ userId, text, tag }) => {
+        let posted: { ok?: boolean; error?: string; channel?: string; ts?: string };
+        try {
+          const response = await fetch(
+            new URL("chat.postMessage", options.apiUrl ?? "https://slack.com/api/"),
+            {
+              method: "POST",
+              redirect: "error",
+              signal: AbortSignal.timeout(DIRECT_TIMEOUT_MS),
+              headers: {
+                authorization: `Bearer ${options.botToken}`,
+                "content-type": "application/json; charset=utf-8",
+              },
+              body: JSON.stringify({
+                channel: userId,
+                text: mrkdwn.toResponseUrlText({ markdown: text }),
+                metadata: { event_type: DIRECT_EVENT, event_payload: { id: tag } },
+              }),
+            },
+          );
+          if (response.status === 429) return { kind: "refused", code: "ratelimited" };
+          posted = (await response.json()) as typeof posted;
+        } catch {
+          return { kind: "unknown" };
+        }
+        if (posted?.ok === false && posted.error && !MAYBE_POSTED.has(posted.error))
+          return { kind: "refused", code: posted.error };
+        if (posted?.ok !== true || !posted.channel?.startsWith("D") || !posted.ts)
+          return { kind: "unknown" };
+        return {
+          kind: "sent",
+          chatThreadKey: slack.encodeThreadId({ channel: posted.channel, threadTs: posted.ts }),
+        };
+      },
+      directTag: async (chatThreadKey) => {
+        const { channel, threadTs } = slack.decodeThreadId(chatThreadKey);
+        if (!threadTs) return undefined;
+        const result = await slack.webClient.conversations.replies({
+          channel,
+          ts: threadTs,
+          include_all_metadata: true,
+          limit: 1,
+        });
+        const root = ((result.messages ?? []) as Array<SlackRawMessage>).find(
+          (each) => each.ts === threadTs,
+        );
+        if (root?.metadata?.event_type !== DIRECT_EVENT) return undefined;
+        const own = await ownIdentity();
+        if (root.user !== own.userId && (own.botId === undefined || root.bot_id !== own.botId))
+          return undefined;
+        const id = root.metadata.event_payload?.id;
+        return typeof id === "string" ? id : undefined;
       },
       follow: async (chatThreadKey) => {
         // Direct messages all reach the bot anyway; a channel thread needs following.
