@@ -48,8 +48,8 @@ it("starts from the pinned commit alone, whatever the tag and other refs say bef
   try {
     NodeFS.mkdirSync(repo);
     git(["init", "-q", "-b", "dev"]);
-    git(["commit", "-q", "--allow-empty", "-m", "Office job folder notes"]);
-    const base = git(["commit-tree", git(["mktree"]), "-m", "Office job folder"]);
+    git(["commit", "-q", "--allow-empty", "-m", "automated job folder notes"]);
+    const base = git(["commit-tree", git(["mktree"]), "-m", "automated job folder"]);
     git(["update-ref", TAG, base]);
     const down = git(["hash-object", "-w", "--stdin"], "down\n");
     const changes: ReadonlyArray<ReadonlyArray<string>> = [

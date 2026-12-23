@@ -289,7 +289,7 @@ export function linearPlatform(options: {
   readonly log: (line: string) => void;
   /** Gets a new token and retries once when Linear says the bridge isn't signed in. */
   readonly retry?: Retry;
-  /** How the bot is @mentioned, such as "office"; a comment mentioning it is a session's. */
+  /** How the bot is @mentioned, such as "assistant"; a comment mentioning it is a session's. */
   readonly botName?: string;
   /** Waits before a plain comment counts; tests pass a shorter wait. */
   readonly commentGrace?: () => Promise<void>;

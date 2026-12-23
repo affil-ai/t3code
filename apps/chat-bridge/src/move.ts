@@ -1,18 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
 /**
  * Moving the bridge to a T3 server that does not hold the old threads. `move-bindings` turns
- * every Slack and Office binding into a seed, so the next message in each conversation starts a
- * new thread wherever its route now points, told where to catch up. A conversation with an
- * Office chat keeps that chat's id and gets Office's summary; one without gets the saved tail of
+ * every Slack and linked binding into a seed, so the next message in each conversation starts a
+ * new thread wherever its route now points, told where to catch up. Every moved conversation uses the saved tail of
  * its old thread, which `save-old-threads` reads from the old server while it still answers.
  */
 import type * as NodeSqlite from "node:sqlite";
 
 import type { ConversationSeed } from "./store.ts";
 
-/** The chat id of a seed whose conversation has no Office chat: `moved:<old thread id>`. */
+/** The chat id of a seed with a saved local history: `moved:<old thread id>`. */
 const MOVED = "moved:";
-const MOVABLE = /^(slack|office):/;
 const TAIL_MESSAGES = 8;
 const TAIL_CHARS_EACH = 2_500;
 
@@ -30,13 +28,13 @@ export function ensureMoveSchema(db: NodeSqlite.DatabaseSync): void {
 export interface MoveCounts {
   conversations: number;
   seeds: number;
-  withOfficeChat: number;
+  withPeerChat: number;
   /** Conversations left alone because one of their chats is on a platform that is not moved. */
   skipped: number;
 }
 
 /**
- * Replaces Slack and Office bindings with seeds, and drops what the old threads still owed.
+ * Replaces Slack and linked bindings with seeds, and drops what the old threads still owed.
  * Run it on a stopped bridge. With `dryRun` it only counts. With `environmentId` it moves only
  * the conversations on that machine.
  */
@@ -44,9 +42,10 @@ export function moveBindings(
   db: NodeSqlite.DatabaseSync,
   dryRun: boolean,
   environmentId?: string,
+  peerName?: string,
 ): MoveCounts {
   ensureMoveSchema(db);
-  const counts: MoveCounts = { conversations: 0, seeds: 0, withOfficeChat: 0, skipped: 0 };
+  const counts: MoveCounts = { conversations: 0, seeds: 0, withPeerChat: 0, skipped: 0 };
   // With an environment, only the conversations whose thread lives on that machine move: the
   // way to retire one machine while the bridge keeps its other threads.
   const rows = (
@@ -83,18 +82,20 @@ export function moveBindings(
   db.exec("BEGIN IMMEDIATE");
   try {
     for (const [thread, members] of byThread) {
-      if (!members.every((member) => MOVABLE.test(member.key))) {
+      // Refuse a partial move of a linked conversation without its configured peer.
+      const linked = (key: string) => peerName !== undefined && key.startsWith(peerName + ":");
+      if (!members.every(({ key }) => key.startsWith("slack:") || linked(key))) {
         counts.skipped++;
         continue;
       }
-      const office = members.find((member) => member.key.startsWith("office:"));
-      const chatId = office ? office.key.slice("office:".length) : `${MOVED}${thread}`;
+      const chatId = `${MOVED}${thread}`;
       const sync = (syncOf.get(thread) as { sync?: number } | undefined)?.sync === 1 ? 1 : 0;
       counts.conversations++;
       counts.seeds += members.length;
-      if (office) counts.withOfficeChat++;
+      if (members.some(({ key }) => linked(key))) counts.withPeerChat++;
       if (dryRun) continue;
-      for (const member of members) insertSeed.run(member.key, member.channel, chatId, thread, sync);
+      for (const member of members)
+        insertSeed.run(member.key, member.channel, chatId, thread, sync);
       for (const statement of forThread) statement.run(thread);
     }
     db.exec(dryRun ? "ROLLBACK" : "COMMIT");
@@ -193,7 +194,7 @@ export function importMoved(
           OR s.chat_thread_key IN (SELECT chat_thread_key FROM main.conversation_seed)`,
     );
     counts.kept = Number((taken.get() as { n: number }).n);
-    // A group is taken whole or not at all: its chats share one Office chat or one old thread.
+    // A group is taken whole or not at all: its chats share one old thread.
     const seeds = db
       .prepare(
         `INSERT INTO main.conversation_seed (chat_thread_key, channel_id, chat_id, old_thread_id, sync)

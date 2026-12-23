@@ -100,7 +100,7 @@ it("requires a post's kind: question, blocked, done or answer", async () => {
     assert.isUndefined(
       (await callTool(deps, "chat_post", { chatKey: "key-1", kind, text: kind })).isError,
     );
-  // Every kind posts as before, so Linear and Office treat it as they always have.
+  // Every kind posts as before, so Linear and linked chats treat it as they always have.
   assert.deepStrictEqual(
     posts.map((post) => [post.text, post.kind]),
     [
@@ -478,55 +478,9 @@ it("lets in callers on this machine, and others only with the token", () => {
   assert.strictEqual(callerAllowed("fdaa::3", "Bearer secret", undefined), false);
 });
 
-it("sends a chat's request to the orchestrator once", async () => {
-  const { deps } = harness();
-  const asked: Array<{ threadId: string; text: string; environmentId?: string }> = [];
-  const withOrchestrator: ToolDeps = {
-    ...deps,
-    askOrchestrator: async ({ threadId, environmentId, text }) => {
-      asked.push({ threadId, text, ...(environmentId === undefined ? {} : { environmentId }) });
-      return "Sent to the orchestrator.";
-    },
-  };
-  const sent = await callTool(withOrchestrator, "orchestrator_ask", {
-    chatKey: "key-1",
-    text: " Merge PR 12? ",
-  });
-  assert.isUndefined(sent.isError);
-  assert.deepStrictEqual(asked, [{ threadId: "t", text: "Merge PR 12?" }]);
-  const unknownKey = await callTool(withOrchestrator, "orchestrator_ask", {
-    chatKey: "nope",
-    text: "x",
-  });
-  assert.isTrue(unknownKey.isError);
-  const empty = await callTool(withOrchestrator, "orchestrator_ask", {
-    chatKey: "key-1",
-    text: " ",
-  });
-  assert.isTrue(empty.isError);
-  const noOrchestrator = await callTool(deps, "orchestrator_ask", { chatKey: "key-1", text: "x" });
-  assert.isTrue(noOrchestrator.isError);
-  assert.lengthOf(asked, 1);
-  // A thread no chat started names itself and its machine.
-  const own = await callTool(withOrchestrator, "orchestrator_ask", {
-    threadId: "mcp:abc",
-    environmentId: "env-1",
-    text: "Deploy?",
-  });
-  assert.isUndefined(own.isError);
-  assert.deepStrictEqual(asked[1], {
-    threadId: "mcp:abc",
-    text: "Deploy?",
-    environmentId: "env-1",
-  });
-  const neither = await callTool(withOrchestrator, "orchestrator_ask", { text: "x" });
-  assert.isTrue(neither.isError);
-  assert.lengthOf(asked, 2);
-});
-
-const parent = "https://affilai.slack.com/archives/C123/p1700000000000001";
+const parent = "https://example.slack.com/archives/C123/p1700000000000001";
 const reply =
-  "https://affilai.slack.com/archives/C123/p1700000000000002?thread_ts=1700000000.000001&cid=C123";
+  "https://example.slack.com/archives/C123/p1700000000000002?thread_ts=1700000000.000001&cid=C123";
 const key = "slack:C123:1700000000.000001";
 function lookupHarness() {
   const { deps, posts } = harness();
@@ -539,6 +493,7 @@ function lookupHarness() {
   const reads: Array<string | undefined> = [];
   const lookup: NonNullable<ToolDeps["slackLookup"]> = {
     host: {
+      workspaceUrl: async () => "https://example.slack.com/",
       isMemberChannel: async (channel) => channel === "C123",
       messageRoot: async () => "1700000000.000001",
     },
@@ -600,7 +555,7 @@ it("resolves parents and replies to the same exact T3 thread without sharing cha
 it("rejects mismatched recipients, ambiguous links, external channels and invalid Slack roots", async () => {
   const { tools, reads, posts } = lookupHarness();
   for (const permalink of [
-    reply.replace("affilai.", "another."),
+    reply.replace("example.", "another."),
     reply.replace("C123", "D123"),
     reply + "&thread_ts=1700000000.000001",
     reply.replace("cid=C123", "cid=C456"),

@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
 /**
- * The commit a read-only Office job's worktree starts from on another machine. The config pins it;
+ * The commit a read-only automated job's worktree starts from on another machine. The config pins it;
  * the machine only confirms it, in a small file it keeps while its checkout is read-only.
  */
 import * as NodePath from "node:path";

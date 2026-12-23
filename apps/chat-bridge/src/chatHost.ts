@@ -15,6 +15,7 @@ import {
 
 import type { InboundReaction } from "./bridge.ts";
 import { ANSWER_ACTION_ID } from "./questions.ts";
+import { currentSlackEnvelope } from "./slack/ingress.ts";
 
 /** How the SDK routed a message: a new mention, a reply in a followed thread, or a direct message. */
 export type Route = "mention" | "subscribed" | "direct" | "unsubscribed";
@@ -80,6 +81,11 @@ export function toInboundReaction(event: {
 }
 
 export async function startChatHost(options: ChatHostOptions): Promise<Chat> {
+  /** A saved Slack envelope is tried again when its work fails; elsewhere nothing would retry it. */
+  const failed = (error: unknown) => {
+    options.onError(error);
+    if (currentSlackEnvelope() !== undefined) throw error;
+  };
   const chat = new Chat({
     userName: "t3",
     adapters: { ...options.adapters },
@@ -98,7 +104,7 @@ export async function startChatHost(options: ChatHostOptions): Promise<Chat> {
       try {
         await deliver(thread, message, context, route);
       } catch (error) {
-        options.onError(error);
+        failed(error);
       }
     };
   // Subscribe as the mention arrives: a quick second message then reaches the core
@@ -119,7 +125,7 @@ export async function startChatHost(options: ChatHostOptions): Promise<Chat> {
     try {
       await options.onStop?.(event.threadId, event.userId);
     } catch (error) {
-      options.onError(error);
+      failed(error);
     }
   });
   chat.onAppContextChanged((event) => {
@@ -132,7 +138,7 @@ export async function startChatHost(options: ChatHostOptions): Promise<Chat> {
     try {
       await options.onReaction?.(toInboundReaction(event));
     } catch (error) {
-      options.onError(error);
+      failed(error);
     }
   });
   chat.onAction(async (event) => {
@@ -140,7 +146,7 @@ export async function startChatHost(options: ChatHostOptions): Promise<Chat> {
     try {
       await options.onAnswer?.(event.threadId, event.user.userId, event.value ?? "");
     } catch (error) {
-      options.onError(error);
+      failed(error);
     }
   });
 

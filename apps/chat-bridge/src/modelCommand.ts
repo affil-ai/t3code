@@ -1,5 +1,5 @@
 /**
- * Office's model switch (`!opus`, `!sol-high`, `!high`), anywhere in a message.
+ * An inline model switch (`!opus`, `!sol-high`, `!high`), anywhere in a message.
  * Each name selects a provider as well as a model.
  */
 

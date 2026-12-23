@@ -38,7 +38,7 @@ export interface ThreadRoute {
   readonly worktreeFrom?: string | undefined;
   /**
    * Start the thread's worktree from this commit instead, by full SHA: links into the
-   * machine's read-only checkout. Set only by `Bridge.launchRoute`, for an Office job that never
+   * machine's read-only checkout. Set only by `Bridge.launchRoute`, for a job that never
    * changes the repository. The project, and so what the agent may use, stays the route's.
    */
   readonly readOnlyBase?: string | undefined;
@@ -48,8 +48,8 @@ export interface ThreadRoute {
 
 /** A channel's route. A channel may have several; the first that matches wins. */
 export interface ChannelRoute extends ThreadRoute {
-  /** Also place new Office conversations linked to this Slack channel here. */
-  readonly routeOffice?: boolean;
+  /** Also place new peer conversations linked to this Slack channel here. */
+  readonly routePeer?: boolean;
   readonly channelId: string;
   /** Only messages containing this text, any case, such as "[webapp]". Without it, any message. */
   readonly match?: string | undefined;
@@ -124,7 +124,7 @@ export const QUIET_RULES = [
   `When a wake adds nothing new, or only says the work is still going, answer ${QUIET_REPLY}.`,
 ].join(" ");
 
-/** The person waits on their deliverable, not on the repository's gates. Office repeats it per request; Slack says it on a thread's first turn. */
+/** The person waits on their deliverable, not on the repository's gates. Slack says it on a thread's first turn. */
 export const DELIVER_FIRST =
   "Send the requester's deliverable (files with chat_post, or the answer) as soon as it is built and checked. Run repository gates after that, or skip them for draft-only changes. Tell delegated agents the same.";
 
@@ -181,6 +181,12 @@ export interface BlockMessage {
 export interface ChatPlatform {
   /** The chat thread key prefix, such as "slack". */
   readonly id: string;
+  /**
+   * A trusted service beside the bridge rather than a public chat: it may prepare jobs for
+   * Slack threads (`InboundEvent.preparedBy`), takes private results (`reviewEnded`), and
+   * drops a delivery whose `eventId` it already has, so a send to it is always repeatable.
+   */
+  readonly isPeer?: boolean;
   /** As people and agents know it, such as "Slack". */
   readonly name: string;
   /** What one conversation is called, such as "Slack thread" or "iMessage conversation". */
@@ -209,10 +215,6 @@ export interface ChatPlatform {
   readonly refusal: (userId: string) => string;
   /** Refreshes request context just before handoff, without saving it to the inbox. Undefined rejects it. */
   readonly prepare?: (event: InboundEvent) => Promise<InboundEvent | undefined>;
-  /** A tagged, externally owned thread receives this message without a bridge binding or answer watch. */
-  readonly feedbackTarget?: (
-    event: InboundEvent,
-  ) => Promise<{ threadId: string; note: string } | undefined>;
   /**
    * Associates prepared resources with the accepted run, including steers.
    * Called again after a restart until it succeeds, and before the run's end is reported.
@@ -326,6 +328,13 @@ export interface ChatPlatform {
    */
   readonly backgroundStatus?: boolean;
 }
+
+/**
+ * A conversation with one person, such as a Slack direct message. It never shares a T3 thread's
+ * answers with another conversation. Read from the key alone, so it holds after a restart.
+ */
+export const isPrivateChat = (chatThreadKey: string): boolean =>
+  /^(?:slack:D|imessage:)/.test(chatThreadKey);
 
 /** The status text while delegated work goes on after the turn. */
 export const BACKGROUND_STATUS = "Working in the background…";

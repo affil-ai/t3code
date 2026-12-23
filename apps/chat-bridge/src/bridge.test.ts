@@ -19,6 +19,7 @@ import {
   READ_ONLY_FOLDER_NOTE,
   NEVER_STARTED_TEXT,
   REACTION_NOTE,
+  WITHHELD_TEXT,
   WORK_RUNNING_NOTE,
 } from "./bridge.ts";
 import type { PlanStep, RunStep } from "./activity.ts";
@@ -31,7 +32,7 @@ import {
   QUIET_REPLY,
   type ThreadRoute,
 } from "./platform.ts";
-import { NO_REACT_TO_STARTER, slackFirstTurnNote, slackPlatform } from "./slack/platform.ts";
+import { slackFirstTurnNote, slackPlatform } from "./slack/platform.ts";
 import { postVisibleReply } from "./slack/visibleReply.ts";
 import { SLACK_REPLY_STYLE } from "./slack/replyStyle.ts";
 import { imessagePlatform } from "./imessage/platform.ts";
@@ -46,11 +47,12 @@ import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/rese
 import { startSlackThread } from "./slack/start.ts";
 import { callTool } from "./toolServer.ts";
 import {
-  connectSlackRelay,
-  currentRelayedRow,
-  isChatSdkDedupeKey,
-  type SlackInboxRow,
-} from "./slack/relay.ts";
+  fakeSlackSocket,
+  INSTALLATION_API,
+  slackEventBody,
+  slackInteractionBody,
+} from "./slack/fakeSlackSocket.ts";
+import { currentSlackEnvelope, isChatSdkDedupeKey } from "./slack/ingress.ts";
 import { MachinePools, type MachineLoad } from "./pool.ts";
 import { BridgeStore, ensureSchema } from "./store.ts";
 import { T3ToolError, type T3Tools } from "./t3Client.ts";
@@ -390,6 +392,13 @@ function fakeT3() {
   };
 }
 
+/** Slack answering that it didn't take a post, as its Web API client throws it. */
+const slackRefusal = (error: string) =>
+  Object.assign(new Error(`An API error occurred: ${error}`), {
+    code: "slack_webapi_platform_error",
+    data: { ok: false, error },
+  });
+
 function freshDatabase(): NodeSqlite.DatabaseSync {
   const db = new NodeSqlite.DatabaseSync(":memory:");
   ensureSchema(db);
@@ -400,6 +409,7 @@ function harness(
   db = freshDatabase(),
   options: {
     directRoute?: ThreadRoute;
+    dmMachines?: ConstructorParameters<typeof Bridge>[0]["dmMachines"];
     mail?: ConstructorParameters<typeof T3Threads>[4];
     post?: (reply: Reply) => Promise<void>;
     history?: () => Promise<ReadonlyArray<EarlierMessage>>;
@@ -421,9 +431,9 @@ function harness(
     /** The same T3 as another harness's, such as across a restart. */
     t3?: ReturnType<typeof fakeT3>;
     now?: () => number;
-    /** Told when each run and its delegated work end, as Office's article staging is. */
+    /** Told when each run and its delegated work end, as a peer's file staging is. */
     runEnded?: ChatPlatform["runEnded"];
-    /** Another platform served beside Slack, such as Office's channel. */
+    /** Another platform served beside Slack, such as a peer. */
     otherPlatform?: ChatPlatform;
     /** Slack calls to take from elsewhere, such as the real Slack host's. */
     slack?: Partial<ChatPlatform>;
@@ -490,7 +500,7 @@ function harness(
               postBlocks: async (message) => {
                 if (questionPostFailures > 0) {
                   questionPostFailures -= 1;
-                  throw new Error("Slack is unavailable");
+                  throw slackRefusal("not_in_channel");
                 }
                 blockPosts.push(message);
                 return `900.${blockPosts.length}`;
@@ -526,6 +536,7 @@ function harness(
     },
     sleep: options.sleep ?? (async () => {}),
     now: options.now ?? (() => clock),
+    ...(options.dmMachines === undefined ? {} : { dmMachines: options.dmMachines }),
     ...(options.place === undefined ? {} : { place: options.place(store) }),
     readOnlyBase: async (environmentId) => options.readOnlyBases?.[environmentId],
   });
@@ -602,25 +613,6 @@ it("starts a thread on a mention and posts its final answer", async () => {
   t3.finish("run-1", "completed", "Fixed.");
   await bridge.idle();
   assert.deepStrictEqual(posted, [{ chatThreadKey: "slack:C1:100.1", text: "Fixed." }]);
-});
-
-it("tells the agent not to react when John Ta starts a Slack chat", async () => {
-  const { t3, bridge } = harness(undefined, { allowEveryone: true, members: ["U0791S1K34N"] });
-  await bridge.receive(
-    event("100.1", { author: { userId: "U0791S1K34N", userName: "john", fullName: "John Ta" } }),
-  );
-  const launch = t3.calls.find((call) => call.tool === "t3_thread_launch")!;
-  assert.include(String(launch.args.message), NO_REACT_TO_STARTER);
-});
-
-it("keeps the first turn unchanged for a chat someone else starts", async () => {
-  const { t3, bridge, store } = harness();
-  await bridge.receive(event("100.1"));
-  const launch = t3.calls.find((call) => call.tool === "t3_thread_launch")!;
-  const message = String(launch.args.message);
-  assert.notInclude(message, NO_REACT_TO_STARTER);
-  assert.include(message, slackFirstTurnNote(store.binding("slack:C1:100.1")!.chatKey));
-  assert.strictEqual(slackFirstTurnNote("key", event("1")), slackFirstTurnNote("key"));
 });
 
 it("steers follow-ups into the bound thread and answers each run once", async () => {
@@ -791,7 +783,7 @@ it("starts the thread without history when reading it fails", async () => {
 it("continues a thread the bot posted in when it has no record of it", async () => {
   const asked: Array<string> = [];
   const { t3, bridge } = harness(freshDatabase(), {
-    history: async () => [said("Office", "Opened the pull request.")],
+    history: async () => [said("Assistant", "Opened the pull request.")],
     tookPart: async (chatThreadKey) => {
       asked.push(chatThreadKey);
       return chatThreadKey === "slack:C1:100.1";
@@ -825,7 +817,7 @@ it("keeps the newest earlier messages within the size limit", () => {
 
 it("starts a chat from the thread above a bare mention", async () => {
   const history = async () => [
-    said("Jenny", "<@U-Vivek> i think this compliance run is stuck https://jobs/42"),
+    said("Ada", "<@U-Bo> i think this compliance run is stuck https://jobs/42"),
   ];
   const { t3, bridge, posted } = harness(freshDatabase(), { history });
   const outcome = await bridge.receive(event("100.5", { text: "" }));
@@ -835,7 +827,7 @@ it("starts a chat from the thread above a bare mention", async () => {
   const message = String(launch.args.message);
   assert.include(
     message,
-    "Jenny (<@U-Jenny>): <@U-Vivek> i think this compliance run is stuck https://jobs/42",
+    "Ada (<@U-Ada>): <@U-Bo> i think this compliance run is stuck https://jobs/42",
   );
   assert.include(message, BARE_MENTION_REQUEST);
   // The thread is named for what it asks, not for the bare mention.
@@ -973,7 +965,11 @@ it("hands an added reaction to the thread as a message, and keeps a removed one 
     slack: {
       message: async (_chatThreadKey: string, messageId: string) =>
         messageId === "100.2"
-          ? { name: "Office", own: true, text: "Done. I replaced the icon.\n\nShould I delete it?" }
+          ? {
+              name: "Assistant",
+              own: true,
+              text: "Done. I replaced the icon.\n\nShould I delete it?",
+            }
           : undefined,
     },
   });
@@ -1149,12 +1145,49 @@ it("starts direct messages in the direct-message project, when there is one", as
   });
 });
 
+it("starts an owner's direct message on their own machine without a shared route, and no one else's", async () => {
+  const dmMachines = [
+    { environmentId: "env-free", projectId: "project-free" },
+    { environmentId: "env-ada", projectId: "project-ada", userId: "U1" },
+  ];
+  const dm = (userId: string) =>
+    event("200.1", {
+      chatThreadKey: "slack:D1:200.1",
+      channelId: "D1",
+      direct: true,
+      author: { userId, userName: userId, fullName: userId },
+    });
+  const start = async (userId: string, directRoute?: ThreadRoute) => {
+    const h = harness(freshDatabase(), {
+      dmMachines,
+      allowEveryone: true,
+      members: ["U1", "U2"],
+      ...(directRoute === undefined ? {} : { directRoute }),
+    });
+    const outcome = await h.bridge.receive(dm(userId));
+    const launch = h.t3.calls.find((call) => call.tool === "t3_thread_launch");
+    const machine = h.store.threadEnvironment(THREAD);
+    h.bridge.stop();
+    return { outcome, machine, projectId: launch?.args.projectId };
+  };
+  assert.deepInclude(await start("U1"), { machine: "env-ada", projectId: "project-ada" });
+  // The unnamed machine is not a fallback; only a shared route opens it to others.
+  assert.deepStrictEqual(await start("U2"), {
+    outcome: { type: "ignored", reason: "unmapped_channel" },
+    machine: undefined,
+    projectId: undefined,
+  });
+  const shared = { projectId: "project-shared" };
+  assert.deepInclude(await start("U2", shared), { machine: "env-free" });
+  assert.deepInclude(await start("U1", shared), { machine: "env-ada" });
+});
+
 it("stops posting an answer Slack keeps refusing", async () => {
   let attempts = 0;
   const { t3, bridge, store } = harness(freshDatabase(), {
     post: async () => {
       attempts++;
-      throw new Error("msg_too_long");
+      throw slackRefusal("msg_too_long");
     },
   });
   await bridge.receive(event("100.1"));
@@ -1692,18 +1725,18 @@ it("records the pre-switch model for a linked conversation, so its picker doesn'
   await bridge.receive(event("100.1"));
   t3.finish("run-1", "completed", "Fixed.");
   await bridge.idle();
-  // Office's side of the same chat, linked to the thread with nothing followed yet.
+  // A peer's side of the same chat, linked to the thread with nothing followed yet.
   store.insertBinding({
-    chatThreadKey: "office:chat-1",
-    channelId: "office",
+    chatThreadKey: "peer:chat-1",
+    channelId: "chat-1",
     projectId: PROJECT,
     threadId: THREAD,
-    chatKey: "office-key",
+    chatKey: "peer-key",
     createdByUserId: "U1",
   });
   await bridge.receive(event("100.2", { kind: "follow_up", text: "!astra-low" }));
-  // Office follows from the model before the switch, so its unchanged picker keeps Astra.
-  assert.deepStrictEqual(store.followedModel("office:chat-1"), {
+  // The peer follows from the model before the switch, so its unchanged picker keeps Astra.
+  assert.deepStrictEqual(store.followedModel("peer:chat-1"), {
     instanceId: "claudeAgent",
     model: "claude-opus-5-5",
   });
@@ -2574,15 +2607,15 @@ it("asks for a native Slack table before posting a fenced comparison to any reci
   const table = "| Part | Draft | Live |\n| --- | --- | --- |\n| Link | One step | Two steps |";
   await expect(post("Differences\n```\n" + ascii + "\n```\nEnd")).rejects.toThrow(/Markdown/);
   store.insertBinding({
-    chatThreadKey: "office:chat-1",
-    channelId: "office",
+    chatThreadKey: "peer:chat-1",
+    channelId: "chat-1",
     projectId: PROJECT,
     threadId: THREAD,
-    chatKey: "office-key",
+    chatKey: "peer-key",
     createdByUserId: "U1",
   });
   store.setSync(THREAD, true);
-  await expect(post("```\n" + table + "\n```", "office:chat-1")).rejects.toThrow(/Markdown/);
+  await expect(post("```\n" + table + "\n```", "peer:chat-1")).rejects.toThrow(/Markdown/);
   assert.isEmpty(posted);
   store.setSync(THREAD, false);
   const literal = "```text\n" + ascii + "\n```";
@@ -2670,7 +2703,9 @@ it("posts nothing for a mentioned aside the agent answers NO_REPLY, and a non-qu
     await bridge.idle();
     // An @mention in an aside is still addressed, so it arms the fallback.
     t3.options.sendStartsRun = true;
-    await bridge.receive(event("100.2", { kind: "follow_up", text: "@Office this part is hard" }));
+    await bridge.receive(
+      event("100.2", { kind: "follow_up", text: "@Assistant this part is hard" }),
+    );
     const send = t3.calls.filter((call) => call.tool === "t3_thread_send").at(-1)!;
     assert.include(String(send.args.message), `exactly ${QUIET_REPLY}`);
     // The agent posts nothing in the run.
@@ -2788,7 +2823,7 @@ it("settles a request with its done post, and only the request armed when the ag
   h.t3.options.sendStartsRun = true;
   await h.bridge.receive(event("100.1"));
   await agentPost(h, "run-1", "answer", "A: use the archive button.");
-  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "@Office and B?" }));
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "@Assistant and B?" }));
   h.t3.finish("run-1", "completed", "Answered A.");
   h.t3.finish("run-2", "completed", "B: it syncs nightly.");
   await h.bridge.idle();
@@ -2948,7 +2983,7 @@ it("takes a delivered bot's message as an aside in a bound thread only", async (
   const h = harness(undefined, SILENT);
   const { t3, bridge, posted } = h;
   t3.options.sendStartsRun = true;
-  const joan = { userId: "BJOAN", userName: "unknown", fullName: "Joan of Affil", isBot: true };
+  const joan = { userId: "BJOAN", userName: "unknown", fullName: "Joan of Acme", isBot: true };
   const fromJoan = (ts: string) =>
     event(ts, {
       kind: "follow_up",
@@ -2972,7 +3007,7 @@ it("takes a delivered bot's message as an aside in a bound thread only", async (
   const send = t3.calls.findLast((call) => call.tool === "t3_thread_send")!;
   assert.include(
     String(send.args.message),
-    "Slack message 100.2 from Joan of Affil (<@BJOAN>) [bot]:\n\nCrawl and Scrape complete",
+    "Slack message 100.2 from Joan of Acme (<@BJOAN>) [bot]:\n\nCrawl and Scrape complete",
   );
   t3.finish("run-2", "completed", "Reviewed the crawl.");
   await bridge.idle();
@@ -3033,7 +3068,7 @@ it("makes Slack and iMessage silent by default, and tells their agents when to p
 });
 
 it("asks for an acknowledgement in the first turn only, and the reply style in every turn", async () => {
-  // Office asks for it, and the harness platform mirrors that; Slack acknowledges with a reaction instead.
+  // A peer asks for it, and the harness platform mirrors that; Slack acknowledges with a reaction instead.
   assert.isUndefined(SLACK.acknowledgeFirst);
   const { t3, bridge } = harness();
   await bridge.receive(event("100.1"));
@@ -3214,12 +3249,14 @@ it("asks a question again after posting it failed, and takes no message as its a
   await bridge.idle();
 });
 
-it("posts an answer after a restart between claiming it and posting it, with the same delivery id", async () => {
+/** A bridge that stops with its answer's post under way, then a restart on the same database. */
+async function restartMidPost(slack: Partial<ChatPlatform> = {}) {
   const db = freshDatabase();
   const deliveries: Array<string | undefined> = [];
   let posting = () => {};
   const reached = new Promise<void>((resolve) => (posting = resolve));
   const first = harness(db, {
+    slack,
     post: (message: OutboundMessage) => {
       deliveries.push(message.eventId);
       posting();
@@ -3230,140 +3267,145 @@ it("posts an answer after a restart between claiming it and posting it, with the
   first.t3.finish("run-1", "completed", "Fixed.");
   await reached;
   first.bridge.stop();
-
-  const posted: Array<string> = [];
   const second = harness(db, {
+    slack,
     t3: first.t3,
-    post: async (message: OutboundMessage) => {
-      deliveries.push(message.eventId);
-      posted.push(message.text);
-    },
+    post: async (message: OutboundMessage) => void deliveries.push(message.eventId),
   });
   await second.bridge.resume();
   await second.bridge.idle();
-  assert.deepStrictEqual(posted, ["Fixed."]);
-  assert.deepStrictEqual(deliveries, ["answer:thread-1:run-1", "answer:thread-1:run-1"]);
-  assert.deepStrictEqual(second.store.pendingReplies(), []);
+  return { deliveries, store: second.store };
+}
+
+it("holds an answer whose post a restart cut short, since Slack may already show it", async () => {
+  const { deliveries, store } = await restartMidPost();
+  assert.deepStrictEqual(deliveries, ["answer:thread-1:run-1"]);
+  assert.deepStrictEqual(store.pendingReplies(), []);
+  assert.deepStrictEqual(
+    store.heldSends().map(({ eventId, chatThreadKey }) => [eventId, chatThreadKey]),
+    [["answer:thread-1:run-1", "slack:C1:100.1"]],
+  );
 });
 
-/**
- * The bridge's Slack adapter on a real `Chat`, fed by Office's relay, wired as
- * `bin.ts` wires it. Slack's Web API points at an address that refuses
- * connections, so user lookups fail and names fall back to ids.
- */
-async function relayedSlack(
+it("sends a peer the answer again after a restart, under the delivery id it drops repeats by", async () => {
+  const { deliveries, store } = await restartMidPost({ isPeer: true });
+  assert.deepStrictEqual(deliveries, ["answer:thread-1:run-1", "answer:thread-1:run-1"]);
+  assert.deepStrictEqual(store.pendingReplies(), []);
+  assert.deepStrictEqual(store.heldSends(), []);
+});
+
+it("posts an answer after a restart that came before its post began", async () => {
+  const db = freshDatabase();
+  const first = harness(db);
+  await first.bridge.receive(event("100.1"));
+  first.bridge.stop();
+  first.store.claimReply({ runId: "run-1", threadId: THREAD, chatThreadKey: "slack:C1:100.1" });
+  first.t3.finish("run-1", "completed", "Fixed.");
+  const second = harness(db, { t3: first.t3 });
+  await second.bridge.resume();
+  await second.bridge.idle();
+  assert.deepStrictEqual(
+    second.posted.map((reply) => reply.text),
+    ["Fixed."],
+  );
+});
+
+/** The bridge's Slack host on a real `Chat`, fed by its own receiver, wired as `bin.ts` wires it. */
+async function liveSlack(
   bridge: Bridge,
   db: NodeSqlite.DatabaseSync,
+  apiUrl?: string,
   options: {
     /** Stands in for the Slack host's hand-off of each SDK message to the core. */
-    deliver?: (handOff: () => Promise<void>) => Promise<void>;
-    /** Marking rows delivered fails, as when Office is unreachable. */
-    deliveredFails?: boolean;
-    sleep?: (ms: number) => Promise<void>;
-    timeout?: (ms: number) => Promise<void>;
-    /** Slack's Web API, such as a `fakeSlackApi`; by default an address that refuses. */
-    apiUrl?: string;
+    readonly deliver?: (handOff: () => Promise<void>) => Promise<void>;
+    readonly timeout?: (ms: number) => Promise<void>;
   } = {},
 ) {
+  const api = apiUrl === undefined ? await fakeSlackApi(INSTALLATION_API) : undefined;
+  const socket = fakeSlackSocket();
+  let shortcut: ReturnType<typeof modelShortcut> | undefined;
   const slackParts = createSlackHost({
     botToken: "xoxb-test",
-    transport: { kind: "office-relay" },
+    transport: { kind: "socket", appToken: "xapp-test" },
     botUserId: "UBOT",
-    apiUrl: options.apiUrl ?? "http://127.0.0.1:9/api/",
+    apiUrl: apiUrl ?? api!.apiUrl,
+    database: db,
+    openSocket: socket.open,
+    ingressTimers: {
+      sleep: async () => {},
+      // Nothing here runs long enough to time out, unless the test says.
+      timeout: options.timeout ?? (() => new Promise<void>(() => {})),
+      grace: async () => {},
+    },
+    onInteraction: (body) => shortcut?.(body) ?? Promise.resolve(false),
     onEvent: (inbound) => bridge.receive(inbound),
   });
+  shortcut = modelShortcut(slackParts.adapter.webClient, bridge, () => {});
   const chat = await startChatHost({
     adapters: { slack: slackParts.adapter },
     deliver: {
-      slack: (thread, message, context, route) => {
-        const handOff = () => slackParts.deliver(thread, message, context, route);
+      slack: (...args) => {
+        const handOff = () => slackParts.deliver(...args);
         return options.deliver ? options.deliver(handOff) : handOff();
       },
     },
     state: createChatState(db, {
-      reclaim: (key) => currentRelayedRow()?.redispatch === true && isChatSdkDedupeKey(key),
+      reclaim: (key) => currentSlackEnvelope()?.redispatch === true && isChatSdkDedupeKey(key),
     }),
     onError: (error) => assert.fail(String(error)),
     onAnswer: (chatThreadKey, userId, value) =>
       bridge.questionClicked(chatThreadKey, userId, value),
     onReaction: (reaction) => bridge.reacted(reaction),
     onStop: (chatThreadKey, userId) =>
-      bridge.stopRequested(chatThreadKey, userId, currentRelayedRow()?.eventTimeMs),
+      bridge.stopRequested(chatThreadKey, userId, currentSlackEnvelope()?.eventTimeMs),
     log: () => {},
   });
-  let push: (rows: ReadonlyArray<SlackInboxRow>) => void = () => {};
-  const delivered: Array<{ ids: ReadonlyArray<string>; handled: boolean }> = [];
-  let handled = () => false;
-  const relay = connectSlackRelay({
-    transport: "office-relay",
-    source: {
-      subscribeSlackInbox: (onRows) => {
-        push = onRows;
-        return () => {};
-      },
-      peekSlackInbox: async () => [],
-      slackDelivered: async (ids) => {
-        if (options.deliveredFails === true) throw new Error("Office is unreachable");
-        delivered.push({ ids, handled: handled() });
-      },
-    },
-    store: new BridgeStore(db),
-    onInteraction: modelShortcut(slackParts.adapter.webClient, bridge, () => {}),
-    chat,
-    log: () => {},
-    sleep: options.sleep ?? (async () => {}),
-    // No row here runs long enough to time out, unless the test says.
-    timeout: options.timeout ?? (() => new Promise<void>(() => {})),
-  })!;
+  const ingress = slackParts.ingress!;
+  await ingress.start();
+  let events = 0;
   return {
     /** The Slack-only calls, as `bin.ts` gets them once the `Chat` runs. */
     host: slackParts.connect(chat),
-    delivered,
-    /** What `delivered` records about the bridge when each batch is marked. */
-    whenDelivered: (check: () => boolean) => (handled = check),
-    push: (rows: ReadonlyArray<SlackInboxRow>) => push(rows),
-    idle: () => relay.idle(),
+    /** Slack sends one event; resolves once it is handled. */
+    event: async (body: Record<string, unknown>) => {
+      socket.send("events_api", slackEventBody(`Ev${++events}`, body));
+      await ingress.idle();
+    },
+    /** Someone clicks; resolves once it is handled. */
+    interact: async (payload: Record<string, unknown>) => {
+      socket.send("interactive", slackInteractionBody(payload));
+      await ingress.idle();
+    },
     close: async () => {
-      await relay.close();
+      await ingress.close();
       await chat.shutdown();
+      await api?.close();
     },
   };
 }
 
-it("handles a relayed Slack mention, then marks the row delivered", async () => {
+it("starts a thread from a Slack mention on the socket", async () => {
   const { t3, bridge, db } = harness();
-  const slack = await relayedSlack(bridge, db);
-  slack.whenDelivered(() => t3.calls.some((call) => call.tool === "t3_thread_launch"));
-  slack.push([
-    {
-      id: "row-1",
-      kind: "event",
-      contentType: "application/json",
-      retryNum: 0,
-      rawBody: JSON.stringify({
-        type: "event_callback",
-        team_id: "T1",
-        event_id: "Ev1",
-        event: {
-          type: "app_mention",
-          channel: "C1",
-          channel_type: "channel",
-          user: "U1",
-          ts: "100.1",
-          text: "<@UBOT> fix the build",
-          team: "T1",
-        },
-      }),
-    },
-  ]);
-  await slack.idle();
-  assert.deepStrictEqual(slack.delivered, [{ ids: ["row-1"], handled: true }]);
+  const slack = await liveSlack(bridge, db);
+  await slack.event({
+    type: "app_mention",
+    channel: "C1",
+    channel_type: "channel",
+    user: "U1",
+    ts: "100.1",
+    text: "<@UBOT> fix the build",
+    team: "T1",
+  });
+  assert.lengthOf(
+    t3.calls.filter((call) => call.tool === "t3_thread_launch"),
+    1,
+  );
   t3.finish("run-1", "completed", "Fixed.");
   await bridge.idle();
   await slack.close();
 });
 
-it("resolves a question from a relayed button click", async () => {
+it("resolves a question from a Slack button click", async () => {
   const { t3, bridge, blockPosts, db } = harness();
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
@@ -3388,28 +3430,16 @@ it("resolves a question from a relayed button click", async () => {
     elements: Array<{ action_id: string; value: string }>;
   };
   const button = actions.elements[1]!;
-  const slack = await relayedSlack(bridge, db);
-  slack.whenDelivered(() => t3.calls.some((call) => call.args.action === "respond"));
-  const payload = {
+  const slack = await liveSlack(bridge, db);
+  await slack.interact({
     type: "block_actions",
     user: { id: "U1", username: "ada", name: "Ada" },
-    team: { id: "T1" },
     channel: { id: "C1" },
     container: { type: "message", channel_id: "C1", message_ts: "900.1", thread_ts: "100.1" },
     message: { ts: "900.1", thread_ts: "100.1" },
     trigger_id: "trigger-1",
     actions: [{ action_id: button.action_id, value: button.value }],
-  };
-  slack.push([
-    {
-      id: "row-2",
-      kind: "interaction",
-      contentType: "application/x-www-form-urlencoded",
-      retryNum: 0,
-      rawBody: `payload=${encodeURIComponent(JSON.stringify(payload))}`,
-    },
-  ]);
-  await slack.idle();
+  });
   const respond = t3.calls.find((call) => call.args.action === "respond");
   assert.deepStrictEqual(respond?.args, {
     action: "respond",
@@ -3417,173 +3447,77 @@ it("resolves a question from a relayed button click", async () => {
     requestId: "req-1",
     answers: { q1: "prod" },
   });
-  assert.deepStrictEqual(slack.delivered, [{ ids: ["row-2"], handled: true }]);
   t3.activity[0]!.status = "completed";
   t3.finish("run-1", "completed", "Deployed.");
   await bridge.idle();
   await slack.close();
 });
 
-it("stops the run from a relayed agent_session_stopped event before marking it delivered", async () => {
+it("hands a message to the core on a retry after a try stopped past the SDK's dedupe mark", async () => {
   const { t3, bridge, db } = harness();
-  await bridge.receive(event("100.1"));
-  const slack = await relayedSlack(bridge, db);
-  slack.whenDelivered(() => t3.calls.some((call) => call.tool === "t3_thread_interrupt"));
-  slack.push([
-    {
-      id: "row-3",
-      kind: "event",
-      contentType: "application/json",
-      retryNum: 0,
-      rawBody: JSON.stringify({
-        type: "event_callback",
-        team_id: "T1",
-        event_id: "Ev3",
-        event: { type: "agent_session_stopped", channel: "C1", thread_ts: "100.1", user: "U1" },
-      }),
-    },
-  ]);
-  await slack.idle();
-  assert.deepStrictEqual(slack.delivered, [{ ids: ["row-3"], handled: true }]);
-  t3.finish("run-1", "interrupted", "");
-  await bridge.idle();
-  await slack.close();
-});
-
-/** `retryNum` is Slack's: a row Office first received on Slack's retry carries 1. */
-const relayedMention = (id: string, retryNum = 0): SlackInboxRow => ({
-  id,
-  kind: "event",
-  contentType: "application/json",
-  retryNum,
-  rawBody: JSON.stringify({
-    type: "event_callback",
-    team_id: "T1",
-    event_id: `Ev-${id}`,
-    event: {
-      type: "app_mention",
-      channel: "C1",
-      channel_type: "channel",
-      user: "U1",
-      ts: "100.1",
-      event_ts: "100.1",
-      text: "<@UBOT> fix the build",
-      team: "T1",
-    },
-  }),
-});
-
-/** A press of Slack's stop button in thread 100.1, at `eventTs` (Slack's seconds) when given. */
-const relayedStop = (id: string, eventTs?: string): SlackInboxRow => ({
-  id,
-  kind: "event",
-  contentType: "application/json",
-  retryNum: 0,
-  rawBody: JSON.stringify({
-    type: "event_callback",
-    team_id: "T1",
-    event_id: `Ev-${id}`,
-    event: {
-      type: "agent_session_stopped",
-      channel: "C1",
-      thread_ts: "100.1",
-      user: "U1",
-      ...(eventTs === undefined ? {} : { event_ts: eventTs }),
-    },
-  }),
-});
-
-/** A first try that gets past the Chat SDK's dedupe mark, then never reaches the core. */
-function stallFirstHandOff() {
   let handOffs = 0;
   let stalled!: () => void;
   const reached = new Promise<void>((resolve) => (stalled = resolve));
-  return {
-    reached,
-    handOffs: () => handOffs,
-    deliver: (handOff: () => Promise<void>) => {
+  const timers: Array<() => void> = [];
+  const slack = await liveSlack(bridge, db, undefined, {
+    deliver: (handOff) => {
       handOffs += 1;
       if (handOffs > 1) return handOff();
       stalled();
       return new Promise<void>(() => {});
     },
-  };
-}
-
-it("hands a relayed message to the core on a retry after a try stopped past the SDK's dedupe mark", async () => {
-  const { t3, bridge, db } = harness();
-  const first = stallFirstHandOff();
-  const timers: Array<() => void> = [];
-  const slack = await relayedSlack(bridge, db, {
-    deliver: first.deliver,
     timeout: () => new Promise<void>((resolve) => void timers.push(resolve)),
   });
-  const launches = () => t3.calls.filter((call) => call.tool === "t3_thread_launch").length;
-  slack.whenDelivered(() => launches() === 1);
-  // Office first got it on Slack's retry; the adapter's event-delivered mark must not skip it.
-  slack.push([relayedMention("row-1", 1)]);
-  await first.reached;
-  // The stalled try times out; the retry must not be a no-op that gets the row marked delivered.
+  const handled = slack.event({
+    type: "app_mention",
+    channel: "C1",
+    channel_type: "channel",
+    user: "U1",
+    ts: "100.1",
+    text: "<@UBOT> fix the build",
+    team: "T1",
+  });
+  await reached;
+  // The stalled try times out; the retry must not be dropped as a duplicate.
   for (const fire of timers.splice(0)) fire();
-  await slack.idle();
-  assert.strictEqual(first.handOffs(), 2);
-  assert.strictEqual(launches(), 1);
-  assert.deepStrictEqual(slack.delivered, [{ ids: ["row-1"], handled: true }]);
+  await handled;
+  assert.strictEqual(handOffs, 2);
+  assert.lengthOf(
+    t3.calls.filter((call) => call.tool === "t3_thread_launch"),
+    1,
+  );
   t3.finish("run-1", "completed", "Fixed.");
   await bridge.idle();
   await slack.close();
 });
 
-it("hands a relayed message to the core after a restart that cut its first try short", async () => {
-  const { t3, bridge, db } = harness();
-  // The first process gets past the SDK's dedupe mark, then dies.
-  const first = stallFirstHandOff();
-  const before = await relayedSlack(bridge, db, { deliver: first.deliver });
-  // Office first got it on Slack's retry; the adapter's event-delivered mark must not skip it.
-  before.push([relayedMention("row-1", 1)]);
-  await first.reached;
-
-  const after = await relayedSlack(bridge, db);
-  const launches = () => t3.calls.filter((call) => call.tool === "t3_thread_launch").length;
-  after.whenDelivered(() => launches() === 1);
-  after.push([relayedMention("row-1", 1)]);
-  await after.idle();
-  assert.strictEqual(launches(), 1);
-  assert.deepStrictEqual(after.delivered, [{ ids: ["row-1"], handled: true }]);
-  t3.finish("run-1", "completed", "Fixed.");
-  await bridge.idle();
-  await after.close();
-});
-
-it("only marks delivered a stop row handled before a restart, without stopping again", async () => {
+it("stops the run once from Slack's stop button, though Slack sends it again after a restart", async () => {
   const { t3, bridge, db } = harness();
   await bridge.receive(event("100.1"));
   const interrupts = () => t3.calls.filter((call) => call.tool === "t3_thread_interrupt").length;
-  // The first process stops the run, then dies before Office hears the row was delivered.
-  let markFailed!: () => void;
-  const markingFailed = new Promise<void>((resolve) => (markFailed = resolve));
-  const before = await relayedSlack(bridge, db, {
-    deliveredFails: true,
-    sleep: () => {
-      markFailed();
-      return new Promise<void>(() => {});
-    },
-  });
-  before.push([relayedStop("row-3")]);
-  await markingFailed;
+  // Each connection here numbers its events from one, so both send the same event id.
+  const before = await liveSlack(bridge, db);
+  await before.event(stopPressed());
   assert.strictEqual(interrupts(), 1);
-
-  const after = await relayedSlack(bridge, db);
-  after.push([relayedStop("row-3")]);
-  await after.idle();
+  await before.close();
+  const after = await liveSlack(bridge, db);
+  await after.event(stopPressed());
   assert.strictEqual(interrupts(), 1);
-  assert.deepStrictEqual(after.delivered, [{ ids: ["row-3"], handled: false }]);
   t3.finish("run-1", "interrupted", "");
   await bridge.idle();
   await after.close();
 });
 
-it("ignores a relayed stop from before the thread's latest run was asked for", async () => {
+/** A press of Slack's stop button in thread 100.1, at `eventTs` (Slack's seconds) when given. */
+const stopPressed = (eventTs?: string) => ({
+  type: "agent_session_stopped",
+  channel: "C1",
+  thread_ts: "100.1",
+  user: "U1",
+  ...(eventTs === undefined ? {} : { event_ts: eventTs }),
+});
+
+it("ignores a replayed stop from before the thread's latest run was asked for", async () => {
   const { t3, bridge, db } = harness();
   await bridge.receive(event("100.1"));
   // T3 lists the run as asked for at 10:00:05 UTC; Slack times are seconds since the epoch.
@@ -3592,38 +3526,31 @@ it("ignores a relayed stop from before the thread's latest run was asked for", a
     { runId: "run-1", ordinal: 1, status: "running", requestedAt: "2025-11-09T10:00:05.000Z" },
   ];
   const interrupts = () => t3.calls.filter((call) => call.tool === "t3_thread_interrupt").length;
-  const slack = await relayedSlack(bridge, db);
-  slack.push([relayedStop("row-old", String((runAsked - 60_000) / 1000))]);
-  await slack.idle();
+  const slack = await liveSlack(bridge, db);
+  await slack.event(stopPressed(String((runAsked - 60_000) / 1000)));
   assert.strictEqual(interrupts(), 0);
-  assert.deepStrictEqual(
-    slack.delivered.flatMap((batch) => batch.ids),
-    ["row-old"],
-  );
 
   // A stop that looks a few seconds early, because Slack's clock and the host's differ, still stops it.
-  slack.push([relayedStop("row-skewed", String((runAsked - 3_000) / 1000))]);
-  await slack.idle();
+  await slack.event(stopPressed(String((runAsked - 3_000) / 1000)));
   assert.strictEqual(interrupts(), 1);
   t3.finish("run-1", "interrupted", "");
   await bridge.idle();
   await slack.close();
 });
 
-it("resends a relayed message its dedupe dropped, so the next start hands it on once", async () => {
+it("resends a message its dedupe dropped, so the next start hands it on once", async () => {
   const db = freshDatabase();
   const first = harness(db);
   const launches = (t3: ReturnType<typeof fakeT3>) =>
     t3.calls.filter((call) => call.tool === "t3_thread_launch").length;
   // A try that got past both dedupe marks and never reached T3, as in production.
   first.store.markHandled("slack:C1:100.1");
-  const slack = await relayedSlack(first.bridge, db);
   await createChatState(db).set("dedupe:slack:100.1", true, 60_000);
-  // Office records the row again under a new event id: both marks drop it.
-  slack.push([relayedMention("row-2")]);
-  await slack.idle();
+  assert.deepStrictEqual(await first.bridge.receive(event("100.1")), {
+    type: "ignored",
+    reason: "duplicate",
+  });
   assert.strictEqual(launches(first.t3), 0);
-  await slack.close();
   first.bridge.stop();
 
   const api = await fakeSlackApi({
@@ -3636,7 +3563,7 @@ it("resends a relayed message its dedupe dropped, so the next start hands it on 
   try {
     const host = createSlackHost({
       botToken: "xoxb-test",
-      transport: { kind: "office-relay" },
+      transport: { kind: "outbound" },
       botUserId: "UBOT",
       apiUrl: api.apiUrl,
       onEvent: async () => ({ type: "pending" }),
@@ -3670,7 +3597,7 @@ it("resends a relayed message its dedupe dropped, so the next start hands it on 
   assert.strictEqual(launches(second.t3), 1);
   const launch = second.t3.calls.find((call) => call.tool === "t3_thread_launch")!;
   assert.include(String(launch.args.message), "fix the build");
-  // Handled once: the same message again, live or relayed, is a duplicate.
+  // Handled once: the same message again is a duplicate.
   assert.deepStrictEqual(await second.bridge.receive(event("100.1")), {
     type: "ignored",
     reason: "duplicate",
@@ -3716,7 +3643,7 @@ it("refuses to resend a message that already reached T3, so a restart never runs
   try {
     const host = createSlackHost({
       botToken: "xoxb-test",
-      transport: { kind: "office-relay" },
+      transport: { kind: "outbound" },
       botUserId: "UBOT",
       apiUrl: api.apiUrl,
       onEvent: async () => ({ type: "pending" }),
@@ -3749,7 +3676,7 @@ it("refuses to resend a message that already reached T3, so a restart never runs
   assert.deepStrictEqual(second.posted, []);
 });
 
-it("reads nothing back from Slack on a start with Office's relay, and still drains saved events", async () => {
+it("reads Slack back on a start only where it receives events, and drains saved ones either way", async () => {
   /** A restart after a bound Slack thread got a reply the bridge saved and didn't hand on. */
   const restart = async (transport: SlackTransport) => {
     const db = freshDatabase();
@@ -3808,18 +3735,18 @@ it("reads nothing back from Slack on a start with Office's relay, and still drai
     }
   };
 
-  const relayed = await restart({ kind: "office-relay" });
-  assert.deepStrictEqual(relayed.reads, []);
-  assert.lengthOf(relayed.sent, 1);
-  assert.include(relayed.sent[0], "and the tests");
-  assert.deepStrictEqual(relayed.inbox, []);
-  // Socket Mode, which has no relay, reads the bound thread back on the same start.
+  const outbound = await restart({ kind: "outbound" });
+  assert.deepStrictEqual(outbound.reads, []);
+  assert.lengthOf(outbound.sent, 1);
+  assert.include(outbound.sent[0], "and the tests");
+  assert.deepStrictEqual(outbound.inbox, []);
+  // Socket Mode reads the bound thread back on the same start.
   const socket = await restart({ kind: "socket", appToken: "xapp-test" });
   assert.include(socket.reads, "conversations.replies");
   assert.lengthOf(socket.sent, 1);
 });
 
-/** A Slack harness whose platform records each run it is told ended, as Office's article staging is. */
+/** A Slack harness whose platform records each run it is told ended, as a peer's file staging is. */
 function releaseHarness(
   options: { t3?: ReturnType<typeof fakeT3>; db?: NodeSqlite.DatabaseSync } = {},
 ) {
@@ -3835,7 +3762,7 @@ function releaseHarness(
 
 it("tells the platform a run ended only once its delegated work settles", async () => {
   const h = releaseHarness();
-  await h.bridge.receive(event("100.1", { text: "<@UOFFICE> fix the Rome FAQs" }));
+  await h.bridge.receive(event("100.1", { text: "<@UBOT> fix the Rome FAQs" }));
   // The parent hands the work to a subagent and ends its turn.
   h.t3.options.delegatedPending = true;
   h.t3.finish("run-1", "completed", "A subagent is staging the edits.");
@@ -3865,7 +3792,7 @@ async function twoTurnsWithDelegatedWork(
 ) {
   h.t3.options.sendStartsRun = true;
   h.t3.options.delegatedPendingRuns = pending;
-  await h.bridge.receive(event("100.1", { text: "<@UOFFICE> fix the Rome FAQs" }));
+  await h.bridge.receive(event("100.1", { text: "<@UBOT> fix the Rome FAQs" }));
   pending.add("run-1");
   h.t3.finish("run-1", "completed", "A subagent is staging the edits.");
   await h.t3.tick();
@@ -3932,17 +3859,16 @@ it("ends a joined run after a restart once its own delegated work settles", asyn
 
 /**
  * `slack_start` binds a Slack thread to a T3 thread; then people answer there, as Slack sends
- * it through Office's relay. Every path is the real one but T3's and Slack's Web API.
+ * it over the socket. Every path is the real one but T3's and Slack's Web API.
  */
 async function slackStartHarness(thread: { readonly root?: string } = {}): Promise<{
   readonly h: ReturnType<typeof subagentHarness>;
-  readonly slack: Awaited<ReturnType<typeof relayedSlack>>;
+  readonly slack: Awaited<ReturnType<typeof liveSlack>>;
   readonly api: Awaited<ReturnType<typeof fakeSlackApi>>;
   readonly start: (args: Record<string, unknown>) => Promise<string>;
   /** The tool's error, for a start that must fail. */
   readonly startError: (args: Record<string, unknown>) => Promise<string>;
-  /** Slack's events for one human message, as Office relays them. */
-  /** Slack's event for a reaction a person adds, as Office relays it. */
+  /** A person adds a reaction in Slack. */
   readonly react: (item: { channel: string; ts: string }, reaction: string) => Promise<void>;
   readonly say: (where: {
     channel: string;
@@ -3954,7 +3880,7 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
   readonly t3Got: () => { sends: Array<[string, string]>; launches: number };
   readonly close: () => Promise<void>;
 }> {
-  let host: Awaited<ReturnType<typeof relayedSlack>>["host"] | undefined;
+  let host: Awaited<ReturnType<typeof liveSlack>>["host"] | undefined;
   const parts = harness(freshDatabase(), {
     directRoute: { projectId: PROJECT },
     routes: [{ channelId: "C0CHAN1", projectId: PROJECT }],
@@ -3979,6 +3905,7 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
   let runs = 0;
   const h = { ...parts, attach: async () => {} };
   const api = await fakeSlackApi({
+    ...INSTALLATION_API,
     "users.info": (args) => ({ ok: true, user: { id: args.user, name: "ada", real_name: "Ada" } }),
     // Only the bot's own post can be read back; anything else is unknown, as it was.
     "conversations.replies": (args) =>
@@ -3995,7 +3922,6 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
             ],
           }
         : { ok: false, error: "unknown_method" },
-    "auth.test": () => ({ ok: true, user_id: "UBOT", bot_id: "BBOT" }),
     "chat.postMessage": (args) => {
       const channel = args.channel!.startsWith("U") ? "D0DMADA" : args.channel!;
       const ts = "1794300500.000100";
@@ -4009,7 +3935,7 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
       };
     },
   });
-  const slack = await relayedSlack(parts.bridge, parts.db, { apiUrl: api.apiUrl });
+  const slack = await liveSlack(parts.bridge, parts.db, api.apiUrl);
   host = slack.host;
   const platform = slackPlatform({
     host: () => host,
@@ -4037,22 +3963,6 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
         request,
       ),
   };
-  let rows = 0;
-  const row = (event: Record<string, unknown>): SlackInboxRow => {
-    rows += 1;
-    return {
-      id: `row-${rows}`,
-      kind: "event",
-      contentType: "application/json",
-      retryNum: 0,
-      rawBody: JSON.stringify({
-        type: "event_callback",
-        team_id: "T1",
-        event_id: `Ev${rows}`,
-        event: { team: "T1", user: "U0ADA", ...event },
-      }),
-    };
-  };
   return {
     h,
     slack,
@@ -4078,25 +3988,21 @@ async function slackStartHarness(thread: { readonly root?: string } = {}): Promi
       };
       // A mention in a channel arrives twice, as Slack sends it: as a mention and as a message.
       const mentioned = !direct && text.includes("<@UBOT>");
-      slack.push([
-        ...(mentioned ? [row({ type: "app_mention", ...message })] : []),
-        row({ type: "message", ...message }),
-      ]);
-      await slack.idle();
+      const from = { team: "T1", user: "U0ADA" };
+      if (mentioned) await slack.event({ type: "app_mention", ...from, ...message });
+      await slack.event({ type: "message", ...from, ...message });
       const sent = parts.t3.calls.filter((call) => call.tool === "t3_thread_send").length;
       while (runs < sent) parts.t3.finish(`run-${++runs}`, "completed", "Done.");
       await parts.bridge.idle();
     },
     react: async (item, reaction) => {
-      slack.push([
-        row({
-          type: "reaction_added",
-          reaction,
-          item: { type: "message", ...item },
-          event_ts: "1794300700.000100",
-        }),
-      ]);
-      await slack.idle();
+      await slack.event({
+        type: "reaction_added",
+        user: "U0ADA",
+        reaction,
+        item: { type: "message", ...item },
+        event_ts: "1794300700.000100",
+      });
       const sent = parts.t3.calls.filter((call) => call.tool === "t3_thread_send").length;
       while (runs < sent) parts.t3.finish(`run-${++runs}`, "completed", "Done.");
       await parts.bridge.idle();
@@ -4127,7 +4033,7 @@ it.each([
   ],
   ["a DM", { channel: "U0ADA", text: "Picking this up here." }, "slack:D0DMADA:1794300500.000100"],
 ] as const)(
-  "continues the thread slack_start bound, from %s, when someone answers there with or without @Office",
+  "continues the thread slack_start bound, from %s, when someone answers there with or without @Assistant",
   async (_name, args, key) => {
     const s = await slackStartHarness();
     try {
@@ -4158,7 +4064,7 @@ it.each([
   },
 );
 
-it("binds the root when slack_start replies under a reply, so an @Office there continues the thread", async () => {
+it("binds the root when slack_start replies under a reply, so an @Assistant there continues the thread", async () => {
   const s = await slackStartHarness({ root: "1794300400.000100" });
   try {
     assert.include(
@@ -4325,11 +4231,11 @@ function failLaunches(machines: ReturnType<typeof machineT3>, errors: Array<Erro
 const refusedBase = () =>
   new T3ToolError(
     "t3_thread_launch",
-    `Base ref "${JOB_BASE}~0" does not resolve to a commit in project "nextcard" (/work/nextcard). No thread was created. Pass a branch, tag, or commit that exists there.`,
+    `Base ref "${JOB_BASE}~0" does not resolve to a commit in project "example" (/work/example). No thread was created. Pass a branch, tag, or commit that exists there.`,
     "invalid_request",
   );
 
-it("starts a read-only Office job in a folder of links, with everything else about its launch unchanged", async () => {
+it("starts a read-only job in a folder of links, with everything else about its launch unchanged", async () => {
   const launch = async (readOnlyWorkspace: boolean) => {
     const h = harness(undefined, { routes: ON_MACHINE, readOnlyBases: { "env-a": JOB_BASE } });
     await h.bridge.receive(event("100.1", { readOnlyWorkspace }));
@@ -4817,9 +4723,9 @@ it("keeps the hold when a stop comes from someone who may not use the bot, and a
 
 it("cleans a final message before posting it for the agent, as a fallback or as the answer", async () => {
   const final =
-    "Autosave is live. ![staff suggestions](/home/sprite/.t3/worktrees/nextcard/t3-c86a/.scratch/auto-apply.png) Checked in [E2E check](t3-thread://v2/52b7/thread:abc); PR [#4779](https://github.com/affil-ai/nextcard/pull/4779).";
+    "Autosave is live. ![staff suggestions](/home/sprite/.t3/worktrees/example/t3-c86a/.scratch/auto-apply.png) Checked in [E2E check](t3-thread://v2/52b7/thread:abc); PR [#4779](https://github.com/example/app/pull/4779).";
   const clean =
-    "Autosave is live. staff suggestions Checked in E2E check; PR [#4779](https://github.com/affil-ai/nextcard/pull/4779).";
+    "Autosave is live. staff suggestions Checked in E2E check; PR [#4779](https://github.com/example/app/pull/4779).";
   // Slack, where the agent posts for itself and the bridge only when nothing answered.
   const silent = harness(undefined, SILENT);
   await silent.bridge.receive(event("100.1"));
@@ -4878,7 +4784,7 @@ it("does not repeat a post that differs from the final message only by a local l
   );
 });
 
-it("turns a reaction Office relays from Slack into a turn for the thread it was made in", async () => {
+it("turns a Slack reaction into a turn for the thread it was made in", async () => {
   const s = await slackStartHarness({ root: "1794300400.000100" });
   try {
     await s.start({
@@ -4973,8 +4879,9 @@ it("doesn't forward a request to the old provider if T3 is busy", async () => {
   await bridge.idle();
 });
 
-it("relays a Slack message shortcut and applies a private, single-use selection to the original Sprite", async () => {
+it("takes a Slack message shortcut and applies a private, single-use selection to the original Sprite", async () => {
   const api = await fakeSlackApi({
+    ...INSTALLATION_API,
     "views.open": () => ({ ok: true, view: { id: "V1" } }),
     "chat.postEphemeral": () => ({ ok: true }),
   });
@@ -4983,29 +4890,15 @@ it("relays a Slack message shortcut and applies a private, single-use selection 
     t3,
     routes: [{ channelId: "C1", projectId: PROJECT, environmentId: "sprite" }],
   });
-  const slack = await relayedSlack(bridge, db, { apiUrl: api.apiUrl });
+  const slack = await liveSlack(bridge, db, api.apiUrl);
   try {
     await bridge.receive(event("100.1"));
     t3.finish("run-1", "completed", "Done.");
     await bridge.idle();
-    const callback_id = "office_switch_model";
-    let id = 0;
-    const interact = async (payload: Record<string, unknown>) => {
-      slack.push([
-        {
-          id: "row-" + ++id,
-          kind: "interaction",
-          retryNum: 0,
-          contentType: "application/x-www-form-urlencoded",
-          rawBody: new URLSearchParams({
-            payload: JSON.stringify({ team: { id: "T1" }, user: { id: "U1" }, ...payload }),
-          }).toString(),
-        },
-      ]);
-      await slack.idle();
-    };
+    // An app set up before the manifest had the shortcut keeps its own prefix.
+    const callback_id = "acme_switch_model";
     const open = async (ts: string, thread_ts?: string) => {
-      await interact({
+      await slack.interact({
         type: "message_action",
         callback_id,
         channel: { id: "C1" },
@@ -5025,7 +4918,7 @@ it("relays a Slack message shortcut and applies a private, single-use selection 
     );
     assert.notInclude(JSON.stringify(view), store.binding("slack:C1:100.1")!.chatKey);
     const submit = (value: string, user = "U1", team = "T1") =>
-      interact({
+      slack.interact({
         type: "view_submission",
         user: { id: user },
         team: { id: team },
@@ -5159,4 +5052,533 @@ it("sends a visible public answer once and never forwards the private wrap-up", 
     posted.map((p) => p.text),
     ["Your preview is ready."],
   );
+});
+
+// Audiences: who sees what one T3 thread writes.
+
+const SLACK_KEY = "slack:C1:100.1";
+const PEER_KEY = "peer:chat-1";
+const DM_KEY = "slack:D1:200.1";
+
+/** A trusted peer served beside Slack; its final messages are posted, as Slack's here are not. */
+function peerPlatform(overrides: Partial<ChatPlatform> = {}) {
+  const posts: Array<OutboundMessage> = [];
+  const platform: ChatPlatform = {
+    id: "peer",
+    name: "Peer",
+    place: "peer chat",
+    isPeer: true,
+    access: { allowedUserIds: [], allowEveryone: true },
+    directRoute: { projectId: PROJECT },
+    person: (_id, name) => name,
+    firstTurnNote: (chatKey) => `Chat key: ${chatKey}`,
+    refusal: () => "No access.",
+    post: async (message) => void posts.push(message),
+    ...overrides,
+  };
+  return { platform, posts, texts: () => posts.map((each) => each.text) };
+}
+
+const peerEvent = (id: string, overrides: Partial<InboundEvent> = {}): InboundEvent =>
+  event(id, {
+    eventId: `peer:${id}`,
+    chatThreadKey: PEER_KEY,
+    channelId: "chat-1",
+    direct: true,
+    ...overrides,
+  });
+
+/** A Slack thread and a peer chat on one T3 thread, with a finished turn from Slack. */
+async function linked(sync: boolean, options: Parameters<typeof harness>[1] = {}) {
+  const peer = peerPlatform();
+  const h = harness(freshDatabase(), {
+    slack: { silentByDefault: true },
+    otherPlatform: peer.platform,
+    ...options,
+  });
+  await h.bridge.receive(event("100.1"));
+  h.t3.finish("run-1", "completed", "NO_REPLY");
+  await h.bridge.idle();
+  await h.bridge.linkConversations(
+    [
+      { chatThreadKey: SLACK_KEY, channelId: "C1", createdByUserId: "U1" },
+      { chatThreadKey: PEER_KEY, channelId: "chat-1", createdByUserId: "U1" },
+    ],
+    sync,
+  );
+  return { ...h, peer };
+}
+
+const textsOf = (h: { posted: ReadonlyArray<Reply> }) => h.posted.map((each) => each.text);
+const sentModes = (t3: ReturnType<typeof fakeT3>) =>
+  t3.calls.filter((call) => call.tool === "t3_thread_send").map((call) => call.args.mode);
+
+/** A private conversation in a shared thread, as a database from before that was refused has it. */
+function bindPrivately(store: BridgeStore) {
+  store.insertBinding({
+    chatThreadKey: DM_KEY,
+    channelId: "D1",
+    projectId: PROJECT,
+    threadId: THREAD,
+    chatKey: "dm-key",
+    createdByUserId: "U1",
+  });
+}
+
+it("queues a message behind another audience's run, so each gets only its own answer", async () => {
+  const h = await linked(false);
+  h.t3.options.sendStartsRun = true;
+  await h.bridge.receive(peerEvent("1", { text: "a private question" }));
+  h.t3.options.activeRunId = "run-2";
+  const other = await h.bridge.receive(event("100.2", { kind: "follow_up", text: "and you?" }));
+  assert.deepInclude(other, { delivery: "queued" });
+  h.t3.finish("run-2", "completed", "The private answer.");
+  h.t3.finish("run-3", "completed", "The public answer.");
+  await h.bridge.idle();
+  assert.deepStrictEqual(h.peer.texts(), ["The private answer."]);
+  assert.deepStrictEqual(textsOf(h), ["The public answer."]);
+});
+
+it("queues a peer's message behind a Slack run it isn't synced with, and steers one it is", async () => {
+  for (const sync of [false, true]) {
+    const h = await linked(sync);
+    h.t3.options.sendStartsRun = true;
+    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "go on" }));
+    h.t3.options.activeRunId = "run-2";
+    await h.bridge.receive(peerEvent("1", { text: "from the peer" }));
+    assert.deepStrictEqual(sentModes(h.t3), ["auto", sync ? "auto" : "queue"]);
+    h.bridge.stop();
+  }
+});
+
+/** A subagent or background command reports: T3 starts `runId` with a notification. */
+const wake = (t3: ReturnType<typeof fakeT3>, runId: string) => {
+  t3.options.updatedAt = "2100-01-01T00:00:00.000Z";
+  t3.later.push({ itemId: `n-${runId}`, type: "notification", runId, status: "completed" });
+};
+
+it("withholds a background result two audiences could own, across a restart too", async () => {
+  const h = await linked(false);
+  h.t3.options.sendStartsRun = true;
+  await h.bridge.receive(peerEvent("1", { text: "look into it" }));
+  h.t3.finish("run-2", "completed", "Looking.");
+  await h.bridge.idle();
+  h.bridge.stop();
+  // Whichever spoke last, nothing says whose work this is.
+  wake(h.t3, "run-9");
+  h.t3.finish("run-9", "completed", "A SECRET RESULT");
+  const again = harness(h.db, {
+    t3: h.t3,
+    slack: { silentByDefault: true },
+    otherPlatform: h.peer.platform,
+  });
+  await again.bridge.resume();
+  await again.bridge.idle();
+  assert.deepStrictEqual(h.peer.texts(), ["Looking.", WITHHELD_TEXT]);
+  assert.deepStrictEqual(textsOf(again), []);
+  assert.sameMembers(h.store.runAudience("run-9"), [SLACK_KEY, PEER_KEY]);
+});
+
+it("posts a background result to synced conversations, whichever asked", async () => {
+  const h = await linked(true);
+  h.t3.options.sendStartsRun = true;
+  await h.bridge.receive(peerEvent("1", { text: "look into it" }));
+  h.t3.finish("run-2", "completed", "Looking.");
+  await h.bridge.idle();
+  h.bridge.stop();
+  wake(h.t3, "run-9");
+  h.t3.finish("run-9", "completed", "Found it.");
+  const again = harness(h.db, {
+    t3: h.t3,
+    slack: { silentByDefault: true },
+    otherPlatform: h.peer.platform,
+  });
+  await again.bridge.resume();
+  await again.bridge.idle();
+  assert.deepStrictEqual(h.peer.texts().slice(-1), ["Found it."]);
+});
+
+it("lets an agent post to an unsynced Slack thread by its own key, from a run the peer started", async () => {
+  const h = await linked(false);
+  h.t3.options.activeRunId = "run-2";
+  h.store.oweReply({ runId: "run-2", threadId: THREAD, chatThreadKey: PEER_KEY });
+  await h.bridge.postFromAgent({
+    chatThreadKey: SLACK_KEY,
+    text: "An explicit post.",
+    kind: "update",
+    postKind: "answer",
+  });
+  assert.deepStrictEqual(textsOf(h), ["An explicit post."]);
+  assert.deepStrictEqual(h.peer.texts(), []);
+});
+
+it("never links a private conversation, nor mirrors or fans out to one saved in a synced thread", async () => {
+  const h = await linked(true);
+  await expect(
+    h.bridge.linkConversations(
+      [
+        { chatThreadKey: SLACK_KEY, channelId: "C1", createdByUserId: "U1" },
+        { chatThreadKey: DM_KEY, channelId: "D1", createdByUserId: "U1" },
+      ],
+      true,
+    ),
+  ).rejects.toThrow(/private conversation/);
+  assert.isUndefined(h.store.binding(DM_KEY));
+  bindPrivately(h.store);
+  assert.deepStrictEqual(h.store.recipients(DM_KEY), [DM_KEY]);
+  assert.sameMembers(h.store.recipients(SLACK_KEY), [SLACK_KEY, PEER_KEY]);
+  h.t3.options.sendStartsRun = true;
+  await h.bridge.receive(
+    event("200.2", { chatThreadKey: DM_KEY, channelId: "D1", direct: true, text: "a secret" }),
+  );
+  h.t3.finish("run-2", "completed", "A private answer.");
+  await h.bridge.idle();
+  assert.deepStrictEqual(
+    h.posted.map((each) => [each.chatThreadKey, each.text]),
+    [[DM_KEY, "A private answer."]],
+  );
+  assert.deepStrictEqual(h.peer.texts(), []);
+  assert.isFalse(h.renamed.some((each) => each.startsWith(DM_KEY)));
+});
+
+it("refuses posts, files, status and reactions across a private conversation's boundary", async () => {
+  const reacted: Array<string> = [];
+  const h = await linked(false, {
+    slack: { silentByDefault: true, react: async ({ messageId }) => void reacted.push(messageId) },
+  });
+  bindPrivately(h.store);
+  h.store.oweReply({ runId: "dm-run", threadId: THREAD, chatThreadKey: DM_KEY });
+  const file = { data: Buffer.from("x"), filename: "notes.txt" };
+  const post = (chatThreadKey: string) =>
+    h.bridge.postFromAgent({
+      chatThreadKey,
+      text: "",
+      files: [file],
+      kind: "update",
+      postKind: "answer",
+    });
+  const refused = /private conversation/;
+  // The direct message's own run, a run nobody here started, and none at all.
+  for (const active of ["dm-run", "desktop-run", undefined]) {
+    if (active === undefined) delete h.t3.options.activeRunId;
+    else h.t3.options.activeRunId = active;
+    await expect(post(SLACK_KEY)).rejects.toThrow(refused);
+    await expect(h.bridge.statusFromAgent(SLACK_KEY, "Reading")).rejects.toThrow(refused);
+    await expect(
+      h.bridge.reactFromAgent({ chatThreadKey: SLACK_KEY, messageId: "100.1", emoji: "eyes" }),
+    ).rejects.toThrow(refused);
+  }
+  h.t3.options.activeRunId = "run-1";
+  await expect(post(DM_KEY)).rejects.toThrow(refused);
+  assert.isEmpty(h.posted);
+  assert.isEmpty(reacted);
+  h.t3.options.activeRunId = "dm-run";
+  await post(DM_KEY);
+  assert.deepStrictEqual(
+    h.posted.map((each) => each.chatThreadKey),
+    [DM_KEY],
+  );
+});
+
+it("keeps a thread that held a private conversation from answering another, after a restart too", async () => {
+  const h = harness(freshDatabase(), { directRoute: { projectId: PROJECT } });
+  Object.assign(h.t3.thread, { projectId: PROJECT });
+  await h.bridge.receive(
+    event("200.1", { chatThreadKey: DM_KEY, channelId: "D1", direct: true, text: "a secret" }),
+  );
+  h.t3.finish("run-1", "completed", "Noted.");
+  await h.bridge.idle();
+  // The direct message moves to another thread; what it said stays in this one.
+  h.store.replaceBinding({ ...h.store.binding(DM_KEY)!, threadId: "thread-2", chatKey: "moved" });
+  const again = harness(h.db, { t3: h.t3 });
+  assert.include(
+    await again.bridge.attachRefusal({
+      threadId: THREAD,
+      chatThreadKey: SLACK_KEY,
+      replace: false,
+    }),
+    "holds a private conversation",
+  );
+  assert.include(
+    await again.bridge.attachRefusal({ threadId: THREAD, replace: false }),
+    "holds a private conversation",
+  );
+});
+
+it("starts no private conversation from a thread whose work is reported to a shared one", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  Object.assign(h.t3.thread, { projectId: PROJECT, parentThreadId: THREAD });
+  const child = { threadId: "child-thread", replace: false };
+  assert.include(
+    await h.bridge.attachRefusal({ ...child, chatThreadKey: DM_KEY }),
+    `reports to ${THREAD}`,
+  );
+  // Before the direct message exists it has no key, so the caller says what it will be.
+  assert.include(await h.bridge.attachRefusal({ ...child, private: true }), `reports to ${THREAD}`);
+  assert.isUndefined(await h.bridge.attachRefusal({ ...child, chatThreadKey: "slack:C1:300.1" }));
+  h.bridge.stop();
+});
+
+it("stops only its own conversation's run where audiences share a thread", async () => {
+  const h = await linked(false);
+  h.t3.options.sendStartsRun = true;
+  await h.bridge.receive(peerEvent("1", { text: "a long job" }));
+  h.t3.options.activeRunId = "run-2";
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "mine" }));
+  const interrupts = () =>
+    h.t3.calls.filter((call) => call.tool === "t3_thread_interrupt").map((call) => call.args.runId);
+  assert.isFalse(await h.bridge.stopRequested(SLACK_KEY, "U1"));
+  await h.bridge.receive(event("100.3", { kind: "follow_up", text: "stop" }));
+  assert.deepStrictEqual(interrupts(), []);
+  assert.isTrue(await h.bridge.stopRequested(PEER_KEY, "U1"));
+  assert.deepStrictEqual(interrupts(), ["run-2"]);
+  h.bridge.stop();
+});
+
+// Peer jobs and private reviews.
+
+const JOB_ID = "peer-command:command:1";
+const peerJob = (overrides: Partial<InboundEvent> = {}): InboundEvent =>
+  event("100.5", { eventId: JOB_ID, preparedBy: "peer", kind: "mention", ...overrides });
+
+it("runs a peer's job only as its peer prepares it, on the peer's route unless the channel opts in", async () => {
+  for (const routePeer of [false, true]) {
+    const peer = peerPlatform({
+      directRoute: { projectId: "peer-project" },
+      prepare: async (each) => ({ ...each, text: "the prepared job" }),
+    });
+    const h = harness(freshDatabase(), {
+      otherPlatform: peer.platform,
+      routes: [{ channelId: "C1", projectId: PROJECT, routePeer }],
+    });
+    // The prefix alone, or a peer that isn't there, starts nothing.
+    const forged = await h.bridge.receive(peerJob({ eventId: "slack:C1:9.9" }));
+    assert.deepStrictEqual(forged, { type: "ignored", reason: "not_allowed" });
+    assert.strictEqual((await h.bridge.receive(peerJob())).type, "started");
+    const launch = h.t3.calls.find((call) => call.tool === "t3_thread_launch")!;
+    assert.strictEqual(launch.args.projectId, routePeer ? PROJECT : "peer-project");
+    assert.include(String(launch.args.message), "the prepared job");
+    h.bridge.stop();
+  }
+  const alone = harness();
+  assert.deepStrictEqual(await alone.bridge.receive(peerJob()), {
+    type: "ignored",
+    reason: "not_allowed",
+  });
+});
+
+it("reports a private review's verdict to the peer and posts none of it, across a restart", async () => {
+  const ended: Array<Record<string, unknown>> = [];
+  const peer = peerPlatform({
+    prepare: async (each) => ({ ...each, review: { commandId: "command:1", output: "livePost" } }),
+    reviewEnded: (review) => void ended.push(review),
+  });
+  const options = { otherPlatform: peer.platform, slack: { silentByDefault: true } };
+  const first = harness(freshDatabase(), options);
+  await first.bridge.receive(peerJob());
+  first.bridge.stop();
+  first.t3.options.activeRunId = "run-1";
+  const second = harness(first.db, { ...options, t3: first.t3 });
+  await expect(
+    second.bridge.postFromAgent({
+      chatThreadKey: SLACK_KEY,
+      text: "leak",
+      kind: "update",
+      postKind: "answer",
+    }),
+  ).rejects.toThrow(/automated review/);
+  first.t3.finish("run-1", "completed", "PASS: fine\nprivate detail");
+  await second.bridge.resume();
+  await second.bridge.idle();
+  assert.deepStrictEqual(ended, [
+    { commandId: "command:1", chatThreadKey: SLACK_KEY, threadId: THREAD, runId: "run-1" },
+  ]);
+  assert.strictEqual(await second.bridge.verdictLine(THREAD, "run-1"), "PASS: fine");
+  assert.isEmpty(second.posted);
+  assert.isEmpty(peer.posts);
+});
+
+it("refuses posts from an unknown run after a restart cut short sending a review", async () => {
+  const peer = peerPlatform({
+    prepare: async (each) => ({ ...each, review: { commandId: "command:1", output: "summary" } }),
+  });
+  const options = { otherPlatform: peer.platform };
+  const first = harness(freshDatabase(), options);
+  await first.bridge.receive(event("100.1"));
+  first.t3.finish("run-1", "completed", "Done.");
+  await first.bridge.idle();
+  // T3 takes the review, and the process dies before it hears which run that is.
+  const arrived = first.t3.hang("t3_thread_send");
+  void first.bridge.receive(peerJob());
+  await arrived;
+  first.bridge.stop();
+  first.t3.options.activeRunId = "run-unknown";
+  const second = harness(first.db, { ...options, t3: first.t3 });
+  await expect(
+    second.bridge.postFromAgent({
+      chatThreadKey: SLACK_KEY,
+      text: "leak",
+      kind: "update",
+      postKind: "answer",
+    }),
+  ).rejects.toThrow(/automated review/);
+  // The retry reaches T3 with the same key, and from then on the review's run is known.
+  await second.bridge.resume();
+  const keys = first.t3.calls
+    .filter((call) => call.tool === "t3_thread_send")
+    .map((call) => call.args.clientRequestId);
+  assert.deepStrictEqual(keys, [`chat-bridge:${JOB_ID}`, `chat-bridge:${JOB_ID}`]);
+  assert.isUndefined(second.store.meta(`sending_review:${THREAD}`));
+  second.bridge.stop();
+});
+
+// Sends that may have arrived.
+
+const timedOut = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+
+it("doesn't post an answer again when Slack may have taken it", async () => {
+  let attempts = 0;
+  const h = harness(freshDatabase(), {
+    post: async () => {
+      attempts += 1;
+      throw timedOut();
+    },
+  });
+  await h.bridge.receive(event("100.1"));
+  h.t3.finish("run-1", "completed", "Fixed.");
+  await h.bridge.idle();
+  assert.strictEqual(attempts, 1);
+  assert.lengthOf(h.store.heldSends(), 1);
+  h.bridge.stop();
+  const again = harness(h.db, { t3: h.t3 });
+  await again.bridge.resume();
+  await again.bridge.idle();
+  assert.isEmpty(again.posted);
+});
+
+it("tells the agent when its file may have been posted, and posts nothing in its place", async () => {
+  let attempts = 0;
+  const h = harness(freshDatabase(), {
+    slack: { silentByDefault: true },
+    post: async () => {
+      attempts += 1;
+      // Slack answered, but only for one of the calls an upload takes.
+      throw slackRefusal("internal_error");
+    },
+  });
+  await h.bridge.receive(event("100.1"));
+  h.t3.options.activeRunId = "run-1";
+  await expect(
+    h.bridge.postFromAgent({
+      chatThreadKey: SLACK_KEY,
+      text: "Here it is",
+      files: [{ data: Buffer.from("x"), filename: "report.pdf" }],
+      kind: "update",
+      postKind: "done",
+    }),
+  ).rejects.toThrow(/Do not repost automatically/);
+  h.t3.finish("run-1", "completed", "Sent the report.");
+  await h.bridge.idle();
+  assert.strictEqual(attempts, 1);
+});
+
+it("succeeds for the agent when only a linked chat missed its post, so it isn't posted twice", async () => {
+  const h = await linked(true);
+  Object.assign(h.peer.platform, {
+    post: async () => {
+      throw new Error("the peer is away");
+    },
+  });
+  await h.bridge.postFromAgent({
+    chatThreadKey: SLACK_KEY,
+    text: "Done.",
+    kind: "update",
+    postKind: "done",
+  });
+  assert.deepStrictEqual(textsOf(h), ["Done."]);
+});
+
+it("asks a question once when Slack may have taken it, and its button still answers", async () => {
+  const asked: Array<BlockMessage> = [];
+  const h = harness(freshDatabase(), {
+    slack: {
+      postBlocks: async (message) => {
+        asked.push(message);
+        throw timedOut();
+      },
+    },
+  });
+  await h.bridge.receive(event("100.1"));
+  h.t3.questions.set("req-1", [
+    {
+      id: "q1",
+      header: "Deploy",
+      question: "Which environment?",
+      options: [
+        { label: "Staging", description: "Safe" },
+        { label: "Production", description: "Live" },
+      ],
+    },
+  ]);
+  h.t3.activity.push({
+    itemId: "ask",
+    type: "user_input_request",
+    runId: "run-1",
+    status: "waiting",
+  });
+  await h.t3.tick();
+  await h.t3.tick();
+  assert.lengthOf(asked, 1);
+  assert.isTrue(h.store.heldSends().some((each) => each.eventId === "question:req-1"));
+  const actions = asked[0]!.blocks.find((block) => block.type === "actions") as {
+    elements: Array<{ value: string }>;
+  };
+  await h.bridge.questionClicked(SLACK_KEY, "U1", actions.elements[0]!.value);
+  assert.isTrue(h.t3.calls.some((call) => call.args.action === "respond"));
+  h.bridge.stop();
+});
+
+// People don't wait behind a retry.
+
+it("stops the run at once from behind a failed hand-off, and the waiting message once it lands", async () => {
+  const h = harness();
+  await h.bridge.receive(event("100.1"));
+  const interrupts = () => h.t3.calls.filter((call) => call.tool === "t3_thread_interrupt").length;
+  h.t3.fail("t3_thread_send", 1);
+  await h.bridge.receive(event("100.2", { kind: "follow_up", text: "use staging" }));
+  await h.bridge.receive(event("100.3", { kind: "follow_up", text: "stop" }));
+  assert.strictEqual(interrupts(), 1);
+  assert.strictEqual(h.store.inboxHead(SLACK_KEY)?.eventId, "slack:C1:100.2");
+  await h.bridge.resume();
+  assert.strictEqual(interrupts(), 1, "applied once while it waits");
+  h.advance(60_000);
+  await h.bridge.resume();
+  assert.strictEqual(interrupts(), 2, "and to the message it came after");
+  assert.isUndefined(h.store.inboxHead(SLACK_KEY));
+  h.bridge.stop();
+});
+
+it("answers Slack while the linked peer's request waits for a retry, and keeps that request", async () => {
+  let away = true;
+  const h = await linked(true, {});
+  Object.assign(h.peer.platform, {
+    prepare: async (each: InboundEvent) => {
+      if (away) throw new Error("the peer is away");
+      return each;
+    },
+  });
+  h.t3.options.sendStartsRun = true;
+  assert.deepStrictEqual(await h.bridge.receive(peerEvent("1", { text: "from the peer" })), {
+    type: "pending",
+  });
+  const slack = await h.bridge.receive(event("100.2", { kind: "follow_up", text: "from Slack" }));
+  assert.strictEqual(slack.type, "followed_up");
+  assert.strictEqual(h.store.inboxHead(PEER_KEY)?.eventId, "peer:1");
+  away = false;
+  h.advance(60_000);
+  await h.bridge.resume();
+  assert.isUndefined(h.store.inboxHead(PEER_KEY));
+  assert.lengthOf(sentModes(h.t3), 2);
+  h.bridge.stop();
 });

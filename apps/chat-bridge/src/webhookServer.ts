@@ -64,7 +64,14 @@ export function startWebhookServer(
     void (async () => {
       let response: Response;
       let parsed: Awaited<ReturnType<typeof toRequest>> | undefined;
-      const path = new URL(incoming.url ?? "/", "http://127.0.0.1").pathname.slice(0, 200);
+      let path: string;
+      try {
+        path = new URL(incoming.url ?? "/", "http://127.0.0.1").pathname.slice(0, 200);
+      } catch {
+        outgoing.writeHead(400);
+        outgoing.end();
+        return;
+      }
       try {
         parsed = await toRequest(incoming, routes);
         response =

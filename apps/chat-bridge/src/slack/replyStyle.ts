@@ -1,6 +1,6 @@
 /**
  * How a reply that reaches a Slack thread reads. Keyed on where the turn's replies land,
- * not where it entered: an Office or Linear turn in a chat synced with a Slack thread posts
+ * not where it entered: a Linear turn, or one from a linked chat, in a chat synced with a Slack thread posts
  * there too, through `chat_post` and the idle fallback.
  */
 

@@ -5,16 +5,9 @@ starts a T3 thread and replies continue it. In Slack and iMessage the agent
 posts only when it asks a question, is blocked, finishes, or answers someone
 directly; in Linear its final message comes back as the response.
 
-> **This app is all you need.** `apps/chat-bridge` is a standalone Node app
-> that runs against **stock, unmodified T3 Code**
-> ([`pingdotgg/t3code`](https://github.com/pingdotgg/t3code)). It talks to T3
-> only through T3's MCP endpoint, the same one Claude and Codex use.
->
-> The rest of this fork (`affil-ai/t3code`: Work mode, Firstmate and the other
-> client and server changes) is **deprecated and not needed** for the bridge.
-> Don't build or run the fork's server or desktop app. Install the workspace
-> dependencies and start `apps/chat-bridge` against your own stock T3 server
-> (see [Quick start](#quick-start)).
+Copy this directory to a machine running [stock T3 Code](https://github.com/pingdotgg/t3code).
+It includes its own lockfile, tooling and tests. You can run Slack alone with no
+other checkout, sandbox fleet, shared database or integration service.
 
 ## Contents
 
@@ -35,12 +28,9 @@ directly; in Linear its final message comes back as the response.
 ## Quick start
 
 ```sh
-git clone https://github.com/affil-ai/t3code.git
-cd t3code
-git checkout feat/chat-bridge-slack
-pnpm install --filter "@t3tools/chat-bridge..."   # only the bridge's dependencies
-cd apps/chat-bridge
-
+# From your copy of apps/chat-bridge, with Node 24 or newer
+npm ci
+node src/bin.ts manifest --name "T3 Code"   # create a Slack app from the output
 node src/bin.ts login --t3-url http://127.0.0.1:3773   # once, see Prerequisites
 # write ~/.t3-chat-bridge/config.json (see Config reference)
 SLACK_BOT_TOKEN=xoxb-… SLACK_APP_TOKEN=xapp-… node src/bin.ts start
@@ -52,15 +42,19 @@ any one of them alone.
 
 The commands are:
 
-| Command                                  | What it does                                                   |
-| ---------------------------------------- | -------------------------------------------------------------- |
-| `node src/bin.ts login --t3-url URL`     | Signs the bridge in to T3 (OAuth) and saves the token.         |
-| `node src/bin.ts manifest --name "NAME"` | Prints a Slack app manifest.                                   |
-| `node src/bin.ts start`                  | Runs the bridge. `--config PATH` uses a config file elsewhere. |
-| `node src/bin.ts resend-slack CH TS`     | Hands one Slack message to T3 again (bridge stopped).          |
+| Command                                  | What it does                                                     |
+| ---------------------------------------- | ---------------------------------------------------------------- |
+| `node src/bin.ts login --t3-url URL`     | Signs the bridge in to T3 (OAuth) and saves the token.           |
+| `node src/bin.ts manifest --name "NAME"` | Prints a Slack app manifest.                                     |
+| `node src/bin.ts start`                  | Runs the bridge. `--config PATH` uses a config file elsewhere.   |
+| `node src/bin.ts resend-slack CH TS`     | Hands one Slack message to T3 again (bridge stopped).            |
+| `node src/bin.ts held-sends`             | Lists uncertain outbound deliveries by ID, destination and time. |
 
-`import-office` also exists; it belongs to the optional Office relay channel
-(see [Config reference](#config-reference)) and you won't need it.
+Start with the [minimal channel configuration](#3-route-channels-and-dms).
+Install the [agent tools](#give-the-agents-the-chat-tools) for explicit replies,
+files and status updates. Mention your bot in a mapped channel, reply in that
+thread and verify that T3 shows one conversation. Use a fresh data directory
+for each installation.
 
 ## What it does
 
@@ -116,8 +110,8 @@ These apply on every platform unless a section says otherwise.
   short notice.
 - **Anything that reaches Slack is written for Slack.** Every turn whose posts
   or final message can reach a Slack thread is told the Slack style rule: one
-  started in Slack, and one started in a chat synced with a Slack thread, such
-  as an Office chat. The rule lives in `src/slack/replyStyle.ts`. The bridge
+  started in Slack, and one started in a chat synced with a Slack thread, via
+  an explicit link. The rule lives in `src/slack/replyStyle.ts`. The bridge
   doesn't shorten or rewrite what the agent posts with `chat_post`.
 - **Fallback.** If a Slack or iMessage thread goes idle (no run going, and the
   subagents and background work T3 tracks settled) with nothing posted to
@@ -135,14 +129,14 @@ These apply on every platform unless a section says otherwise.
   conversation is being handed to a run (not yet failed). It fires at most
   once per message, across restarts. Work T3 doesn't track, such as CI or a
   deploy, can make it fire early.
-- **Linear and Office post the final message.** When a run ends, its final
+- **Linear and linked peers post the final message.** When a run ends, its final
   message is posted in parts of up to 12,000 characters. A run that ends
   without a final message, or whose whole final message is `NO_REPLY`, posts
   nothing. A failed run posts a short notice.
 - **Posts the bridge sends on its own are made safe for chat.** An agent's T3
   output can link local files, embed local images or carry `t3-thread://` (or
   `t3://`) links that chat readers can't open. Before the bridge posts such
-  text itself (a run's final message on Linear or the optional relay channel,
+  text itself (a run's final message on Linear or the optional peer,
   the unanswered-request fallback on Slack or iMessage, and text-based relayed
   questions on platforms without button blocks), any Markdown or Slack
   angle-bracket link or image pointing to a local file or a T3 thread loses
@@ -151,7 +145,7 @@ These apply on every platform unless a section says otherwise.
   posted. Code spans, fenced code blocks, quoted and indented lines, web
   addresses (`http://`, `https://`) and bare local paths typed in prose are
   left as written. `ChatSafeOptions.keepThreadLinks` keeps `t3-thread://` and
-  `t3://` links; the bridge turns it on only for the optional Office relay
+  `t3://` links; the bridge turns it on only for the optional peer
   channel, whose readers use T3 Code, and leaves it off elsewhere. Text the
   agent posts directly with `chat_post` is not rewritten.
 - **A run that fails before it starts does not strand the conversation.** If
@@ -183,13 +177,13 @@ These apply on every platform unless a section says otherwise.
   `modelSelection` from the config, or the project's default.
 - **Results that arrive later.** When a run ends while subagents or background
   work are still going, the bridge keeps following the thread for up to six
-  hours. In Linear and Office it posts each later answer once; in Slack and
+  hours. In Linear and linked peers it posts each later answer once; in Slack and
   iMessage the agent posts with `chat_post` when the work reports. The follow survives a restart.
 - **Titles follow T3.** The bridge asks T3 to title each new thread, and the
   Slack thread takes T3's title.
 - **Stop.** `@bot stop` in a Slack thread, Slack's own stop button, or
   Linear's "Send stop request" interrupts the run (`t3_thread_interrupt`).
-- **Nothing is lost.** Each incoming message is saved to an inbox table in
+- **Inbox retries.** Each incoming message is saved to an inbox table in
   SQLite before the bridge acts on it, and each conversation's messages are
   handled in order. If T3 can't take a message, it is retried after 15 s,
   30 s, 1 min and so on, up to 10 min apart; after nine failed tries (about 36
@@ -199,7 +193,7 @@ These apply on every platform unless a section says otherwise.
   `t3_thread_send_attachments` too, but stock T3 ignores it there, so if a
   send with files reached T3 and only its reply was lost, the retry can post
   that message to the T3 thread twice.
-- **Restarts are safe.** After a restart the bridge works through what is left
+- **Restart recovery.** After a restart the bridge works through what is left
   in the inbox and picks up runs it still owes a reply for. Slack catches up
   on messages sent while it was down (replies in threads bound in the last 14
   days, new mentions in mapped channels, and direct-message channels it has
@@ -268,9 +262,9 @@ Before routing chats to it:
   bridge config.
 - **Title generation works**, if you want summary titles in Slack.
 
-### Node and pnpm
+### Node and npm
 
-Node 24 or later (for `node:sqlite` and running TypeScript directly) and pnpm.
+Node 24 or later (for `node:sqlite` and running TypeScript directly) and npm.
 
 ### Sign the bridge in to T3
 
@@ -326,11 +320,15 @@ them.
 
 ## Slack
 
-By default Slack uses `slack.transport: "socket"`, which connects over **Socket
-Mode** using `SLACK_APP_TOKEN` and needs no public URL. Use `socket` for any
-standalone setup. The only other value, `"office-relay"`, is for a deployment
-where a separate app owns the Slack app's Request URLs and relays events to the
-bridge, and requires that app's environment variables.
+Socket Mode is the default. It needs the bot and app tokens and no public URL.
+For signed HTTP, set `"slack": {"transport":"http","httpPort":3940}`, supply
+`SLACK_BOT_TOKEN` and `SLACK_SIGNING_SECRET`, disable Socket Mode and point
+the Events and Interactivity URLs to `/slack/events` and `/slack/interactions`
+respectively. Forward those HTTPS paths to loopback without rewriting the body.
+The bridge checks Slack's signature and five-minute window, then verifies the
+installation. Both transports commit accepted events to SQLite before
+acknowledgement. After five processing attempts an envelope is set aside and
+logged. Acknowledgement does not mean T3 has completed the work.
 
 ### 1. Create the app
 
@@ -342,12 +340,12 @@ node src/bin.ts manifest --name "T3 Code"
 ```
 
 The manifest turns on Socket Mode, interactivity (for question buttons),
-Slack's agent features (`agent_view` and agent tasks) and the Messages tab, so
+the Switch model message shortcut, Slack's agent features (`agent_view` and agent tasks) and the Messages tab, so
 people can DM the bot. It asks for these bot scopes:
 
 `app_mentions:read`, `assistant:write`, `channels:history`, `chat:write`,
 `files:read`, `files:write`, `groups:history`, `im:history`,
-`metadata.message:read`, `reactions:write`, `users:read`
+`commands`, `reactions:write`, `users:read`
 
 and subscribes to these bot events:
 
@@ -398,11 +396,11 @@ In `config.json`:
   in. A channel id is in the channel's **About** panel. A channel can have
   several entries; the first whose `match` text the message contains (any
   case) wins, and an entry without `match` takes every message. Each entry
-  takes `worktreeFrom` and `note` too. Set `routeOffice: true` to use the same
-  route when Office starts a chat linked to this Slack channel. Existing
+  takes `worktreeFrom` and `note` too. Set `routePeer: true` to use the same
+  route when the peer starts a chat linked to this Slack channel. Existing
   conversations and retries stay on their original machines.
 - `dmProjectId`: where direct messages start their threads. Without
-  `dmProjectId` (or `dmPool`), DMs are ignored. Each top-level DM is its own
+  `dmProjectId` or `dmPool`, only users mapped by `dmMachines` can start DMs. Each top-level DM is its own
   thread; reply under it to continue.
 - `dmWorktreeFrom`: start each DM thread in a new worktree from this branch on
   `origin`, like a channel entry's `worktreeFrom`. Without it, DM threads run
@@ -442,9 +440,9 @@ starts on the least loaded machine that answers, and its thread stays there:
      in the last two minutes;
   3. least recently started on by this bridge;
   4. list order in the pool.
-  If no member answers, the first member in the list is tried and the hand-off
-  is retried like any other. Each placement is logged with every member's
-  numbers.
+     If no member answers, the first member in the list is tried and the hand-off
+     is retried like any other. Each placement is logged with every member's
+     numbers.
 - Only new chats are placed. Existing conversations stay on the machine their
   thread started on.
 - Add every member to `machines` too, so `chat_post` and `threadMail` can read
@@ -478,7 +476,7 @@ replaced follows the config from their next direct message.
 
 #### Read-only jobs
 
-Office marks the automations whose own producer only reads the repository. By
+The peer marks the automations whose own producer only reads the repository. By
 default they start like any other chat. To save each one a full checkout, a
 linked machine can keep a commit whose files are links into a read-only
 checkout. Pin its full SHA, and name the file under that machine's `~/work`
@@ -507,7 +505,7 @@ prompt to decide this.
   id to add.
 - **Everyone in the workspace.** `"allowEveryone": true` also lets every full
   member use it. Guests, bots, deactivated accounts and people from other
-  organizations in shared channels can't. The bridge checks each person with
+  organizations in shared channels are excluded by default. Setting `slack.eligibility` to `"person"` also admits guests and external users. The bridge checks each person with
   `users.info` and caches the answer for ten minutes.
 
 **Risk:** every run has the bridge's T3 access. With `full-access`, anyone
@@ -601,7 +599,7 @@ Without all three, Linear stays off and its webhook answers 503.
   entry start there.
 - **Per-team routes:** `teams`, by team key (the `ENG` in `ENG-123`), each
   with its own `projectId`, `worktreeFrom` and `note`.
-- `botName`: the app's name as people @mention it. It defaults to `"office"`
+- `botName`: the app's name as people @mention it. It defaults to `"assistant"`
   (the name is historical), so set it.
 - **Access:** `allowEveryone` is **on by default** for Linear: anyone in the
   workspace who can mention the app may use it. Set it to `false` to allow
@@ -861,7 +859,7 @@ CLI fallback (reads `T3CODE_THREAD_ID` from the environment):
    bearer token on `/mcp/thread-mail`, including over loopback), and place the
    same token in `~/.config/chat-bridge/tools-token` (mode `0600`) on each
    participating machine alongside its `~/.t3/userdata/environment-id`.
-3. Install `src/thread-mail.mjs` on each participating Office machine (and
+3. Install `src/thread-mail.mjs` on each participating machine (and
    symlink or install it at `~/.local/bin/thread-mail` for the CLI fallback),
    then register it via `t3_mcp_server_update` as a stdio MCP server running
    `node` with the absolute path to `thread-mail.mjs` and `--stdio`.
@@ -1015,58 +1013,98 @@ you don't use:
 }
 ```
 
-| Field                    | Default                | Meaning                                                                                                                                                                                                                                                                            |
-| ------------------------ | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `t3Url`                  | required               | The T3 server's origin.                                                                                                                                                                                                                                                            |
-| `t3EnvironmentId`        | unset                  | Optional. Checks that `t3Url` serves this environment and pins thread and project calls to it.                                                                                                                                                                                     |
-| `toolsPort`              | `3920`                 | Loopback port of the chat-tools MCP server.                                                                                                                                                                                                                                        |
-| `dmMachines`             | none                   | Linked machines kept ready for Slack direct messages, one person each: `[{"environmentId": …, "projectId": …}]`. A person's first direct message takes a free one for good; with none free, theirs go to `dmProjectId` or `dmPool`.                                                 |
-| `machines`               | none                   | Linked machines that serve their workspace files to the bridge, by environment id: `{"<id>": {"fileUrl": "https://host/__file", "keyFile": "/path/to/key"}}`. Needed for `chat_post` file uploads and `threadMail` on that machine.                                              |
-| `scheduleWakes`          | on with `machines`     | Wake each machine in `machines` when one of its T3 scheduled tasks is due (a sleeping remote machine's timers don't fire), holding it awake at `/__hold/<key>` with the same key until no thread on it has a run under way or queued and no task runs or is overdue. `false` turns it off. |
-| `scheduleWakeMaxMinutes` | `30`                   | The longest one such wake holds a machine. A task still due after it is logged and not woken for again until its next run time changes.                                                                                                                                            |
-| `scheduleWakeMinSeconds` | `20`                   | The shortest such wake, before the bridge first checks whether anything still runs: T3 starts the due run a few seconds after the machine wakes.                                                                                                                                   |
-| `slack.adoptOwnThreads`  | `false`                | Continue a thread the bot posted in when the bridge has no record of it: a reply there starts a new T3 thread that reads the Slack thread first. For a bridge started without the database of the one it replaces.                                                                 |
-| `toolsHost`              | `127.0.0.1`            | Address the chat-tools server binds. Set another one to serve agents on other machines; then `T3_CHAT_BRIDGE_TOOLS_TOKEN` must be set, and callers that aren't on this machine send it as a bearer token.                                                                          |
-| `runtimeMode`            | project default        | For new threads, such as `full-access`. Capped by the access approved at `login`.                                                                                                                                                                                                  |
-| `modelSelection`         | project default        | For new threads: `{ instanceId, model, options? }`.                                                                                                                                                                                                                                |
-| `startTools`             | `false`                | Serve `slack_start` and `linear_start`.                                                                                                                                                                                                                                            |
-| `threadMail`             | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                               |
-| `channelProjects`        | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                         |
-| `pools`                  | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                               |
-| `readOnlyBases`          | none                   | Commits by environment id that Office jobs which only read the repository start from; see [Read-only jobs](#read-only-jobs).                                                                                                                                                       |
-| `dmPool`                 | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                    |
-| `dmProjectId`            | unset                  | Project for Slack DMs. Unset (without `dmPool`) ignores DMs.                                                                                                                                                                                                                     |
-| `dmEnvironmentId`        | unset                  | Linked machine for `dmProjectId`. Unset runs DMs on the T3 server itself.                                                                                                                                                                                                        |
-| `dmWorktreeFrom`         | unset                  | Branch each Slack DM thread's new worktree starts from. Unset runs DMs in the project root.                                                                                                                                                                                        |
-| `allowedUserIds`         | required (may be `[]`) | Slack member ids allowed to use the bot.                                                                                                                                                                                                                                           |
-| `allowEveryone`          | `false`                | Also allow every full member of the Slack workspace.                                                                                                                                                                                                                               |
-| `slack.transport`        | `"socket"`             | Use `"socket"` (Socket Mode, needs `SLACK_APP_TOKEN`). `"office-relay"` is only for a deployment where another app owns the Slack app's Request URLs and relays events (needs the relay environment variables below).                                                            |
-| `slack.deliverBots`      | `[]`                   | Other apps' bots, by bot user id (`U…`) or bot id (`B…`), whose replies in bound threads reach the agent.                                                                                                                                                                          |
-| `slack.memberChannels`   | unset                  | Route (`projectId` or `pool`, plus optional `worktreeFrom`, `note`) for every non-Slack-Connect channel the bot is a member of without a `channelProjects` entry; also allows `slack_start` there.                                                                               |
-| `linear.*`               | off                    | See [Linear](#linear). `projectId` is required; `allowEveryone` defaults to `true`.                                                                                                                                                                                                |
-| `imessage.*`             | off                    | See [iMessage](#imessage). `projectId` is required.                                                                                                                                                                                                                                |
+| Field                     | Default                | Meaning                                                                                                                                                                                                                                                                                    |
+| ------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `t3Url`                   | required               | The T3 server's origin.                                                                                                                                                                                                                                                                    |
+| `t3EnvironmentId`         | unset                  | Optional. Checks that `t3Url` serves this environment and pins thread and project calls to it.                                                                                                                                                                                             |
+| `toolsPort`               | `3920`                 | Loopback port of the chat-tools MCP server.                                                                                                                                                                                                                                                |
+| `dmMachines`              | none                   | Use `[{"userId":"U123","environmentId":"env-a","projectId":"p"}]` to pin a person's DMs. Without a shared DM route, only named owners are served. With a shared route, unnamed machines can be assigned to other allowed users on first contact.                                           |
+| `machines`                | none                   | Linked machines that serve their workspace files to the bridge, by environment id: `{"<id>": {"fileUrl": "https://host/__file", "keyFile": "/path/to/key"}}`. Needed for `chat_post` file uploads and `threadMail` on that machine.                                                        |
+| `scheduleWakes`           | on with `machines`     | Wake each machine in `machines` when one of its T3 scheduled tasks is due (a sleeping remote machine's timers don't fire), holding it awake at `/__hold/<key>` with the same key until no thread on it has a run under way or queued and no task runs or is overdue. `false` turns it off. |
+| `scheduleWakeMaxMinutes`  | `30`                   | The longest one such wake holds a machine. A task still due after it is logged and not woken for again until its next run time changes.                                                                                                                                                    |
+| `scheduleWakeMinSeconds`  | `20`                   | The shortest such wake, before the bridge first checks whether anything still runs: T3 starts the due run a few seconds after the machine wakes.                                                                                                                                           |
+| `slack.adoptOwnThreads`   | `false`                | Continue a thread the bot posted in when the bridge has no record of it: a reply there starts a new T3 thread that reads the Slack thread first. For a bridge started without the database of the one it replaces.                                                                         |
+| `toolsHost`               | `127.0.0.1`            | Address the chat-tools server binds. Set another one to serve agents on other machines; then `T3_CHAT_BRIDGE_TOOLS_TOKEN` must be set, and callers that aren't on this machine send it as a bearer token.                                                                                  |
+| `runtimeMode`             | project default        | For new threads, such as `full-access`. Capped by the access approved at `login`.                                                                                                                                                                                                          |
+| `modelSelection`          | project default        | For new threads: `{ instanceId, model, options? }`.                                                                                                                                                                                                                                        |
+| `startTools`              | `false`                | Serve `slack_start` and `linear_start`.                                                                                                                                                                                                                                                    |
+| `threadMail`              | `false`                | Enable `/mcp/thread-mail` for internal thread messaging/file sharing and 24-hour staged pickup of incoming chat attachments on linked machines (requires `T3_CHAT_BRIDGE_TOOLS_TOKEN` and restart).                                                                                        |
+| `channelProjects`         | required (may be `[]`) | Slack channel routes: `channelId`, `projectId` (or `pool`), and optional `environmentId`, `match`, `worktreeFrom`, `note`.                                                                                                                                                                 |
+| `pools`                   | none                   | Named lists of linked machines, `{"name": [{"environmentId": …, "projectId": …}]}`. A route with `"pool": "name"` starts each new chat on the least loaded one; see [Machine pools](#machine-pools).                                                                                       |
+| `readOnlyBases`           | none                   | Commits by environment id that peer jobs which only read the repository start from; see [Read-only jobs](#read-only-jobs).                                                                                                                                                                 |
+| `dmPool`                  | unset                  | The pool Slack DMs start on, in place of `dmProjectId` and `dmEnvironmentId`.                                                                                                                                                                                                              |
+| `dmProjectId`             | unset                  | Project for Slack DMs. Without a default or pool, only named machines handle DMs.                                                                                                                                                                                                          |
+| `dmEnvironmentId`         | unset                  | Linked machine for `dmProjectId`. Unset runs DMs on the T3 server itself.                                                                                                                                                                                                                  |
+| `dmWorktreeFrom`          | unset                  | Branch each Slack DM thread's new worktree starts from. Unset runs DMs in the project root.                                                                                                                                                                                                |
+| `allowedUserIds`          | required (may be `[]`) | Slack member ids allowed to use the bot.                                                                                                                                                                                                                                                   |
+| `allowEveryone`           | `false`                | Also allow every full member of the Slack workspace.                                                                                                                                                                                                                                       |
+| `slack.transport`         | `"socket"`             | Socket Mode or signed `"http"` (loopback `httpPort` defaults to 3940).                                                                                                                                                                                                                     |
+| `slack.eligibility`       | `"workspace"`          | With `allowEveryone`, use `"person"` only to include guests and external people.                                                                                                                                                                                                           |
+| `slack.noReactionUserIds` | `[]`                   | Slack users whose requests should skip the initial reaction.                                                                                                                                                                                                                               |
+| `slack.deliverBots`       | `[]`                   | Other apps' bots, by bot user id (`U…`) or bot id (`B…`), whose replies in bound threads reach the agent.                                                                                                                                                                                  |
+| `slack.memberChannels`    | unset                  | Route (`projectId` or `pool`, plus optional `worktreeFrom`, `note`) for every non-Slack-Connect channel the bot is a member of without a `channelProjects` entry; also allows `slack_start` there.                                                                                         |
+| `linear.*`                | off                    | See [Linear](#linear). `projectId` is required; `allowEveryone` defaults to `true`.                                                                                                                                                                                                        |
+| `imessage.*`              | off                    | See [iMessage](#imessage). `projectId` is required.                                                                                                                                                                                                                                        |
 
 `formerModelSelections` is also accepted; it only matters for migrating
 threads after changing `modelSelection`, and you can leave it out.
 
 ### Environment variables
 
-| Name                    | Needed for          | Notes                                                   |
-| ----------------------- | ------------------- | ------------------------------------------------------- |
-| `SLACK_BOT_TOKEN`       | Slack               | `xoxb-…`. Also used by `resend-slack`.                  |
-| `SLACK_APP_TOKEN`       | Slack (Socket Mode) | `xapp-…`, scope `connections:write`.                    |
-| `LINEAR_CLIENT_ID`      | Linear              | Removed from the bridge's environment after it is read. |
-| `LINEAR_CLIENT_SECRET`  | Linear              | Same.                                                   |
-| `LINEAR_WEBHOOK_SECRET` | Linear              | The webhook signing secret. Same.                       |
+| Name                         | Needed for                        | Notes                                                                                                        |
+| ---------------------------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `SLACK_BOT_TOKEN`            | Slack                             | `xoxb-…`. Also used by `resend-slack`.                                                                       |
+| `SLACK_APP_TOKEN`            | Slack (Socket Mode)               | `xapp-…`, scope `connections:write`.                                                                         |
+| `SLACK_SIGNING_SECRET`       | Slack (HTTP)                      | Signing secret for the same app.                                                                             |
+| `LINEAR_CLIENT_ID`           | Linear                            | Removed from the bridge's environment after it is read.                                                      |
+| `LINEAR_CLIENT_SECRET`       | Linear                            | Same.                                                                                                        |
+| `LINEAR_WEBHOOK_SECRET`      | Linear                            | The webhook signing secret. Same.                                                                            |
 | `T3_CHAT_BRIDGE_TOOLS_TOKEN` | non-loopback tools / `threadMail` | Bearer token for non-loopback `/mcp` calls and all `/mcp/thread-mail` requests. Removed from env after read. |
 | `T3_TOKEN`                   | optional                          | An MCP token for T3 instead of the saved `login`.                                                            |
 | `T3_CHAT_BRIDGE_HOME`        | optional                          | The data directory. Default `~/.t3-chat-bridge`.                                                             |
 
-The code also reads `OFFICE_CONVEX_URL`, `OFFICE_CHAT_BRIDGE_TOKEN`,
-`OFFICE_T3_PROJECT_ID`, `OFFICE_WORKTREE_FROM` and `OFFICE_REPOSITORY_PATH`.
-They configure an optional Office relay channel used by this bridge's authors;
-leave them unset. With them unset, the Office channel, `import-office` and
-`slack.transport: "office-relay"` are all off.
+### Optional local integration
+
+Omit `peer` to run without an integration listener. A separate, trusted local
+process can submit work and poll for receipts with HTTP over a private Unix
+socket. It never opens the bridge database. A stopped consumer can delay
+integration work, while the bridge continues serving Slack.
+
+```json
+{
+  "peer": {
+    "name": "support",
+    "socketPath": "/home/me/.local/state/support/bridge.sock",
+    "route": { "projectId": "support-project" },
+    "channels": ["C123456"],
+    "observe": { "channels": [], "actionIds": [], "callbackIds": [] }
+  }
+}
+```
+
+Use a private directory and supply `T3_CHAT_BRIDGE_PEER_TOKEN` (at least 32
+random characters) to both processes. A bearer grants the power to submit agent
+turns. Only grant channels the peer may link and receive binding and publication
+receipts for. The independent `observe.channels` list grants access to public
+messages. Leave `responseUrls` off unless the peer must update a clicked message.
+See [protocol.ts](src/peer/protocol.ts) and [server.ts](src/peer/server.ts)
+for the submit, file staging, poll, ack, refuse and release contracts. Reuse identical
+submissions on retry and acknowledge each delivery after durable processing.
+
+With HTTP ingress only, `observe.signedActionIds` passes the original signed
+form for a single named button in a granted channel. A separate
+`observe.signedDirectActionIds` grant passes the **full original form, including
+message text**, for those specific buttons in DMs. Keep this list empty unless
+a trusted service must independently verify Slack's signature. The queued
+form is encrypted using a key derived from the peer token. Expiry, revocation
+or token rotation invalidates pending forms. Ask the user to click again.
+Ordinary chat, reactions and unsigned observations provide no signed proof.
+
+The bridge keeps a run's reply audience separate from later turns. DMs cannot
+join a shared conversation. When a background result could belong to different
+audiences, the bridge withholds its text. An uncertain outbound post stays held
+across restarts. Check `node src/bin.ts held-sends` against the destination
+before manually following up. A held question may still be waiting in T3.
 
 ## Resend a Slack message
 
@@ -1081,7 +1119,7 @@ It refuses while a bridge runs on the same data directory. It reads the
 message from Slack, clears the bridge's record of it, and saves it to the
 inbox. The next `start` hands it to T3 once: the T3 retry key is the message's
 own, so a text message T3 already took isn't sent twice (with files, see the
-note under "Nothing is lost").
+note under "Inbox retries").
 
 ## Limits
 
@@ -1097,20 +1135,20 @@ note under "Nothing is lost").
   imported.
 - If Slack refuses an answer five times in a row, the bridge stops trying
   until it restarts.
-- On stock T3, a retried send with files can post twice (see "Nothing is
-  lost").
+- On stock T3, a retried send with files can post twice (see "Inbox retries").
 
 ## Development
 
 ```sh
-pnpm install          # the whole workspace; the tests use the root Vite config
-pnpm --filter @t3tools/chat-bridge typecheck
-pnpm --filter @t3tools/chat-bridge test
+npm ci
+npm run typecheck
+npm test
+npm run check:standalone  # clean export, install, tests, production CLI
 ```
 
 | File                   | What it does                                                                   |
 | ---------------------- | ------------------------------------------------------------------------------ |
-| `src/bin.ts`           | The `start`, `login`, `manifest`, `import-office` and `resend-slack` commands. |
+| `src/bin.ts`           | The `start`, `login`, `manifest`, and `resend-slack` commands.                 |
 | `src/config.ts`        | `config.json` parsing and defaults.                                            |
 | `src/bridge.ts`        | The core: chat messages into T3 turns, each run watched, answers back.         |
 | `src/chatSafe.ts`      | Strips local file and thread link targets before bridge-sent posts.            |
@@ -1121,7 +1159,7 @@ pnpm --filter @t3tools/chat-bridge test
 | `src/linear/`          | Linear: agent sessions, stop and comment webhooks, file uploads.               |
 | `src/imessage/`        | iMessage: the Chat SDK adapter, its RPC client and its `ChatPlatform`.         |
 | `mac/`                 | The Mac service and its LaunchAgent.                                           |
-| `src/office/`          | The optional Office relay channel; unused unless its variables are set.        |
+| `src/peer/`            | Optional, authenticated local socket and durable queues.                       |
 | `src/webhookServer.ts` | Loopback webhooks, at exact paths only.                                        |
 | `src/login.ts`         | T3's MCP OAuth sign-in.                                                        |
 | `src/t3Client.ts`      | The MCP client for T3.                                                         |

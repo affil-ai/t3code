@@ -1,3 +1,5 @@
+import { SWITCH_MODEL_CALLBACK } from "./modelShortcut.ts";
+
 /** A Slack app manifest for the bridge, in Socket Mode, so it needs no public URL. */
 export function slackAppManifest(appName: string): string {
   return JSON.stringify(
@@ -13,6 +15,15 @@ export function slackAppManifest(appName: string): string {
         },
         // Slack's agent experience: session status, the stop button, titles and streamed task rows.
         agent_view: { suggested_prompts: [] },
+        // In a message's menu: picks the model for that thread.
+        shortcuts: [
+          {
+            name: "Switch model",
+            type: "message",
+            callback_id: SWITCH_MODEL_CALLBACK,
+            description: "Choose the model for this thread",
+          },
+        ],
       },
       oauth_config: {
         scopes: {
@@ -31,7 +42,8 @@ export function slackAppManifest(appName: string): string {
             // Agent session status, titles and streaming.
             "assistant:write",
             "users:read",
-            "metadata.message:read",
+            // The Switch model shortcut.
+            "commands",
           ],
         },
       },
