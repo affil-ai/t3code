@@ -218,6 +218,13 @@ export interface ChatPlatform {
    * Called again after a restart until it succeeds, and before the run's end is reported.
    */
   readonly dispatched?: (eventId: string, runId: string) => Promise<void>;
+  /** Whether automation sent the event and no person waits on it, so a backlog of them is paced. */
+  readonly background?: (event: InboundEvent) => boolean;
+  /**
+   * The bridge drops the platform's event after its last try. Tells the platform, which shows
+   * `text` in the chat, in place of the bridge's own notice. Never throws.
+   */
+  readonly gaveUp?: (event: InboundEvent, text: string) => Promise<void>;
   /**
    * Releases resources for this run, without touching a concurrent run's, once the run
    * and the delegated work it started have settled (or following that work stopped).

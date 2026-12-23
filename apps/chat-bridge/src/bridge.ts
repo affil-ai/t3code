@@ -6,6 +6,7 @@
  */
 import * as NodeCrypto from "node:crypto";
 
+import { BACKGROUND_POLL_MS, BackgroundSlots } from "./backgroundSlots.ts";
 import { chatSafe } from "./chatSafe.ts";
 
 import { type ActivityItem, answeredByPost, THINKING } from "./activity.ts";
@@ -427,6 +428,8 @@ const STEER_FAST_POLLS_MS = 30_000;
 const ATTACH_STEER_WAIT_MS = 30_000;
 /** Saved as a held message's retry reason, which tells a hold from a failed send. */
 const STEER_HOLD_REASON = "Held until its conversation's run can take it.";
+/** As `STEER_HOLD_REASON`, for automated work waiting its turn; see `BackgroundSlots`. */
+const BACKGROUND_HOLD_REASON = "Held until earlier automated work settles.";
 
 /** When a held follow-up was first held, so the ceiling counts across retries and restarts. */
 const steerHoldKey = (eventId: string): string => `steer_hold:${eventId}`;
@@ -750,6 +753,7 @@ export class Bridge {
     | undefined;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
+  private readonly slots: BackgroundSlots;
   private readonly seedHistory: ((seed: ConversationSeed) => Promise<string>) | undefined;
   private readonly chatModel: ((chatId: string) => Promise<ModelSelection | undefined>) | undefined;
   private readonly onFollowedRunEnd: ((threadId: string) => void) | undefined;
@@ -792,6 +796,7 @@ export class Bridge {
     this.log = options.log ?? (() => {});
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = options.now ?? Date.now;
+    this.slots = new BackgroundSlots(this.store, this.now);
     this.seedHistory = options.seedHistory;
     this.chatModel = options.chatModel;
     this.onFollowedRunEnd = options.onFollowedRunEnd;
@@ -1220,17 +1225,23 @@ export class Bridge {
       if (entry === undefined) break;
       const wait = entry.retryAt - this.now();
       // A typed stop behind a message held for its run ends the hold: the stop must not wait.
+      // So does a person's message behind automated work held for its turn.
       // Only a hold: a message waiting to retry a failed send keeps its time.
       if (
         wait > 0 &&
-        !(entry.lastError === STEER_HOLD_REASON && (await this.stopWaits(chatThreadKey)))
+        !(entry.lastError === STEER_HOLD_REASON && (await this.stopWaits(chatThreadKey))) &&
+        !(entry.lastError === BACKGROUND_HOLD_REASON && this.personWaits(chatThreadKey))
       ) {
         this.retryIn(chatThreadKey, wait);
         break;
       }
       let event = JSON.parse(entry.event) as InboundEvent;
       let together: ReadonlyArray<string> = [event.eventId];
+      const paced = this.isBackground(event);
+      let reached: string | undefined;
       try {
+        if (paced && !this.slots.take(event.eventId, this.personWaits(chatThreadKey)))
+          throw new RetryAfter(BACKGROUND_POLL_MS, BACKGROUND_HOLD_REASON);
         if (await this.isPlainFollowUp(event)) {
           // A run still starting can't take a steer yet; T3 would make the message its own run.
           const hold = await this.steerHold(event);
@@ -1243,6 +1254,8 @@ export class Bridge {
           }
         }
         const outcome = await this.handle(event);
+        if (outcome.type === "started" || outcome.type === "followed_up")
+          reached = outcome.threadId;
         for (const eventId of together) {
           this.store.finish(eventId);
           // Cleared once the message reached a thread. Kept when it didn't (the bridge gave
@@ -1268,9 +1281,12 @@ export class Bridge {
         const attempts = entry.attempts + 1;
         if (attempts >= MAX_HANDOFF_ATTEMPTS) {
           this.log(`Giving up on ${event.eventId} after ${attempts} tries: ${String(error)}`);
+          const gaveUp =
+            event.preparedBy === undefined ? this.platform(event.chatThreadKey).gaveUp : undefined;
+          await gaveUp?.(event, GIVE_UP_TEXT);
           this.store.finish(event.eventId);
           this.store.clearMeta(steerHoldKey(event.eventId));
-          await this.notify(event, GIVE_UP_TEXT);
+          if (gaveUp === undefined) await this.notify(event, GIVE_UP_TEXT);
           continue;
         }
         const delay = Math.min(RETRY_DELAY_MS * 2 ** (attempts - 1), MAX_HANDOFF_DELAY_MS);
@@ -1280,9 +1296,28 @@ export class Bridge {
         );
         this.retryIn(chatThreadKey, delay);
         break;
+      } finally {
+        if (paced) this.slots.handed(event.eventId, reached);
       }
     }
     return outcomes;
+  }
+
+  /** Automation sent it, so it waits its turn; an Office job in a Slack thread always is. */
+  private isBackground(event: InboundEvent): boolean {
+    return (
+      event.preparedBy !== undefined ||
+      this.platform(event.chatThreadKey).background?.(event) === true
+    );
+  }
+
+  /** True when the conversation's inbox, linked chats included, holds a message a person sent. */
+  private personWaits(chatThreadKey: string): boolean {
+    return this.conversationKeys(chatThreadKey).some((key) =>
+      this.store
+        .inbox(key, 1000)
+        .some((entry) => !this.isBackground(JSON.parse(entry.event) as InboundEvent)),
+    );
   }
 
   /**

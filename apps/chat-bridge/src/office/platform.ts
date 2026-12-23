@@ -5,7 +5,8 @@ import type { ModelSelection } from "../modelCommand.ts";
 import { type ChatPlatform, QUIET_RULES, RetryAfter, type ThreadRoute } from "../platform.ts";
 import type { BridgeStore, ConversationSeed } from "../store.ts";
 import { ArticleFiles } from "./article.ts";
-import type { InboxEvent, OfficeApi, PreparedRequest } from "./client.ts";
+import { INBOX_WINDOW, type InboxEvent, type OfficeApi, type PreparedRequest } from "./client.ts";
+import { followFeed } from "./feed.ts";
 import {
   historyNote,
   officeChatUrl,
@@ -17,6 +18,15 @@ import {
 import { automatedJobHeading, createSlackCommands } from "./slackCommands.ts";
 
 const chatIdOf = (key: string) => key.slice("office:".length);
+
+/** Set when the bridge dropped a request, until Office has been told it was. */
+const gaveUpKey = (eventId: string) => `office_gave_up:${eventId}`;
+
+/** Office names a message its integrations sent `external:<adapter>:…`; a person's has a bare id. */
+const fromAutomation = (messageId: string) =>
+  messageId.startsWith("external:") &&
+  // An email from a customer or a teammate.
+  !messageId.startsWith("external:supportEmail:");
 
 function inbound(request: PreparedRequest): InboundEvent {
   return {
@@ -52,6 +62,8 @@ export function createOfficeChannel(options: {
   localEnvironmentId: string;
   /** Runs a Slack command's retry after `ms` and returns a cancel; tests run retries themselves. */
   schedule?: (ms: number, run: () => void) => () => void;
+  /** Runs a feed's direct read every `ms` and returns a cancel; tests run reads themselves. */
+  every?: (ms: number, run: () => Promise<void>) => () => void;
 }) {
   const { api, store, log } = options;
   const commands = createSlackCommands({
@@ -62,6 +74,7 @@ export function createOfficeChannel(options: {
     log,
     schedule: options.schedule,
     now: options.now,
+    every: options.every,
   });
   /**
    * The chat's model. Office's selection is followed: a later change switches the
@@ -185,6 +198,13 @@ export function createOfficeChannel(options: {
       await articles.dispatched(eventId, runId);
       await api.mutate("ack", { eventId: eventId.slice("office:".length), result: "stored" });
     },
+    background: (event) => fromAutomation(event.messageId),
+    gaveUp: async (event, text) => {
+      store.setMeta(gaveUpKey(event.eventId), text);
+      await settle(event.eventId.slice("office:".length)).catch(() => {
+        log(`Office: telling it ${event.eventId} was dropped failed; the next read tries again.`);
+      });
+    },
     runEnded: (key, runId) => articles.complete(chatIdOf(key), runId),
     reviewEnded: (review) => commands.verdictReady(review),
     post: async (message) => {
@@ -247,6 +267,18 @@ export function createOfficeChannel(options: {
     },
   };
 
+  /** Tells Office how a request the bridge is done with ended, which takes it off the pending list. */
+  async function settle(id: string): Promise<void> {
+    const gaveUp = store.meta(gaveUpKey(`office:${id}`));
+    await api.mutate("ack", {
+      eventId: id,
+      ...(gaveUp === undefined
+        ? { result: "stored" }
+        : { result: "rejected", errorMessage: gaveUp }),
+    });
+    if (gaveUp !== undefined) store.clearMeta(gaveUpKey(`office:${id}`));
+  }
+
   async function deliver(event: InboxEvent): Promise<void> {
     const eventId = `office:${event.id}`;
     if (!store.isHandled(eventId)) {
@@ -285,7 +317,7 @@ export function createOfficeChannel(options: {
           return;
       }
     }
-    await api.mutate("ack", { eventId: event.id, result: "stored" });
+    await settle(event.id);
   }
 
   async function linkSlack(eventId: string, request: PreparedRequest): Promise<boolean> {
@@ -370,6 +402,12 @@ export function createOfficeChannel(options: {
     chats.set(chatId, task);
   }
 
+  const later = (ms: number, run: () => void) => {
+    const timer = setTimeout(run, ms);
+    timer.unref();
+    return () => clearTimeout(timer);
+  };
+
   const idle = async () => {
     await Promise.all(pending.values());
     await commands.idle();
@@ -403,12 +441,22 @@ export function createOfficeChannel(options: {
     async start(bridge: Bridge): Promise<void> {
       core = bridge;
       await articles.restore();
-      unsubscribe = api.subscribe(
-        (events) => {
+      let full = false;
+      unsubscribe = followFeed<InboxEvent>({
+        name: "inbox",
+        subscribe: (onRows, onError) => api.subscribe(onRows, onError),
+        read: () => api.readInbox(),
+        idOf: (event) => event.id,
+        onRows: (events) => {
+          if (events.length >= INBOX_WINDOW && !full)
+            log(`Office: ${INBOX_WINDOW} or more requests wait; newer ones show as these settle.`);
+          full = events.length >= INBOX_WINDOW;
           for (const event of events) enqueue(event);
         },
-        () => log("Office: inbox subscription failed; waiting for Convex to reconnect."),
-      );
+        log,
+        schedule: options.schedule ?? later,
+        every: options.every,
+      });
       commands.start(bridge);
     },
     idle,

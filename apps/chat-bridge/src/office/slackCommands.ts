@@ -14,6 +14,7 @@ import {
 import type { ChatPlatform } from "../platform.ts";
 import type { BridgeStore } from "../store.ts";
 import type { OfficeApi, OfficeMutations, PreparedSlackCommand } from "./client.ts";
+import { followFeed } from "./feed.ts";
 
 type Ack = OfficeMutations["ackSlackCommand"]["args"];
 type ReviewEnded = Parameters<NonNullable<ChatPlatform["reviewEnded"]>>[0];
@@ -72,6 +73,8 @@ export function createSlackCommands(options: {
   /** Runs `run` after `ms` and returns a cancel; tests run retries themselves. */
   readonly schedule?: ((ms: number, run: () => void) => () => void) | undefined;
   readonly now?: (() => number) | undefined;
+  /** As `followFeed`'s. */
+  readonly every?: ((ms: number, run: () => Promise<void>) => () => void) | undefined;
 }) {
   const { api, store, slack, log } = options;
   const now = options.now ?? Date.now;
@@ -85,7 +88,6 @@ export function createSlackCommands(options: {
   let core: Bridge;
   let chain = Promise.resolve();
   let closed = false;
-  let feedFailing = false;
   let unsubscribe: (() => void) | undefined;
   let sequence = 0;
   const running = new Set<string>();
@@ -513,16 +515,18 @@ export function createSlackCommands(options: {
     start(bridge: Bridge): void {
       core = bridge;
       for (const id of verdicts()) reportVerdict(id);
-      unsubscribe = api.subscribeSlackCommands(
-        (ids) => {
-          feedFailing = false;
+      unsubscribe = followFeed<string>({
+        name: "Slack command",
+        subscribe: (onIds, onError) => api.subscribeSlackCommands(onIds, onError),
+        read: () => api.readSlackCommands(),
+        idOf: (id) => id,
+        onRows: (ids) => {
           for (const id of ids) enqueue(id);
         },
-        () => {
-          if (!feedFailing) log("Office: the Slack command feed failed; waiting for Office.");
-          feedFailing = true;
-        },
-      );
+        log,
+        schedule,
+        every: options.every,
+      });
     },
     idle,
     async close(): Promise<void> {

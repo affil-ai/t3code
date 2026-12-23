@@ -1,4 +1,5 @@
-import { ConvexClient } from "convex/browser";
+// @effect-diagnostics globalFetch:off -- A plain Node client; it does not use Effect.
+import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { ConvexError } from "convex/values";
 
@@ -185,7 +186,15 @@ export interface OfficeApi {
    * ran. Null when it has neither.
    */
   chatModel(chatId: string): Promise<ModelSelection | null>;
-  subscribe(onInbox: (events: InboxEvent[]) => void, onError: () => void): () => void;
+  /** The oldest `INBOX_WINDOW` pending events, now and whenever they change. */
+  subscribe(
+    onInbox: (events: ReadonlyArray<InboxEvent>) => void,
+    onError: (reason: string) => void,
+  ): () => void;
+  /** One read of what `subscribe` shows, apart from the subscription and its socket. */
+  readInbox(): Promise<ReadonlyArray<InboxEvent>>;
+  /** As `readInbox`, for `subscribeSlackCommands`. */
+  readSlackCommands(): Promise<ReadonlyArray<string>>;
   /** Ids of the pending Slack commands, oldest first. */
   subscribeSlackCommands(
     onIds: (ids: ReadonlyArray<string>) => void,
@@ -197,6 +206,21 @@ export interface OfficeApi {
   ): Promise<OfficeMutations[K]["result"]>;
   close(): Promise<void>;
 }
+
+/** Office lists at most this many pending events, oldest first; newer ones wait unseen. */
+export const INBOX_WINDOW = 100;
+const READ_TIMEOUT_MS = 20_000;
+
+const inboxQuery = makeFunctionReference<
+  "query",
+  { serviceToken: string; limit: number },
+  { events: InboxEvent[] }
+>("chatBridge:inbox");
+const slackCommandsQuery = makeFunctionReference<
+  "query",
+  { serviceToken: string },
+  { ids: Array<string> }
+>("chatBridge:slackCommands");
 
 /**
  * A Convex error as one loggable line: its message and, for a ConvexError, its data.
@@ -213,22 +237,47 @@ export function describeConvexError(error: unknown, token: string): string {
 /** Convex owns socket reconnects. Neither its logger nor thrown errors may expose arguments. */
 export class OfficeClient implements OfficeApi, SlackRelaySource {
   private readonly client: ConvexClient;
+  /** `client.query` answers a subscribed query from the subscription; this one asks Office. */
+  private readonly http: ConvexHttpClient;
   private readonly token: string;
 
   constructor(url: string, token: string) {
     this.token = token;
     this.client = new ConvexClient(url, { logger: false });
+    this.http = new ConvexHttpClient(url, {
+      logger: false,
+      fetch: (input, init) =>
+        fetch(input, { ...init, signal: AbortSignal.timeout(READ_TIMEOUT_MS) }),
+    });
   }
 
-  subscribe(onInbox: (events: InboxEvent[]) => void, onError: () => void): () => void {
+  subscribe(
+    onInbox: (events: ReadonlyArray<InboxEvent>) => void,
+    onError: (reason: string) => void,
+  ): () => void {
     return this.client.onUpdate(
-      makeFunctionReference<"query", { serviceToken: string }, { events: InboxEvent[] }>(
-        "chatBridge:inbox",
-      ),
-      { serviceToken: this.token },
+      inboxQuery,
+      { serviceToken: this.token, limit: INBOX_WINDOW },
       (result) => onInbox(result.events),
-      () => onError(),
+      (error) => onError(describeConvexError(error, this.token)),
     );
+  }
+
+  async readInbox(): Promise<ReadonlyArray<InboxEvent>> {
+    try {
+      const args = { serviceToken: this.token, limit: INBOX_WINDOW };
+      return (await this.http.query(inboxQuery, args)).events;
+    } catch {
+      throw new Error("Office inbox failed.");
+    }
+  }
+
+  async readSlackCommands(): Promise<ReadonlyArray<string>> {
+    try {
+      return (await this.http.query(slackCommandsQuery, { serviceToken: this.token })).ids;
+    } catch {
+      throw new Error("Office slackCommands failed.");
+    }
   }
 
   subscribeSlackCommands(
@@ -236,9 +285,7 @@ export class OfficeClient implements OfficeApi, SlackRelaySource {
     onError: (reason: string) => void,
   ): () => void {
     return this.client.onUpdate(
-      makeFunctionReference<"query", { serviceToken: string }, { ids: Array<string> }>(
-        "chatBridge:slackCommands",
-      ),
+      slackCommandsQuery,
       { serviceToken: this.token },
       (result) => onIds(result.ids),
       (error) => onError(describeConvexError(error, this.token)),

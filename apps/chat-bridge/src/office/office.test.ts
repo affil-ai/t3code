@@ -59,13 +59,19 @@ function fakeOffice() {
   const feed = { missing: false };
   /** What `reportLivePostResult` answers, in order; then `accepted`. */
   const livePosts: Array<OfficeMutations["reportLivePostResult"]["result"]["status"]> = [];
-  let listener = (_events: InboxEvent[]) => {};
+  /** What a direct read of the inbox returns, apart from what the subscription shows. */
+  const pending: InboxEvent[] = [];
+  let subscriptions = 0;
+  let listener = (_events: ReadonlyArray<InboxEvent>) => {};
   let commandListener = (_ids: string[]) => {};
   let posted = (_post: OfficeMutations["post"]["args"]) => {};
   const api: OfficeApi = {
     history: async (chatId) => histories.get(chatId) ?? { kind: "ready", history: { recent: [] } },
     chatModel: async (chatId) => chatModels.get(chatId) ?? null,
+    readInbox: async () => [...pending],
+    readSlackCommands: async () => [],
     subscribe: (next) => {
+      subscriptions += 1;
       listener = next;
       return () => {
         listener = () => {};
@@ -125,6 +131,8 @@ function fakeOffice() {
     commands,
     feed,
     livePosts,
+    pending,
+    subscriptions: () => subscriptions,
     /** Every ack sent for a Slack command, including ones that failed. */
     acks: () => calls.filter((call) => call.name === "ackSlackCommand").map((call) => call.args),
     onPost: (next: typeof posted) => {
@@ -170,6 +178,8 @@ function fakeT3() {
   const posting: { run?: string } = {};
   /** On, a send that doesn't queue joins the run executing now, as T3 steers it. */
   const steering = { on: false };
+  /** On, every launch makes a thread of its own instead of `thread-1`. */
+  const ownThreads = { on: false };
   // A tool held here waits, standing in for a process that stops partway through.
   const holds = new Map<string, Promise<void>>();
   const startRun = () => {
@@ -186,7 +196,8 @@ function fakeT3() {
       if (failures.has(tool)) throw new Error("T3 unavailable");
       let result: unknown;
       if (tool === "t3_thread_launch") {
-        result = { threadId: "thread-1", runId: startRun() };
+        const runId = startRun();
+        result = { threadId: ownThreads.on ? `thread-of-${runId}` : "thread-1", runId };
         if (args.modelSelection !== undefined) model.current = args.modelSelection;
       } else if (tool === "t3_thread_configure") {
         if (args.modelSelection !== undefined) model.current = args.modelSelection;
@@ -272,6 +283,7 @@ function fakeT3() {
     model,
     posting,
     steering,
+    ownThreads,
     runs,
     failures,
     holds,
@@ -332,6 +344,9 @@ async function harness(
   const uploads: Array<{ url: string; body: unknown }> = [];
   /** Slack command retries, run when the test lists commands again. */
   const retries: Array<() => void> = [];
+  /** The bridge's own retries, and the feeds' direct reads: the inbox's, then the commands'. */
+  const handoffs: Array<() => void> = [];
+  const reads: Array<() => Promise<void>> = [];
   const channel = createOfficeChannel({
     api: office.api,
     store,
@@ -349,6 +364,10 @@ async function harness(
       return () => {
         if (retries.includes(run)) retries.splice(retries.indexOf(run), 1);
       };
+    },
+    every: (_ms, run) => {
+      reads.push(run);
+      return () => {};
     },
     now: () => 0,
     log: (line) => {
@@ -382,7 +401,9 @@ async function harness(
     // Yields, so a retry loop waiting on Office never starves the test.
     // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
     sleep: () => NodeTimersPromises.setImmediate(),
-    schedule: () => {},
+    schedule: (_ms, run) => {
+      handoffs.push(run);
+    },
   });
   await channel.start(bridge);
   return {
@@ -397,6 +418,14 @@ async function harness(
     bridge,
     send: async (prepared = request()) => {
       office.message(prepared);
+      await channel.idle();
+    },
+    /** Runs the bridge's scheduled retries once. */
+    retryHandoffs: () => {
+      for (const run of handoffs.splice(0)) run();
+    },
+    readInbox: async () => {
+      await reads[0]!();
       await channel.idle();
     },
     /** Due Slack command retries run, then Office's feed lists these pending ids, oldest first. */
@@ -3726,4 +3755,117 @@ it.each<[string, (h: Harness) => void | Promise<void>]>([
       .slice(calls)
       .some((call) => call.tool === "t3_thread_send" || call.tool === "t3_thread_launch"),
   );
+});
+
+it("tells Office about a request it dropped, so the row leaves the window even after a failed ack", async () => {
+  let now = 0;
+  await using h = await harness({ now: () => now });
+  h.t3.failures.add("t3_thread_launch");
+  h.office.fail.add("ack");
+  const event = {
+    id: "event-1",
+    kind: "message" as const,
+    chatId: "chat-1",
+    messageId: "message-1",
+    createdAt: 0,
+  };
+  await h.send();
+  const gaveUp = () => h.logs.some((line) => line.startsWith("Giving up on office:event-1"));
+  for (let tries = 1; tries < 9; tries += 1) {
+    now += 600_000;
+    const launches = () => h.t3.calls.filter((call) => call.tool === "t3_thread_launch").length;
+    h.retryHandoffs();
+    await vi.waitFor(() => expect(launches()).toBe(tries + 1));
+    await vi.waitFor(() =>
+      expect(gaveUp() || h.store.inbox("office:chat-1")[0]?.attempts).toBe(
+        tries === 8 ? true : tries + 1,
+      ),
+    );
+  }
+  await vi.waitFor(() => assert.isTrue(h.store.isHandled("office:event-1")));
+
+  // Office never heard, and its list hasn't changed: only the direct read finds the row again.
+  h.office.fail.delete("ack");
+  h.office.calls.length = 0;
+  h.office.pending.push(event);
+  await h.readInbox();
+  const acks = h.office.calls.filter((call) => call.name === "ack").map((call) => call.args);
+  assert.strictEqual(acks.length, 1);
+  assert.strictEqual(acks[0]!.result, "rejected");
+  assert.match(String(acks[0]!.errorMessage), /Send it again/);
+  assert.strictEqual(h.office.posts.size, 0);
+});
+
+it("handles a request the inbox subscription never shows, once, and replaces the subscription", async () => {
+  await using h = await harness();
+  h.office.requests.set("event-1", request());
+  h.office.pending.push({
+    id: "event-1",
+    kind: "message",
+    chatId: "chat-1",
+    messageId: "message-1",
+    createdAt: 0,
+  });
+  await h.readInbox();
+  assert.strictEqual(h.office.subscriptions(), 1);
+  await h.readInbox();
+  assert.strictEqual(h.office.subscriptions(), 2);
+  assert.strictEqual(h.t3.calls.filter((call) => call.tool === "t3_thread_launch").length, 1);
+});
+
+it("starts a backlog of automated requests a few at a time and in order, across a restart, while people's start at once", async () => {
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  const office = fakeOffice();
+  const t3 = fakeT3();
+  t3.ownThreads.on = true;
+  const launched = () =>
+    t3.calls
+      .filter((call) => call.tool === "t3_thread_launch")
+      .map((call) => /Request (\w+)/.exec(JSON.stringify(call.args))?.[1]);
+  const ask = (id: string, messageId: string, chatId = `chat-${id}`) =>
+    request({ eventId: id, chatId, messageId, text: `Request ${id}` });
+  const backlog = Array.from({ length: 11 }, (_, index) =>
+    ask(`a${index}`, `external:affilLivePostMatching:${index}`),
+  );
+  {
+    await using h = await harness({ db, office, t3 });
+    for (const each of backlog) office.message(each);
+    await h.channel.idle();
+    assert.deepStrictEqual(launched(), ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]);
+    await h.send(ask("person", "message-1"));
+    await h.send(ask("email", "external:supportEmail:1"));
+    assert.deepStrictEqual(launched().slice(8), ["person", "email"]);
+    // A person's message in a held request's chat takes it along, ahead of the queue.
+    await h.send(ask("reply", "message-2", "chat-a10"));
+    assert.deepStrictEqual(launched().slice(10), ["a10"]);
+    const sent = t3.calls.filter((call) => call.tool === "t3_thread_send");
+    assert.isTrue(sent.some((call) => JSON.stringify(call.args).includes("Request reply")));
+  }
+  // The runs are still going when the bridge starts again.
+  for (const run of t3.runs.values()) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    run.done = promise;
+    run.end = resolve;
+  }
+  {
+    let now = 0;
+    await using h = await harness({ db, office, t3, now: () => now });
+    await h.bridge.resume();
+    for (const each of backlog) office.message(each);
+    await h.channel.idle();
+    assert.strictEqual(launched().length, 11);
+    // Nine automated threads run, one past the limit: three that end make room for two.
+    for (const run of ["run-1", "run-2", "run-3"]) h.t3.finish(run, "NO_REPLY");
+    await vi.waitFor(() =>
+      assert.isFalse(
+        ["thread-of-run-1", "thread-of-run-2", "thread-of-run-3"].some((id) =>
+          h.store.owesThread(id),
+        ),
+      ),
+    );
+    now = 15_000;
+    h.retryHandoffs();
+    await vi.waitFor(() => assert.deepStrictEqual(launched().slice(11), ["a8", "a9"]));
+  }
+  db.close();
 });
