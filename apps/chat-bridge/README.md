@@ -166,7 +166,10 @@ These apply on every platform unless a section says otherwise.
   or your own words when allowed. For multiple choices, send the numbers together.
   Linear still offers its native single-choice picker. Answers go to T3 through
   `t3_pending_request`. **Open in T3 Code** is the only button the bridge adds
-  to Slack messages.
+  to Slack messages. If Slack refuses a question, the bridge retries even after
+  the run ends. If delivery is uncertain, it holds the question and tries to
+  tell you to answer in T3 Code. A reply in Slack could be unrelated, so it
+  won't submit one as an answer to a held question.
 - **Permissions can't be granted from chat.** T3's tools can't approve a
   permission request, so a run that asks for one is stopped and the thread
   says why. Use `runtimeMode: "full-access"` (or `auto`) to make this rare.

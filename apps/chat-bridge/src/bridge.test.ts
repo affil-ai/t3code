@@ -5666,12 +5666,12 @@ it("succeeds for the agent when only a linked chat missed its post, so it isn't 
   assert.deepStrictEqual(textsOf(h), ["Done."]);
 });
 
-it("holds an uncertain question without taking an unrelated message as its answer", async () => {
-  const asked: Array<Reply> = [];
+it("directs a held question to T3 once and never guesses from a matching Slack reply", async () => {
+  const attempts: Array<string> = [];
   const h = harness(freshDatabase(), {
-    post: async (message) => {
-      asked.push(message);
-      throw timedOut();
+    post: async ({ text }) => {
+      attempts.push(text);
+      if (attempts.length === 1) throw timedOut();
     },
   });
   await h.bridge.receive(event("100.1"));
@@ -5694,7 +5694,9 @@ it("holds an uncertain question without taking an unrelated message as its answe
   });
   await h.t3.tick();
   await h.t3.tick();
-  assert.lengthOf(asked, 1);
+  assert.lengthOf(attempts, 2);
+  assert.include(attempts[0]!, "Which environment?");
+  assert.include(attempts[1]!, "answer it in T3 Code");
   assert.isTrue(h.store.heldSends().some((each) => each.eventId === "question:req-1"));
   const result = await h.bridge.receive(event("100.2", { kind: "follow_up", text: "Staging" }));
   assert.strictEqual(result.type, "followed_up");

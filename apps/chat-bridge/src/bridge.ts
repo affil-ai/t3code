@@ -2136,7 +2136,19 @@ export class Bridge {
         kind: "question",
         ...(choices === undefined ? {} : { choices }),
       });
-      if (sent !== "sent") return;
+      if (sent === "held") {
+        // A normal follow-up cannot prove someone saw the prompt. Give Slack users
+        // a way to answer without accepting unrelated text or repeating the question.
+        if (chatThreadKey.startsWith("slack:")) {
+          await this.deliver({
+            eventId: `notice:held:${eventId}`,
+            chatThreadKey,
+            kind: "update",
+            text: "I couldn't confirm that Slack delivered a question. Please answer it in T3 Code.",
+          });
+        }
+        return;
+      }
       const live = this.store.question(asked.requestId, chatThreadKey);
       if (!live || live.closed || openQuestion(live.asked)?.id !== id) return;
       this.store.updateQuestion({ ...live, posted: true });
