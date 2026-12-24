@@ -20,9 +20,9 @@ You need a main machine with T3 running (`t3 serve`), Linux, bash, Node 24, Pyth
 | `sprite-new <name> "<label>" [--refresh]` | Creates or repairs a sandbox: fork or full install, own identity, link, project, registry row, checks. Safe to run again. `--refresh` resends the setup bundle and restarts T3 there |
 | `sprite-check <name> [deep]`, `--all`     | One `ok` or `FAIL` line per item. Changes nothing                                                                                                                                    |
 | `sprite-link.sh <name>`                   | Links this T3 server again, replacing a link to an earlier identity                                                                                                                  |
-| `sprite-delete <name>`                    | Unlinks, revokes, deletes and forgets it                                                                                                                                             |
+| `sprite-delete <name>`                    | Deletes it, then unlinks, revokes, forgets                                                                                                                                           |
 | `sprite-golden-refresh`                   | Updates the template and publishes a checkpoint for new forks                                                                                                                        |
-| `sprite-nightly --all`, `<name>`          | Moves idle sandboxes to the newest T3 nightly, template first                                                                                                                        |
+| `sprite-nightly --all`, `<name>`          | Moves idle sandboxes to the newest T3 nightly, [canary first](#t3-updates)                                                                                                           |
 | `sprite-rules <name>`                     | Runs the `rules` hook                                                                                                                                                                |
 | `sprite-dev-open <name>`                  | Opens the three dev ports. Refused unless `publicDevUrls` is true                                                                                                                    |
 | `sprite-api.mjs`                          | The platform calls, one at a time. Run it without arguments for the list                                                                                                             |
@@ -36,6 +36,15 @@ release-sprite release
 ```
 
 Jobs check out the pushed commit in a fresh worktree, run `project.install`, then the command. `acquire` needs the reaper, which removes interrupted, abandoned and idle leases: run `release-reaper.sh` under any service manager, or `install-sprites --reaper` if you use the `~/ops/services` keeper. `--nightly` does the same for T3 updates.
+
+## T3 updates
+
+`sprite-nightly --all` updates one machine, the canary, before any other. A busy sandbox waits for the next pass.
+
+- **With a template**, the template is the canary. Unless it updates and verifies, no sandbox changes. A template that is unfinished or missing from the registry also stops the pass; run `sprite-golden-refresh`.
+- **Without a template**, the first registered sandbox that is not busy is the canary. If it fails, the pass stops there. That sandbox is a person's, so make a template if a bad nightly must never reach one.
+
+`sprite-golden-refresh` makes the template. Personal sandboxes work without it, but leases need its checkpoint on a platform that can fork, such as Fly. `sprite-delete` on the template returns the fleet to working without one.
 
 ## Settings
 
@@ -60,7 +69,7 @@ Lease names always start with `v2-release-`. Leases always use `api-v2.json`.
 
 ## Approvals
 
-A change to a name outside `autoApprovePrefix` runs the `approve` hook. Without its consent the command stops with status 3. After a person agrees, run it again with `SPRITE_AUTO_APPROVE=<name>`.
+A change to a name outside `autoApprovePrefix` runs the `approve` hook. Without its consent the command stops with status 3. After a person agrees, run it again with `SPRITE_AUTO_APPROVE=<name>`. `sprite-delete` asks before it changes anything else, so a refused delete leaves the sandbox linked and working. If a delete stops partway, run it again to finish.
 
 ## Hooks
 
@@ -72,7 +81,7 @@ Keep company-specific steps and credentials here, outside this folder. Hooks are
 | `bundle`                                 | folder                                  | Add files: `home/` is copied into the sandbox's home, `t3-settings.json` becomes T3's settings  |
 | `rules`                                  | name, `permanent` or `lease`            | Install and verify agent rules. Runs on every provision                                         |
 | `credential-issue`                       | name, label                             | Give the sandbox its own credential. Print `current` or `changed` last. Runs on every provision |
-| `credential-revoke`, `credential-absent` | name, label; name                       | Revoke it, and confirm it is gone. Installed together with `credential-issue`                   |
+| `credential-revoke`, `credential-absent` | name, label; name                       | Revoke it, and confirm it is gone. Run after deletion. Installed with `credential-issue`        |
 | `post-provision`                         | name, host, environment, project, label | Anything else, such as routing                                                                  |
 | `verify`                                 | name, host, label, `quick` or `deep`    | More `ok`/`FAIL` lines from the main machine                                                    |
 | `delete-allowed`                         | name, host, environment                 | Exit nonzero to keep a sandbox that is still in use                                             |

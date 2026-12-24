@@ -1883,15 +1883,20 @@ export class Bridge {
     const key = `turn_run:${threadId}`;
     const saved = this.store.meta(key);
     if (saved !== undefined && Number(saved.split(" ")[0]) >= item.position) return;
+    // A later chat turn cannot establish who started earlier background work.
+    // Remember ambiguity before replacing its last evidence, even across restarts.
+    const previous = saved?.slice(saved.indexOf(" ") + 1);
+    if (
+      previous &&
+      previous !== item.runId &&
+      !this.isChatRun(previous) &&
+      !this.reviewRun(previous)
+    )
+      this.store.setMeta(`outside_turn:${threadId}`, "1");
     this.store.setMeta(key, `${item.position} ${item.runId}`);
   }
 
-  /**
-   * A run a notification starts is the chat's when the latest message read before it started
-   * or joined a chat run, or none was read since binding; after another sender's, it is theirs.
-   * A notification names no run: while a review's run or work may still report, it is the
-   * review's, even after a person's message.
-   */
+  /** A notification carries no originating run. Never infer its audience from elapsed time. */
   private markNotificationRun(threadId: string, runId: string, certain: boolean): void {
     const saved = this.store.meta(`turn_run:${threadId}`);
     const turn = saved?.slice(saved.indexOf(" ") + 1);
@@ -1899,8 +1904,13 @@ export class Bridge {
     const review =
       (turn === undefined ? undefined : this.reviewRun(turn)) ?? this.reviewWithWork(threadId);
     if (review !== undefined) this.saveReviewRun(runId, { ...review, verdict: false });
-    else if (!certain) this.store.setMeta(withheldKey(runId), "1");
-    else if (turn === undefined || this.isChatRun(turn)) this.markChatRun(runId);
+    else if (
+      !certain ||
+      this.store.meta(`outside_turn:${threadId}`) !== undefined ||
+      !(turn === undefined || this.isChatRun(turn))
+    )
+      this.store.setMeta(withheldKey(runId), "1");
+    else this.markChatRun(runId);
   }
 
   /**
@@ -2230,13 +2240,14 @@ export class Bridge {
       // A run answers the conversations it was started for. Another one's message waits as a
       // run of its own, so neither gets the other's answer.
       const shared = this.store.audiences(binding.threadId).length > 1;
+      // Nor does it join a run the chat didn't start: that one's final message is private.
       const joins = (runId: string) =>
-        (platform.id !== "slack" || this.isSlackRun(runId, event.chatThreadKey)) &&
+        (platform.id === "slack"
+          ? this.isSlackRun(runId, event.chatThreadKey)
+          : this.isChatRun(runId)) &&
+        !this.isWithheld(runId) &&
         (!shared || this.isFor(runId, event.chatThreadKey));
-      const active =
-        platform.id === "slack" || shared
-          ? await this.threads.activeRun(binding.threadId)
-          : undefined;
+      const active = await this.threads.activeRun(binding.threadId);
       const queue = reviewWork || (active !== undefined && !joins(active));
       // Stock T3 attachment sends always steer. Hold the event in our durable inbox instead.
       if (queue && event.files.length && this.threads.environmentOf(binding.threadId) === undefined)
@@ -2367,8 +2378,8 @@ export class Bridge {
         !joins(sent.runId)
       ) {
         this.store.deleteMeta("answer_wanted:" + binding.chatThreadKey);
-        // Now it answers two audiences, so the bridge posts its text to neither.
-        if (shared) this.store.setMeta(withheldKey(sent.runId), "1");
+        // Now it answers two audiences, or a chat and a private turn, so its text goes to neither.
+        if (shared || !this.isChatRun(sent.runId)) this.store.setMeta(withheldKey(sent.runId), "1");
         this.log("Delivery raced another conversation's turn. Automatic reply suppressed.");
       } else if (review === undefined) {
         this.markChatRun(sent.runId, event, binding.chatKey);

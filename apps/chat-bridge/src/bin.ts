@@ -39,6 +39,7 @@ import { currentSlackEnvelope, isChatSdkDedupeKey } from "./slack/ingress.ts";
 import { slackPlatform } from "./slack/platform.ts";
 import { startSlackThread } from "./slack/start.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
+import { checkLegacyPeer } from "./legacyPeer.ts";
 import { BridgeStore, openDatabase } from "./store.ts";
 import { T3Client } from "./t3Client.ts";
 import { ThreadMail } from "./threadMail.ts";
@@ -114,7 +115,12 @@ async function start(): Promise<void> {
   }
 
   NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const db = openDatabase(NodePath.join(dir, "bridge.db"));
+  const filename = NodePath.join(dir, "bridge.db");
+  if (NodeFS.existsSync(filename)) {
+    using previous = new NodeSqlite.DatabaseSync(filename, { readOnly: true });
+    checkLegacyPeer(previous, config.peer?.name);
+  }
+  const db = openDatabase(filename);
   const store = new BridgeStore(db);
   // Only `resend-slack` reads it, to refuse while the bridge runs.
   store.setMeta(RUNNING_PID_KEY, String(process.pid));

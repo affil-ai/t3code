@@ -1,23 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
 /**
  * The Slack threads the peer has started. That one is about to be posted is on disk before Slack
- * is called, and a post whose answer was lost is never sent again: Slack shows the bridge its own
- * messages, so the thread is taken from there, or the start is given up as unconfirmed.
+ * is called, and a post whose answer was lost is never sent again: the start is given up as
+ * unconfirmed. Slack's own traffic doesn't say which start a message came from, and its words
+ * don't prove it, so no thread is ever taken from there.
  */
-import * as NodeCrypto from "node:crypto";
 import type * as NodeSqlite from "node:sqlite";
 
 import { provenUnsent } from "../delivery.ts";
 import type { ChatPlatform } from "../platform.ts";
 import { slackErrorCode } from "../slack/text.ts";
-import type { OwnMessage } from "./observe.ts";
 
-/** How long to look for a post in Slack's own traffic once its answer was lost. */
-const ECHO_WAIT_MS = 2 * 60_000;
-/** A post shown later than this after its start is another one with the same words. */
-const ECHO_LATEST_MS = 3_600_000;
-/** This clock and Slack's may differ by so much. */
-const CLOCK_SKEW_MS = 5_000;
 /** What Slack will answer again however often it is asked. */
 const REFUSED_FOR_GOOD = new Set([
   "cannot_reply_to_message",
@@ -41,7 +34,7 @@ const SCHEMA = `
     id TEXT NOT NULL,
     chat_thread_key TEXT NOT NULL,
     channel_id TEXT NOT NULL,
-    -- Recognizes the post when Slack shows it. The text itself isn't kept.
+    -- Unused and empty; kept for databases that have it.
     words TEXT NOT NULL,
     sent_at INTEGER NOT NULL,
     -- The thread, once known.
@@ -62,35 +55,19 @@ export type RootOutcome =
 interface Root {
   readonly id: string;
   readonly channelId: string;
-  readonly sentAt: number;
   readonly slackKey: string | undefined;
 }
 
 const rootOf = (row: Record<string, unknown>): Root => ({
   id: String(row.id),
   channelId: String(row.channel_id),
-  sentAt: Number(row.sent_at),
   slackKey: typeof row.slack_key === "string" ? row.slack_key : undefined,
 });
-
-/**
- * The distinct words of a message, the same for the Markdown sent and the mrkdwn Slack returns:
- * markup, order, escapes and the scheme Slack puts before an address differ between the two.
- */
-function wordsDigest(text: string): string {
-  const plain = text.replace(/&(?:amp|lt|gt);/g, " ").toLowerCase();
-  const words = new Set(plain.match(/[\p{L}\p{N}]+/gu));
-  for (const scheme of ["http", "https", "mailto"]) words.delete(scheme);
-  return NodeCrypto.createHash("sha256")
-    .update([...words].sort().join(" "))
-    .digest("hex");
-}
 
 export class Roots {
   private readonly db: NodeSqlite.DatabaseSync;
   private readonly peer: string;
   private readonly now: () => number;
-  private readonly startedAt: number;
   /** Posts whose answer this process still waits for. */
   private readonly sending = new Set<string>();
 
@@ -98,7 +75,6 @@ export class Roots {
     this.db = db;
     this.peer = peer;
     this.now = now;
-    this.startedAt = now();
     db.exec(SCHEMA);
   }
 
@@ -165,8 +141,6 @@ export class Roots {
         ? { type: "started", slackKey: root.slackKey }
         : { type: "refused", reason: "the chat already has a thread in another Slack channel" };
     if (this.sending.has(root.id)) return { type: "waiting" };
-    if (this.now() < Math.max(root.sentAt, this.startedAt) + ECHO_WAIT_MS)
-      return { type: "waiting" };
     // A person who knows may ask for another; only under an id of its own.
     return repost && root.id !== id ? undefined : { type: "unconfirmed" };
   }
@@ -190,9 +164,9 @@ export class Roots {
     this.db
       .prepare(
         `INSERT INTO peer_root (peer, id, chat_thread_key, channel_id, words, sent_at)
-          VALUES (?, ?, ?, ?, ?, ?)`,
+          VALUES (?, ?, ?, ?, '', ?)`,
       )
-      .run(this.peer, id, chatThreadKey, channelId, wordsDigest(text), this.now());
+      .run(this.peer, id, chatThreadKey, channelId, this.now());
     this.sending.add(id);
     try {
       this.save(id, await start(channelId, text));
@@ -209,36 +183,6 @@ export class Roots {
       this.sending.delete(id);
     }
     const slackKey = this.find(id)?.slackKey;
-    return slackKey === undefined ? { type: "waiting" } : { type: "started", slackKey };
-  }
-
-  /**
-   * Shown each of the bridge's own messages. One that starts a thread, with the words of a start
-   * still without its thread, is that start's, unless two conversations' starts match it.
-   * Returns the start's id.
-   */
-  seen(own: OwnMessage, slackKey: string): string | undefined {
-    if (own.threadTs !== own.messageTs || this.owner(slackKey) !== undefined) return undefined;
-    const postedAt = Math.floor(Number(own.messageTs) * 1000);
-    const matches = this.db
-      .prepare(
-        `SELECT id, chat_thread_key FROM peer_root WHERE peer = ? AND slack_key IS NULL
-          AND channel_id = ? AND words = ? AND sent_at BETWEEN ? AND ? ORDER BY seq DESC`,
-      )
-      .all(
-        this.peer,
-        own.channelId,
-        wordsDigest(own.text),
-        postedAt - ECHO_LATEST_MS,
-        postedAt + CLOCK_SKEW_MS,
-      );
-    const [newest] = matches;
-    if (
-      newest === undefined ||
-      matches.some((each) => each.chat_thread_key !== newest.chat_thread_key)
-    )
-      return undefined;
-    this.save(String(newest.id), slackKey);
-    return String(newest.id);
+    return slackKey === undefined ? { type: "unconfirmed" } : { type: "started", slackKey };
   }
 }

@@ -859,7 +859,11 @@ CLI fallback (reads `T3CODE_THREAD_ID` from the environment):
    bearer token on `/mcp/thread-mail`, including over loopback), and place the
    same token in `~/.config/chat-bridge/tools-token` (mode `0600`) on each
    participating machine alongside its `~/.t3/userdata/environment-id`.
-3. Install `src/thread-mail.mjs` on each participating machine (and
+3. Set `~/.config/chat-bridge/thread-mail-url` on each client to the exact
+   endpoint on your own bridge, for example `https://bridge.example.org/mcp/thread-mail`.
+   Use HTTPS for remote hosts. HTTP is allowed only on loopback. The client refuses
+   to send the token when this file is missing or invalid.
+4. Install `src/thread-mail.mjs` on each participating machine (and
    symlink or install it at `~/.local/bin/thread-mail` for the CLI fallback),
    then register it via `t3_mcp_server_update` as a stdio MCP server running
    `node` with the absolute path to `thread-mail.mjs` and `--stdio`.
@@ -1063,6 +1067,23 @@ threads after changing `modelSelection`, and you can leave it out.
 | `T3_TOKEN`                   | optional                          | An MCP token for T3 instead of the saved `login`.                                                            |
 | `T3_CHAT_BRIDGE_HOME`        | optional                          | The data directory. Default `~/.t3-chat-bridge`.                                                             |
 
+### Upgrading a linked bridge
+
+Fresh Slack installations need no peer. If the old database contains `office:`
+conversations, the replacement must use `peer.name` set to `"office"`. This
+preserves the namespace used for bindings and retries. The bridge checks the old
+database before migrating any pending work. A different name cannot claim those chats.
+
+1. Drain the old inbox, reviews and outstanding sends. Stop the old consumer and
+   take a consistent SQLite backup, including any uncheckpointed WAL changes.
+2. Configure the peer socket, project, channel grants and token below. Replace
+   `routeOffice` with `routePeer` on linked routes. Make guest access explicit.
+   Keep the old setup available until all imported histories have been migrated.
+3. Replace `office-relay` with direct signed HTTP if any consumer requires signed
+   buttons. Switch both Slack URLs together. Run one bridge per installation.
+4. Reconcile queued and unconfirmed deliveries before any rollback. A fresh data
+   directory starts with no bindings and cannot resume conversations from the old one.
+
 ### Optional local integration
 
 Omit `peer` to run without an integration listener. A separate, trusted local
@@ -1102,7 +1123,7 @@ Ordinary chat, reactions and unsigned observations provide no signed proof.
 
 The bridge keeps a run's reply audience separate from later turns. DMs cannot
 join a shared conversation. When a background result could belong to different
-audiences, the bridge withholds its text. An uncertain outbound post stays held
+audiences, the bridge withholds its text. A desktop turn can leave later background notifications ambiguous for that thread, even after a new Slack message. Direct replies still work. An uncertain outbound post stays held
 across restarts. Check `node src/bin.ts held-sends` against the destination
 before manually following up. A held question may still be waiting in T3.
 

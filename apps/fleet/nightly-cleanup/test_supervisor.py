@@ -324,8 +324,8 @@ if (action === 'machine') {
         s.write(config / f"{LABEL}.api", str(config / "api-v2.json").encode())
         s.write(config / "api-v2.json", dict(beta="v2"))
 
-        def lookup(label=LABEL):
-            return subprocess.run(["python3", "-I", SOURCE / "sprite-registry.py", "api-v2.json", label],
+        def lookup(label=LABEL, *labels):
+            return subprocess.run(["python3", "-I", SOURCE / "sprite-registry.py", "api-v2.json", *labels, label],
                                   env=dict(os.environ, HOME=str(self.home)), capture_output=True, text=True)
 
         self.assertEqual(lookup().stdout.strip(), ID)
@@ -333,6 +333,12 @@ if (action === 'machine') {
         s.write(config / f"{LABEL}.api", b"/elsewhere/api-v2.json")
         self.assertNotEqual(lookup().returncode, 0)
         s.write(config / f"{LABEL}.api", str(config / "api-v2.json").encode())
+        # A label other than the name counts only when the command pairs exactly these two.
+        s.write(config / "registry.tsv", f"{LABEL}\tx\t{ID}\tp\tmaya\n".encode())
+        self.assertNotEqual(lookup().returncode, 0)
+        self.assertEqual(lookup(LABEL, "other=sam", f"{LABEL}=maya").stdout.strip(), ID)
+        for wrong in ([f"{LABEL}=sam"], ["other=maya"], [f"{LABEL}=maya", "other=maya"], ["maya"], [f"{LABEL}="]):
+            self.assertNotEqual(lookup(LABEL, *wrong).returncode, 0, wrong)
         s.write(config / "registry.tsv", (row * 2).encode())
         self.assertNotEqual(lookup().returncode, 0)
 

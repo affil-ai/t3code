@@ -577,18 +577,34 @@ export class Journal {
     return Number(released.changes) > 0;
   }
 
-  /** Forgets the Slack copies still waiting that `drop` picks; says how many. */
-  discard(drop: (delivery: PeerDelivery) => boolean): number {
+  /**
+   * Saves each Slack copy not acknowledged yet, waiting or refused, as `allowed` returns it, and
+   * forgets those it returns nothing for; says how many it forgot.
+   */
+  recheck(allowed: (delivery: PeerDelivery) => PeerDelivery | undefined): number {
     return this.transaction(() => {
       const rows = this.db
         .prepare(
           `SELECT id, body FROM peer_delivery WHERE peer = ? AND acked_at IS NULL
             AND json_extract(body, '$.kind') IN ('binding', 'published', 'event', 'interaction')`,
         )
-        .all(this.peer)
-        .filter((row) => drop(JSON.parse(String(row.body)) as PeerDelivery));
-      for (const row of rows) this.ack(String(row.id));
-      return rows.length;
+        .all(this.peer);
+      const save = this.db.prepare(
+        "UPDATE peer_delivery SET body = ?, bytes = ? WHERE peer = ? AND id = ?",
+      );
+      let forgotten = 0;
+      for (const row of rows) {
+        const before = String(row.body);
+        const delivery = allowed(JSON.parse(before) as PeerDelivery);
+        if (delivery === undefined) {
+          this.ack(String(row.id));
+          forgotten += 1;
+          continue;
+        }
+        const body = JSON.stringify(delivery);
+        if (body !== before) save.run(body, Buffer.byteLength(body), this.peer, String(row.id));
+      }
+      return forgotten;
     });
   }
 

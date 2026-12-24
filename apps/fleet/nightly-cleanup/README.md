@@ -66,7 +66,9 @@ file names must be unique. Other hosts receive only their own entry and the sett
 ### Private commands
 
 - **`registry`** gets `LABEL`. [sprite-registry.py](sprite-registry.py) reads the registry of
-  [the Sprite tools](../sprites).
+  [the Sprite tools](../sprites). Here a host label is the Sprite's name. A Sprite registered under
+  another label, such as a person's from [`fleet`](../README.md#labels), needs `NAME=LABEL` at the end
+  of the command: `[..., "api-v2.json", "member-maya=maya"]`.
 - **`transport`** gets `LABEL SCRIPT ARGS...` and must return the script's output and status.
   `env` is always set, `stageEnv` only while installing. `sprite-api.mjs script` does this.
 - **`service`** of kind `directory` links loops into a folder that a keeper runs. Kind `command` gets

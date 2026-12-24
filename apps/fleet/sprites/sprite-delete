@@ -2,6 +2,10 @@
 # On the main machine: remove a Sprite and everything this machine keeps for it: the T3 link, its
 # own credential, its registry row and its files in ~/.config/sprites. Deleting needs approval
 # unless the name is approved in advance (SPRITE_AUTO_APPROVE).
+#
+# The platform deletes the machine first, because only it knows whether the delete is approved. A
+# refusal therefore leaves the link, credential, keys and registry row as they were. Once the machine
+# is gone the rest is cleaned up, and a run that stopped partway carries on from there.
 #   sprite-delete <name>
 # The delete-allowed hook can refuse, for example while something still routes work to this Sprite.
 set -euo pipefail
@@ -11,17 +15,42 @@ name="${1:?usage: sprite-delete <name>}"
 use_backend "$name"
 
 current="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
+id="$(jq -r '.id // ""' <<< "$current")"
 if is_lease "$name"; then
   [[ "$name" =~ ^v2-release-[0-9a-f]{16}$ ]] || die "Invalid worker"
   if [ "$current" != null ]; then
-    [[ -n "${SPRITE_EXPECT_ID:-}" && "$(jq -r '.id' <<< "$current")" == "$SPRITE_EXPECT_ID" ]] || die "Worker ID changed"
+    [[ -n "${SPRITE_EXPECT_ID:-}" && "$id" == "$SPRITE_EXPECT_ID" ]] || die "Worker ID changed"
   fi
 fi
-host="$(cat "$SPRITES_CFG/$name.host" 2>/dev/null || sprite_host "$name")"
-env=""; [ -z "$host" ] || env="$(linked_env "$host")"
+row="$(awk -F'\t' -v n="$name" '$1==n' "$SPRITES_REGISTRY" 2>/dev/null || true)"
+[[ "$row" != *$'\n'* ]] || die "$name has more than one registry row"
+registered_host="$(cut -f2 <<< "$row")"; label="$(cut -f5 <<< "$row")"
+live_host="$(jq -r '.url // ""' <<< "$current" | sed -E 's#^https://##; s#/+$##')"
+host="$(cat "$SPRITES_CFG/$name.host" 2>/dev/null || true)"
+host="${host:-${registered_host:-$live_host}}"
+# The machine that would be deleted must be the one this machine's records describe.
+if [ "$current" != null ]; then
+  [[ -n "$id" && "$(jq -r '.name // ""' <<< "$current")" == "$name" ]] || die "cannot identify Sprite $name"
+  [[ -z "$live_host" || "$live_host" == "$host" ]] || die "$name is at $live_host, not $host"
+fi
+[[ -z "$registered_host" || "$registered_host" == "$host" ]] || die "$name is registered at $registered_host, not $host"
+env=""; [ -z "$host" ] || env="$(linked_env "$host")" || die "cannot read the T3 links"
 if is_lease "$name" && [ -n "$env" ]; then [ "$env" = "${SPRITE_EXPECT_ENV:-}" ] || die "Wrong environment"; fi
 # Nothing has changed yet. Any answer but success keeps the Sprite.
 if has_hook delete-allowed; then run_hook delete-allowed "$name" "$host" "$env" >&2 || die "delete-allowed refused $name"; fi
+
+# The hook can take a while. Delete only the machine checked above.
+current="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
+if [ "$current" != null ]; then
+  [ "$(jq -r '.id // ""' <<< "$current")" = "$id" ] || die "$name was replaced during the checks"
+  # An earlier run may have started the delete. Sending it again could fail.
+  if [ "$(jq -r '.status // ""' <<< "$current")" != deleting ]; then api delete "$name" >/dev/null; fi
+  # Sprites 2 deletes in the background; wait until the name is free.
+  gone=""
+  for _ in $(seq 1 40); do [ "$(sprite_json "$name")" = null ] && { gone=yes; break; }; sleep 5; done
+  [ -n "$gone" ] || die "$name still exists after delete; run sprite-delete again"
+  log "Sprite $name deleted"
+fi
 
 if [ -n "$env" ]; then
   if is_lease "$name"; then
@@ -32,23 +61,12 @@ if [ -n "$env" ]; then
   fi
   log "unlinked $env"
 fi
-label="$(awk -F'\t' -v n="$name" '$1==n {print $5}' "$SPRITES_REGISTRY" 2>/dev/null || true)"
 if has_hook credential-revoke; then
   if retry run_hook credential-revoke "$name" "${label:-$name}" >&2; then log "credential revoked"
   elif is_lease "$name"; then die "retry credential revocation"
   else log "WARNING: the credential of $name is still active; run the credential-revoke hook again"; fi
 fi
-current="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
-if [ "$current" != null ]; then
-  if is_lease "$name"; then
-    [ "$(jq -r '.id' <<< "$current")" = "$SPRITE_EXPECT_ID" ] || die "Worker ID changed"
-  fi
-  api delete "$name" >/dev/null
-  # Sprites 2 deletes in the background; wait until the name is free.
-  for _ in $(seq 1 40); do [ "$(sprite_json "$name")" = null ] && break; sleep 5; done
-  [ "$(sprite_json "$name")" = null ] || die "$name still exists after delete"
-  log "Sprite $name deleted"
-fi
 registry_remove "$name"
-rm -f -- "${SPRITES_CFG:?}/${name:?}.host" "${SPRITES_CFG:?}/${name:?}.hold" "${SPRITES_CFG:?}/${name:?}.api"
+# A template also has a checkpoint, which went with the machine.
+for file in host hold api checkpoint nightly; do rm -f -- "${SPRITES_CFG:?}/${name:?}.$file"; done
 log "$name removed"

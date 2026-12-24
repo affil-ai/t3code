@@ -603,6 +603,22 @@ class TestRegistry(unittest.TestCase):
     def cfg():
         return {**wb.DEFAULTS, **SETTINGS}
 
+    def test_a_label_other_than_the_name_needs_its_exact_setting(self):
+        row = "{0}\t{0}-x1.machines.example\t{1}\tproj\t{2}".format
+        registry = row("member-a", ENV_A, "maya") + "\n" + row("member-b", ENV_B, "member-b")
+        cases = [
+            ({}, ["member-b"]),
+            ({"member-a": "maya"}, ["member-a", "member-b"]),
+            ({"member-a": "sam"}, ["member-b"]),
+            ({"member-b": "maya"}, []),  # a setting replaces the default; it does not add to it
+        ]
+        for labels, served in cases:
+            with self.subTest(labels=labels):
+                cfg = {**self.cfg(), "sprites": ["member-a", "member-b"], "labels": labels}
+                self.assertEqual(wb.config_problems(cfg), [])
+                got = wb.allowed_sprites(cfg, registry, has_key=lambda name: True)
+                self.assertEqual([s.name for s in got], served)
+
     def test_reserved_name_inside_the_permanent_prefix_is_never_served(self):
         row = "member-template\tmember-template-x.machines.example\t" + ENV_A + "\tproj\tmember-template"
         shares = "member-a\tmember-a-x.machines.example\t" + ENV_A + "\tproj\tmember-a"
@@ -829,6 +845,9 @@ class TestSettings(unittest.TestCase):
         cfg = wb.load_config(HERE / "config.example.json")
         self.assertFalse(cfg["enabled"])
         self.assertEqual(wb.config_problems(cfg), [])
+        # The example people and the example broker describe the same sandbox.
+        people = json.loads((HERE.parent / "people.example.json").read_text())
+        self.assertLessEqual(cfg["labels"].items(), {p["sandbox"]: p["owner"] for p in people}.items())
 
     def test_no_identity_is_built_in(self):
         problems = " ".join(wb.config_problems(dict(wb.DEFAULTS)))
@@ -840,6 +859,14 @@ class TestSettings(unittest.TestCase):
         cases = [
             ({"permanentPrefix": "temp-", "workerPrefix": "temp-worker-"}, "must not overlap"),
             ({"permanentPrefix": ".*-"}, "permanentPrefix"),
+            ({"labels": {"other-a": "maya"}}, "labels"),
+            ({"labels": {"member-template": "maya"}}, "labels"),
+            ({"labels": {"member-a": "member-b"}}, "labels"),
+            ({"labels": {"member-a": WORKER_NAME}}, "labels"),
+            ({"labels": {"member-a": "base-template"}}, "labels"),
+            ({"labels": {"member-a": "maya", "member-b": "maya"}}, "labels"),
+            ({"labels": {"member-a": "ma\tya"}}, "labels"),
+            ({"labels": {"member-a": 7}}, "labels"),
             ({"hostPatterns": []}, "hostPatterns"),
             ({"hostPatterns": ["{name}-*.machines.example", 7]}, "hostPatterns"),
             ({"hostPatterns": ["*.example"]}, "hostPatterns"),

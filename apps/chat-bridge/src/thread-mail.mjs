@@ -62,7 +62,31 @@ const tools = [
     },
   },
 ];
+async function configuredEndpoint() {
+  const file = NodePath.join(home, ".config/chat-bridge/thread-mail-url");
+  const raw = await NodeFSP.readFile(file, "utf8").catch((error) => {
+    if (error.code === "ENOENT")
+      throw Error("Configure ~/.config/chat-bridge/thread-mail-url before using thread mail.");
+    throw error;
+  });
+  const endpoint = new URL(raw.trim());
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname);
+  if (
+    (endpoint.protocol !== "https:" && !(local && endpoint.protocol === "http:")) ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash ||
+    endpoint.pathname !== "/mcp/thread-mail"
+  )
+    throw Error(
+      "Invalid thread-mail-url. Use your bridge's HTTPS /mcp/thread-mail endpoint or loopback HTTP.",
+    );
+  return endpoint;
+}
+
 async function transfer(name, args) {
+  const endpoint = await configuredEndpoint();
   const check = name === "check";
   const thread = process.env.T3CODE_THREAD_ID || args.threadId || (check ? "check" : undefined);
   if (!thread || (args.threadId && thread !== args.threadId))
@@ -73,7 +97,6 @@ async function transfer(name, args) {
   const token = (
     await NodeFSP.readFile(NodePath.join(home, ".config/chat-bridge/tools-token"), "utf8")
   ).trim();
-  const endpoint = "https://t3-cliproxy.fly.dev:8789/mcp/thread-mail";
   const action = check ? "check" : name === "thread_receive" ? "receive" : "send";
   const id = random(),
     proof = random();

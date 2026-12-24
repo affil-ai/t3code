@@ -22,8 +22,6 @@ const handoffs = (told: ReadonlyArray<PeerDelivery>) =>
   );
 
 const TEXT = "*New case*\n\n[Open it](https://example.com/case/1)";
-/** As Slack shows the same message. */
-const SHOWN = "*New case*\n\n<https://example.com/case/1|Open it>";
 
 const root = (id: string, overrides: Record<string, unknown> = {}) => ({
   kind: "root",
@@ -60,7 +58,7 @@ const shown = (now: number, overrides: Record<string, unknown> = {}) => {
   return {
     api_app_id: "A1",
     event_id: `Ev${ts}`,
-    event: { type: "message", app_id: "A1", channel: CHANNEL, ts, text: SHOWN, ...overrides },
+    event: { type: "message", app_id: "A1", channel: CHANNEL, ts, text: TEXT, ...overrides },
   };
 };
 
@@ -140,24 +138,20 @@ it("keeps a started thread for the conversation it was started for", async () =>
   expect(h.t3.named("t3_thread_launch")).toEqual([]);
 });
 
-it("takes a thread whose answer was lost from Slack's own traffic, without posting again", async () => {
-  const { slack, started } = slackStarting(lost());
-  await using h = await harness({ slack });
-  await h.submit(root("root:1"));
-  await h.advance(10_000);
-  expect(await h.drain()).toEqual([]);
-  // A reply, another channel and other words aren't it.
-  h.peer.observe("event", shown(h.clock.now, { thread_ts: ROOT }));
-  h.peer.observe("event", shown(h.clock.now, { channel: "C0OTHER" }));
-  h.peer.observe("event", shown(h.clock.now, { text: "New case" }));
-  await h.settle();
-  expect(await h.drain()).toEqual([]);
-  h.peer.observe("event", shown(h.clock.now));
-  await h.settle();
-  expect(handoffs(await h.drain())).toMatchObject([
-    { id: "root:1", status: "stored", slackThread: { channelId: CHANNEL } },
-  ]);
-  assert.equal(started.length, 1);
+it("never takes a thread whose answer was lost from Slack's own traffic, whatever its words", async () => {
+  // The same words in another order, and the very same message: neither says whose start it is.
+  for (const text of ["Move Bob to Alice", "Move Alice to Bob"]) {
+    const { slack, started } = slackStarting(lost());
+    await using h = await harness({ slack });
+    await h.submit(root("root:1", { text: "Move Alice to Bob" }));
+    h.peer.observe("event", shown(h.clock.now, { text }));
+    await h.advance(180_000);
+    expect(handoffs(await h.drain())).toMatchObject([
+      { id: "root:1", status: "rejected", code: "unconfirmed" },
+    ]);
+    expect(h.db.prepare("SELECT slack_key FROM peer_root").all()).toEqual([{ slack_key: null }]);
+    assert.equal(started.length, 1);
+  }
 });
 
 it("gives a start Slack never confirms up, across a restart, and posts again only for a person who asks", async () => {
@@ -168,28 +162,21 @@ it("gives a start Slack never confirms up, across a restart, and posts again onl
     await h.submit(root("root:1"));
   }
   await using h = await harness({ db, slack });
-  await h.advance(60_000);
-  expect(await h.drain()).toEqual([]);
-  await h.advance(120_000);
-  await h.advance(60_000);
   const unconfirmed = { status: "rejected", code: "unconfirmed" };
   expect(await h.drain()).toMatchObject([{ id: "root:1", ...unconfirmed }]);
+  // The process ended while Slack was being asked.
+  h.db.exec(
+    `INSERT INTO peer_root (peer, id, chat_thread_key, channel_id, words, sent_at)
+      VALUES ('office', 'root:9', 'office:chat-9', '${CHANNEL}', 'old', 0)`,
+  );
+  await h.submit(root("root:9", { conversation: "chat-9" }));
+  expect(await h.drain()).toMatchObject([{ id: "root:9", ...unconfirmed }]);
   await h.submit(root("root:2"));
   expect(await h.drain()).toMatchObject([{ id: "root:2", ...unconfirmed }]);
   assert.equal(started.length, 1);
   await h.submit(root("root:3", { repost: true }));
   expect(await h.drain()).toMatchObject([{ id: "root:3", status: "stored" }]);
   assert.equal(started.length, 2);
-});
-
-it("never guesses between two conversations' starts with the same words", async () => {
-  const { slack } = slackStarting(lost(), lost());
-  await using h = await harness({ slack });
-  await h.submit(root("root:1"));
-  await h.submit(root("root:2", { conversation: "chat-2" }));
-  h.peer.observe("event", shown(h.clock.now));
-  await h.settle();
-  expect(await h.drain()).toEqual([]);
 });
 
 it("tries again what Slack certainly didn't take, and ends what it refuses for good", async () => {

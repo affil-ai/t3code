@@ -5198,6 +5198,75 @@ it("posts a background result to synced conversations, whichever asked", async (
   assert.deepStrictEqual(h.peer.texts().slice(-1), ["Found it."]);
 });
 
+it("withholds a background result that may be a desktop turn's, across a restart and later chat turns", async () => {
+  for (const chatAfter of [false, true]) {
+    const h = await linked(true);
+    h.t3.options.sendStartsRun = true;
+    h.bridge.stop();
+    h.t3.options.updatedAt = "2100-01-01T00:00:00.000Z";
+    const typed = (itemId: string, runId: string) =>
+      h.t3.later.push({ itemId, type: "user_message", runId, status: "completed" });
+    typed("desktop", "desktop-run");
+    if (chatAfter) {
+      typed("slack", "slack-run");
+      h.store.setMeta("chat_run:slack-run", "1");
+    }
+    wake(h.t3, "run-9");
+    // Its steps and questions are as private as its answer.
+    h.t3.later.push(
+      {
+        itemId: "step",
+        type: "command_execution",
+        runId: "run-9",
+        status: "completed",
+        text: JSON.stringify({ input: "cat PRIVATE", output: "PRIVATE" }),
+      },
+      { itemId: "ask", type: "user_input_request", runId: "run-9", status: "waiting" },
+    );
+    h.t3.questions.set("req-1", [
+      { id: "q1", header: "PRIVATE", question: "PRIVATE?", options: [] },
+    ]);
+    const seen: Array<unknown> = [];
+    const show = async (...args: ReadonlyArray<unknown>) => void seen.push(args);
+    Object.assign(h.peer.platform, { setState: show, step: show, plan: show, rename: show });
+    const again = harness(h.db, {
+      t3: h.t3,
+      slack: { silentByDefault: true },
+      otherPlatform: h.peer.platform,
+    });
+    await again.bridge.resume();
+    await h.t3.tick();
+    await h.t3.tick();
+    if (chatAfter) assert.equal(h.store.meta(`outside_turn:${THREAD}`), "1");
+    h.t3.finish("run-9", "completed", "PRIVATE DESKTOP WORK");
+    await again.bridge.idle();
+    assert.deepStrictEqual(h.peer.texts(), [WITHHELD_TEXT]);
+    assert.isEmpty(again.posted);
+    assert.isEmpty(again.blockPosts);
+    assert.notInclude(JSON.stringify([seen, again.statuses]), "PRIVATE");
+    again.bridge.stop();
+  }
+});
+
+it("queues a synced peer's message behind a desktop turn, and withholds one it raced into", async () => {
+  const h = await linked(true);
+  h.t3.options.activeRunId = "desktop-run";
+  const queued = await h.bridge.receive(peerEvent("1", { text: "from the peer" }));
+  assert.deepInclude(queued, { delivery: "queued" });
+  h.t3.finish("run-2", "completed", "The peer's answer.");
+  await h.bridge.idle();
+  assert.deepStrictEqual(h.peer.texts(), ["The peer's answer."]);
+  // The desktop turn starts between the look and the send, which T3 then steers into it.
+  delete h.t3.options.activeRunId;
+  await h.t3.tools.call("t3_thread_send", { threadId: THREAD, mode: "queue" });
+  await h.bridge.receive(peerEvent("2", { text: "and this" }));
+  h.t3.finish("run-3", "completed", "PRIVATE DESKTOP WORK");
+  await h.bridge.idle();
+  assert.deepStrictEqual(h.peer.texts().slice(1), [WITHHELD_TEXT]);
+  // Slack has only the copies of what the person wrote to the peer.
+  assert.deepStrictEqual(textsOf(h), ["Ada (in Peer): from the peer", "Ada (in Peer): and this"]);
+});
+
 it("lets an agent post to an unsynced Slack thread by its own key, from a run the peer started", async () => {
   const h = await linked(false);
   h.t3.options.activeRunId = "run-2";

@@ -83,6 +83,47 @@ try {
   NodeAssert.strict.deepEqual(JSON.parse(held), [
     { eventId: "a", chatThreadKey: "slack:C1:1.2", at: 42 },
   ]);
+  // The installed thread-mail command must never guess where to send its bearer.
+  const mailHome = NodePath.join(dir, "mail-test");
+  const mailConfig = NodePath.join(mailHome, ".config/chat-bridge");
+  NodeFS.mkdirSync(mailConfig, { recursive: true });
+  NodeFS.mkdirSync(NodePath.join(mailHome, ".t3/userdata"), { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(mailHome, ".t3/userdata/environment-id"), "fixture");
+  NodeFS.writeFileSync(NodePath.join(mailConfig, "tools-token"), "fixture-only");
+  const target = NodePath.join(mailConfig, "thread-mail-url");
+  const mailCheck = () =>
+    NodeChildProcess.spawnSync(
+      process.execPath,
+      ["--import", guard, "src/thread-mail.mjs", "check"],
+      { cwd: dir, env: { ...env, HOME: mailHome }, encoding: "utf8" },
+    );
+  for (const invalid of [
+    undefined,
+    "http://example.org/mcp/thread-mail",
+    "https://example.org/wrong",
+  ]) {
+    if (invalid) NodeFS.writeFileSync(target, invalid);
+    const result = mailCheck();
+    NodeAssert.strict.equal(result.status, 1);
+    NodeAssert.strict.match(result.stderr, /thread-mail-url/);
+  }
+  NodeFS.writeFileSync(target, "https://bridge.example.org/mcp/thread-mail");
+  const originalGuard = NodeFS.readFileSync(guard, "utf8");
+  NodeFS.appendFileSync(
+    guard,
+    `
+    globalThis.fetch = async (url, request) => {
+      if (String(url) !== "https://bridge.example.org/mcp/thread-mail" ||
+          request.headers.authorization !== "Bearer fixture-only" ||
+          request.redirect !== "error") reject("thread-mail destination");
+      return Response.json({ok:true});
+    };
+  `,
+  );
+  const result = mailCheck();
+  NodeAssert.strict.equal(result.status, 0, result.stderr);
+  NodeAssert.strict.deepEqual(JSON.parse(result.stdout), { ok: true });
+  NodeFS.writeFileSync(guard, originalGuard);
   await checkConversation(dir);
   console.log("Clean install, typecheck, tests and isolated production CLI passed");
 } finally {

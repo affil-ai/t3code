@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "vite-plus/test";
 
+import { checkLegacyPeer } from "./legacyPeer.ts";
 import { BridgeStore, ensureSchema } from "./store.ts";
 
 const freshStore = () => {
@@ -244,4 +245,23 @@ it("records a send until its end is known, and forgets only confirmed ones", () 
   assert.isUndefined(store.beginSend("a", "peer:1"));
   store.forgetSend("a", "peer:1");
   assert.isUndefined(store.beginSend("a", "peer:1"));
+});
+
+it("requires the original peer for a pending legacy inbox or link before migration", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  checkLegacyPeer(db);
+  ensureSchema(db);
+  const store = new BridgeStore(db);
+  store.enqueue({ eventId: "one", chatThreadKey: "slack:C:1", event: "{}" });
+  checkLegacyPeer(db);
+  store.enqueue({ eventId: "pending", chatThreadKey: "office:demo", event: "{}" });
+  store.retryLater("pending", 2, 3000, "held");
+  for (const name of [undefined, "other"])
+    assert.throws(() => checkLegacyPeer(db, name), /peer.name.*office/);
+  checkLegacyPeer(db, "office");
+  assert.equal(store.inboxHead("office:demo")?.attempts, 2);
+  store.finish("pending");
+  checkLegacyPeer(db);
+  store.setMeta("binding_links:office:demo", "{}");
+  assert.throws(() => checkLegacyPeer(db), /peer.name/);
 });

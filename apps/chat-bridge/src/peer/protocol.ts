@@ -267,7 +267,8 @@ const SUBMISSIONS: Readonly<Record<string, Check<PeerSubmission>>> = {
     kind: required(only("turn")),
     conversation: required(conversation),
     renews: optional(submissionId),
-    messageId: required(plain),
+    // Upstream request IDs can already be 200 characters before a producer adds its prefix.
+    messageId: required(pattern(/^[^\u0000-\u001f\u007f]{1,512}$/)),
     actor: required(actor),
     text: required(prose(PROSE)),
     instructions: optional(prose(PROSE)),

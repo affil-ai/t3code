@@ -16,7 +16,7 @@ The lifecycle test exercises creation, identity, a temporary worker, jobs and te
 ## Create a personal Fly Sprite
 
 1. Start T3 on the host and enable linked environments in Settings → Labs. Prepare a repository the guest can clone. For private repositories, supply access through your own credential hooks.
-2. Follow [Fly setup](sprites/README.md#set-up-on-fly-sprites) through the installer. Use the example settings as a starting point. Keep the organization token, registry and person mappings under a private `~/.config/sprites`. Template creation is optional. Without a checkpoint each machine starts from a full install.
+2. Follow [Fly setup](sprites/README.md#set-up-on-fly-sprites) through the installer. Use the example settings as a starting point. Keep the organization token, registry and person mappings under a private `~/.config/sprites`. The template is optional for personal sandboxes. Without its checkpoint each one starts from a full install. Temporary workers on Fly need it.
 3. Copy `people.example.json` to `~/.config/sprites/people.json`. Pick a unique label and sandbox name for each person. Run the following in this directory, replacing `maya` with your label.
 
 ```sh
@@ -28,6 +28,15 @@ The lifecycle test exercises creation, identity, a temporary worker, jobs and te
 Only provision creates a billable machine. The example leaves automatic approvals off. Approve the specific name as described under [Approvals](sprites/README.md#approvals). A registered sandbox is checked on a repeat provision. If setup was interrupted before registration, inspect ownership before using `sprites/sprite-new` to repair it. Removing a name from the people file never deletes a machine.
 
 4. Record each returned `environmentId` against its owner to detect replacement. If using Slack, add `slackUserId` too. After provisioning every listed owner, `./fleet routes` checks all machines and prints a `dmMachines` config fragment. It never edits the bridge. Set the bridge's access list separately.
+
+## Labels
+
+A sandbox has a name, such as `member-maya`, and a registry label, which `fleet` sets to its owner, `maya`. The people file is the source of that pairing. The worker broker and cleanup expect a label equal to the name, as `sprites/sprite-new member-maya member-maya` makes it. For a sandbox made with `fleet`, tell each one the exact pair in its private settings:
+
+- Worker broker: `"labels": { "member-maya": "maya" }`
+- Cleanup: `member-maya=maya` at the end of the [`registry` command](nightly-cleanup/README.md#private-commands)
+
+A row with any other label is refused. Sandboxes whose label is their name need no setting.
 
 ## Optional services
 

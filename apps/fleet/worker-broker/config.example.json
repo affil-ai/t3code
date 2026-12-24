@@ -1,6 +1,7 @@
 {
   "enabled": false,
-  "sprites": ["member-example"],
+  "sprites": ["member-maya"],
+  "labels": { "member-maya": "maya" },
   "permanentPrefix": "member-",
   "workerPrefix": "temp-worker-",
   "reservedNames": ["temp-template"],

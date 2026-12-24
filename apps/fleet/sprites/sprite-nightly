@@ -85,13 +85,28 @@ update() {
 case "${1:-}" in
   --all)
     want=$(latest)
-    # Use the template as a canary before rolling a new build through the fleet.
-    "$0" --sweep-one "$GOLDEN" "$want"
+    # Use the template as a canary before rolling a new build through the fleet. A fleet that never
+    # made one uses its first sandbox instead. A template that was started has files here, so a
+    # half-made or unregistered one still stops the pass.
+    canary="" template=""
+    for file in api host hold checkpoint nightly; do [[ ! -e "$SPRITES_CFG/$GOLDEN.$file" ]] || template=yes; done
+    if [[ -z "$template" && -z "$(awk -F '\t' -v n="$GOLDEN" '$1==n' "$SPRITES_REGISTRY" 2>/dev/null || true)" ]]; then
+      log "no template $GOLDEN; the first sandbox is the canary"
+    else
+      "$0" --sweep-one "$GOLDEN" "$want"
+      canary=ok
+    fi
+    [[ -f "$SPRITES_REGISTRY" ]] || { log "no sandboxes registered"; exit 0; }
     rc=0
     while IFS=$'\t' read -r name _; do
       [[ -n "$name" && "$name" != "$GOLDEN" ]] && ! is_lease "$name" || continue
       # Separate shells keep backend selection, locks and errexit isolated.
-      "$0" --sweep-one "$name" "$want" || { status=$?; log "$name deferred or failed ($status)"; rc=1; }
+      status=0
+      "$0" --sweep-one "$name" "$want" || status=$?
+      if [[ "$status" == 0 ]]; then canary=ok; continue; fi
+      log "$name deferred or failed ($status)"; rc=1
+      # Busy (75) says nothing about the build, so the next sandbox becomes the canary.
+      [[ -n "$canary" || "$status" == 75 ]] || die "$want failed on its first sandbox; no other was updated"
     done < "$SPRITES_REGISTRY"
     exit "$rc" ;;
   --sweep-one) update "$2" "$3" --all ;;

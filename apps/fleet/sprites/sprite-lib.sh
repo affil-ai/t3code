@@ -196,7 +196,7 @@ wait_install() {
 # Runs the verification inside the Sprite plus the checks only this machine can make. Prints one
 # line per item; returns non-zero when any failed.
 verify_sprite() {
-  local name="$1" host="$2" label="$3" mode="${4:-quick}" rc=0 env sprite_env project out code always ram want_ram
+  local name="$1" host="$2" label="$3" mode="${4:-quick}" rc=0 env sprite_env project="" out code always ram want_ram row
   out="$(SPRITE_RUN_SECONDS=280 api script "$name" "$SPRITES_HERE/sprite-verify.sh" "$host" "$label" "$mode")" || rc=1
   printf '%s\n' "$out"
   sprite_env="$(printf '%s\n' "$out" | sed -n 's/^ok t3 environment: //p')"
@@ -224,7 +224,10 @@ verify_sprite() {
     else echo "FAIL idle mode: it may sleep, want always on (run sprite-new again to set it)"; rc=1; fi
   fi
   [ -s "$SPRITES_CFG/$name.hold" ] && echo "ok hold key: $SPRITES_CFG/$name.hold" || { echo "FAIL hold key: missing"; rc=1; }
-  if grep -q -P "^\Q$name\E\t\Q$host\E\t\Q${env:-x}\E\t" "$SPRITES_REGISTRY" 2>/dev/null; then echo "ok registry: row matches"
-  else echo "FAIL registry: no row for $name with $host and ${env:-?}"; rc=1; fi
+  # Exactly one row, with the values verified above. Routes are made from it, so an old project fails.
+  row="$(awk -F'\t' -v n="$name" '$1==n' "$SPRITES_REGISTRY" 2>/dev/null)"
+  if [ -n "$env" ] && [ -n "$project" ] && [ "$project" != NONE ] && [ -n "$label" ] &&
+     [ "$row" = "$(printf '%s\t%s\t%s\t%s\t%s' "$name" "$host" "$env" "$project" "$label")" ]; then echo "ok registry: row matches"
+  else echo "FAIL registry: want one row for $name with $host, ${env:-?}, project ${project:-?} and label ${label:-?}"; rc=1; fi
   return $rc
 }

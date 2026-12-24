@@ -49,6 +49,7 @@ STATE = HOME / ".local/state/worker-broker"
 DEFAULTS = {
     "enabled": False,
     "sprites": [],
+    "labels": {},
     # Identity and policy of one deployment. These have no usable default; see config_problems.
     "permanentPrefix": "",
     "workerPrefix": "",
@@ -104,6 +105,7 @@ KEEP_SECONDS = 14 * 86400
 PREFIX = re.compile(r"[a-z][a-z0-9-]{0,38}-")
 PERMANENT_TAIL = re.compile(r"[a-z0-9-]{1,40}")
 WORKER_TAIL = re.compile(r"[0-9a-f]{16}")
+LABEL = re.compile(r"[A-Za-z0-9._-]{1,64}")
 PROFILE = re.compile(r"[a-z][a-z0-9-]{0,30}")
 # A machine's host: {name} is its registered name, * is text inside one label. The last two labels
 # are literal, so no pattern spans a whole top-level domain.
@@ -180,6 +182,11 @@ def permanent_name(cfg, name):
 def worker_name(cfg, name):
     prefix = cfg["workerPrefix"]
     return bool(prefix and name.startswith(prefix) and WORKER_TAIL.fullmatch(name[len(prefix):]))
+
+
+def registry_label(cfg, name):
+    """The label a permanent Sprite's registry row must carry: its name, unless "labels" gives another."""
+    return cfg["labels"].get(name, name)
 
 
 def machine_host(cfg, name, host):
@@ -265,6 +272,12 @@ def config_problems(cfg):
     need(not (permanent and worker and (permanent.startswith(worker) or worker.startswith(permanent))),
          "permanentPrefix and workerPrefix must not overlap")
     need(all(isinstance(n, str) and n for n in cfg["reservedNames"]), "reservedNames must hold names")
+    labels = cfg["labels"]
+    # A label that is another machine's name, or that two Sprites share, would make a row ambiguous.
+    need(all(permanent_name(cfg, n) and isinstance(v, str) and LABEL.fullmatch(v) and v not in cfg["reservedNames"]
+             and (v == n or not (permanent_name(cfg, v) or worker_name(cfg, v))) for n, v in labels.items())
+         and len({str(v) for v in labels.values()}) == len(labels),
+         "labels must map permanent Sprite names to their own distinct registry labels")
     need(cfg["hostPatterns"] and all(isinstance(p, str) and HOST_PATTERN.fullmatch(p) for p in cfg["hostPatterns"]),
          "hostPatterns must list host names such as {name}-*.machines.example, ending in two literal labels")
     space = cfg["profileSpaceGiB"]
@@ -335,7 +348,7 @@ def allowed_sprites(cfg, registry_text, has_key):
             continue
         _, host, env, project, label = found[0]
         if (
-            label == name
+            label == registry_label(cfg, name)
             and machine_host(cfg, name, host)
             and hosts.count(host) == 1
             and UUID.fullmatch(env)

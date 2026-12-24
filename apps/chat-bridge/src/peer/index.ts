@@ -895,15 +895,17 @@ export function createPeer(options: PeerOptions): Peer {
     return grants.mayLink(keyOf(submission.conversation), submission.link);
   }
 
-  /** Whether the peer may still have a copy of something it was meant to get. */
-  function stillGranted(delivery: PeerDelivery): boolean {
+  /** What the peer may still have of something it was meant to get, under the config of now. */
+  function stillGranted(delivery: PeerDelivery): PeerDelivery | undefined {
     if (delivery.kind === "binding" || delivery.kind === "published")
-      return grants.grantedThread(slackKeyOf(delivery)) !== undefined;
+      return grants.grantedThread(slackKeyOf(delivery)) === undefined ? undefined : delivery;
     if (delivery.kind === "interaction" && actions.isSealed(delivery.payload))
-      return actions.forPeer(delivery.payload) !== undefined;
-    if (delivery.kind === "event" || delivery.kind === "interaction")
-      return observationFor(config, delivery.kind, JSON.parse(delivery.payload)) !== undefined;
-    return true;
+      return actions.forPeer(delivery.payload) === undefined ? undefined : delivery;
+    if (delivery.kind === "event" || delivery.kind === "interaction") {
+      const allowed = observationFor(config, delivery.kind, JSON.parse(delivery.payload));
+      return allowed && { kind: allowed.kind, payload: allowed.payload };
+    }
+    return delivery;
   }
 
   function prune(): void {
@@ -919,8 +921,10 @@ export function createPeer(options: PeerOptions): Peer {
     platform,
     async start(started) {
       core = started;
-      // A channel or button taken out of the config since: what waits from it is never sent.
-      const discarded = journal.discard((delivery) => !stillGranted(delivery));
+      // A channel or button taken out of the config since: what waits from it is never sent, and
+      // what is no longer passed on, such as `response_url`, goes from the rest. Refused ones
+      // too, which may be released later.
+      const discarded = journal.recheck(stillGranted);
       if (discarded > 0)
         log(`${config.displayName}: discarded ${discarded} deliveries it may no longer have.`);
       const { onBindingSaved } = store;
@@ -989,13 +993,6 @@ export function createPeer(options: PeerOptions): Peer {
     observe(kind, payload) {
       const own = kind === "event" ? ownMessage(payload) : undefined;
       if (own !== undefined) {
-        const root = roots.seen(own, slackKeyOf(own));
-        if (root !== undefined) {
-          // It waits for its next look; this is the answer it looks for.
-          timers.get(root)?.();
-          timers.delete(root);
-          later("pump", 0, pump);
-        }
         const [head = ""] = own.text.split("\n", 1);
         if (head.includes(mirrored)) return;
         if (published(slackKeyOf(own), own.messageTs, own.text)) return;

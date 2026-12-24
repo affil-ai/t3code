@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -36,18 +37,80 @@ class Capacity(unittest.TestCase):
         for inodes in (80, 100, 101):
             self.assertEqual(level(10, inodes), "block")
 
-    def test_job_rechecks_capacity(self):
-        script = (HERE / "release-job.sh").read_text()
-        guard = script[script.index("admit() {"):].split("\n}", 1)[0] + "\n}\nadmit"
-        self.assertEqual(script.count("\nadmit\n"), 3)
-        for sample, allowed in (("40 60 40% 30%", True), ("70 30 70% 20%", False),
-                                ("40 60 40% 75%", False), ("- - - -", False)):
-            used, free, disk, inode = sample.split()
-            if used != "-":
-                sample = f"{int(used) * 2**30} {int(free) * 2**30} {disk} {inode}"
-            result = subprocess.run(["bash", "-ec", 'df() { echo "$SAMPLE"; }\n' + guard],
-                                    env={"PATH": "/usr/bin:/bin", "SAMPLE": sample, "HOME": "/tmp"})
-            self.assertEqual(result.returncode, 0 if allowed else 75)
+
+
+class Job(unittest.TestCase):
+    """The real release-job.sh in a throwaway home, with a real repository and a scripted disk."""
+
+    ROOM = (40, 60, "40%", "30%")
+    NAME, ID = "v2-release-0123456789abcdef", "0123456789abcdef"
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = {
+            # Runs the job to its end. finish() then sleeps forever, which here returns at once.
+            "sprite-env": '[[ "$1 $2" == "services create" ]] || exit 0; exec "$5"',
+            "sleep": '[[ "$1" != infinity ]] || exit 0; exec /bin/sleep "$1"',
+            # Each check takes the next line of samples; the last one repeats.
+            "df": 'echo x >> "$HOME/checks"; echo header\n'
+                  'n=$(wc -l < "$HOME/checks"); head -n "$n" "$HOME/samples" | tail -n 1',
+        }
+        for name, text in tools.items():
+            path = self.home / ".local/bin" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/bash\n" + text + "\n")
+            path.chmod(0o755)
+        (self.home / ".sprite-name").write_text(self.NAME)
+        fleet = self.home / ".config/sprite-fleet"
+        fleet.mkdir(parents=True)
+        (fleet / "guest.env").write_text(
+            "FLEET_PROJECT_DIR=work/app\nFLEET_PROJECT_BRANCH=main\n"
+            """FLEET_PROJECT_INSTALL='echo installed >> "$HOME/installed"'\n""")
+        self.env = {"HOME": str(self.home), "PATH": f"{self.home}/.local/bin:/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+        self.git(self.home, "init", "-q", "-b", "main", "origin")
+        origin = self.home / "origin"
+        (origin / "file").write_text("one\n")
+        self.git(origin, "add", "file")
+        self.git(origin, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "first")
+        self.sha = self.git(origin, "rev-parse", "HEAD")
+        self.git(self.home, "clone", "-q", str(origin), "work/app")
+
+    def git(self, cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, env=self.env, text=True).strip()
+
+    def job(self, *samples):
+        """Runs one job; returns its stage and status, capacity checks, and which steps happened."""
+        lines = [s if isinstance(s, str) else f"{s[0] * 2**30} {s[1] * 2**30} {s[2]} {s[3]}" for s in samples]
+        (self.home / "samples").write_text("\n".join(lines) + "\n")
+        for name in ("checks", "installed", "commanded"):
+            (self.home / name).unlink(missing_ok=True)
+        folder = self.home / "release-jobs" / self.ID
+
+        def script(*args):
+            return subprocess.run(["bash", HERE / "release-job.sh", *args], env=self.env, cwd=self.home,
+                                  capture_output=True, text=True, timeout=60, check=True).stdout
+
+        script("start", self.NAME, self.ID, self.sha, "bash", "-c", 'echo ran >> "$HOME/commanded"')
+        stage, code = script("read", self.NAME, self.ID).split()[:2]
+        steps = [(folder / "src").exists(), (self.home / "installed").exists(), (self.home / "commanded").exists()]
+        checks = len((self.home / "checks").read_text().splitlines())
+        shutil.rmtree(folder)
+        self.git(self.home / "work/app", "worktree", "prune")
+        return stage, int(code), checks, steps
+
+    def test_capacity_lost_during_a_job_stops_the_next_step(self):
+        room, full = self.ROOM, (90, 10, "90%", "30%")
+        self.assertEqual(self.job(room), ("complete", 0, 3, [True, True, True]))
+        self.assertEqual(self.job(full), ("capacity", 75, 1, [False, False, False]))
+        # Lost during the checkout: no install. Lost during the install: no command.
+        self.assertEqual(self.job(room, full), ("capacity", 75, 2, [True, False, False]))
+        self.assertEqual(self.job(room, room, full), ("capacity", 75, 3, [True, True, False]))
+
+    def test_every_limit_refuses(self):
+        # 12 GiB would not fit; too few inodes; too full; an answer that is no number.
+        for sample in ((70, 30, "70%", "20%"), (40, 60, "40%", "75%"), (40, 60, "75%", "30%"), "- - - -", ""):
+            with self.subTest(sample=sample):
+                self.assertEqual(self.job(sample), ("capacity", 75, 1, [False, False, False]))
 
 
 class Lease(unittest.TestCase):

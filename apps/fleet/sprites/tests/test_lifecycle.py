@@ -1,6 +1,7 @@
 """The whole lifecycle through the real commands, on the local example driver. Offline.
 Run it to watch a fleet work without a sandbox provider: python3 -B tests/test_lifecycle.py -v"""
 
+import json
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,29 @@ class Permanent(unittest.TestCase):
         self.assertNotIn("fleet-alice", f.registry())
         self.assertIn("credential-revoke fleet-alice alice", (f.cfg / "hook-log").read_text())
 
+    def test_registry_must_match_the_live_project(self):
+        f = self.fleet
+        f.run("sprite-new", "fleet-erin", "erin")
+        file = f.cfg / "registry.tsv"
+        good = file.read_text()
+        host, environment, project, _ = f.registry()["fleet-erin"]
+        people = [{"owner": "erin", "sandbox": "fleet-erin", "slackUserId": "U1", "environmentId": environment}]
+        (f.cfg / "people.json").write_text(json.dumps(people))
+        routes = json.loads(f.run("../fleet", "routes").stdout)
+        self.assertEqual(routes["dmMachines"][0]["projectId"], project)
+        line = "\t".join(["fleet-erin", host, environment, project, "erin"]) + "\n"
+        for bad in (line.replace(project, "old-project"), line * 2, line.replace("\terin\n", "\n"),
+                    line.replace("\n", "\textra\n"), line.replace(host, "x" + host)):
+            with self.subTest(row=bad):
+                file.write_text(good.replace(line, bad))
+                self.assertIn("FAIL registry", f.run("sprite-check", "fleet-erin", ok=False).stdout)
+        file.write_text(good.replace(project, "old-project"))
+        self.assertEqual(f.run("../fleet", "routes", ok=False).stdout, "")
+        # Running the setup again records the live project.
+        f.run("sprite-new", "fleet-erin", "erin")
+        self.assertEqual(f.registry()["fleet-erin"][2], project)
+        f.run("sprite-delete", "fleet-erin")
+
     def test_interrupted_fork_takes_its_identity_again(self):
         f = self.fleet
         checkpoint = (f.cfg / "fleet-template.checkpoint").read_text().strip()
@@ -83,6 +107,105 @@ class Permanent(unittest.TestCase):
         out = self.fleet.run("sprite-new", "other-name", "carol", ok=False)
         self.assertIn("approval needed", out.stderr)
         self.assertFalse((self.fleet.machines / "other-name").exists())
+
+
+# The local driver behind a gateway that asks people itself, and that can lose a delete's answer.
+GATEWAY = """import open from "%s/drivers/local-example.mjs";
+import * as fs from "node:fs";
+export default (input) => {
+  const all = open(input), root = input.config.root;
+  return { ...all, ownsApproval: true, destroy({ name, approved }) {
+    if (!approved && !fs.existsSync(root + "/../approved"))
+      throw Object.assign(new Error("a person must approve this"), { code: "approval-required" });
+    if (fs.existsSync(root + "/../fail")) throw new Error("the platform failed");
+    all.destroy({ name });
+    if (fs.existsSync(root + "/../lose-answer")) throw new Error("no answer");
+  } };
+};
+"""
+
+
+class Deletion(unittest.TestCase):
+    """A sandbox is whole or gone: only a finished delete touches what this machine keeps for it."""
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "gateway.mjs").write_text(GATEWAY % HERE)
+        self.f = f = Fleet(driver=folder / "gateway.mjs")
+        self.addCleanup(f.close)
+        f.hook("credential-issue", "echo current")
+        f.hook("credential-absent", "")
+        f.hook("credential-revoke", 'echo "$1 $2" >> "$SPRITES_CFG/revoked"')
+        f.run("sprite-new", "fleet-alice", "alice")
+        f.configure(autoApprovePrefix="")
+
+    def kept(self):
+        f = self.f
+        files = {p.name: p.read_text() for p in f.cfg.glob("fleet-alice.*")}
+        self.assertLessEqual({"fleet-alice.host", "fleet-alice.hold", "fleet-alice.api"}, set(files))
+        return (f.machine("fleet-alice"), files, f.registry(), (f.tmp / "links.json").read_text(),
+                (f.cfg / "revoked").exists())
+
+    def assertGone(self):
+        f = self.f
+        self.assertFalse((f.machines / "fleet-alice").exists())
+        self.assertEqual((f.registry(), json.loads((f.tmp / "links.json").read_text())), ({}, []))
+        self.assertEqual([p.name for p in f.cfg.glob("fleet-alice.*") if p.suffix != ".lock"], [])
+        self.assertEqual((f.cfg / "revoked").read_text(), "fleet-alice alice\n")
+
+    def test_refusals_change_nothing(self):
+        f, before = self.f, self.kept()
+        # The gateway owns approval.
+        self.assertEqual(f.run("sprite-delete", "fleet-alice", ok=False).returncode, 3)
+        self.assertEqual(self.kept(), before)
+        # Without such a gateway: no approve hook, then one that says no.
+        f.configure(driver=str(HERE / "drivers/local-example.mjs"))
+        self.assertEqual(f.run("sprite-delete", "fleet-alice", ok=False).returncode, 3)
+        f.hook("approve", "exit 1")
+        self.assertEqual(f.run("sprite-delete", "fleet-alice", ok=False).returncode, 3)
+        self.assertEqual(self.kept(), before)
+        self.assertNotIn("FAIL", f.run("sprite-check", "fleet-alice").stdout)
+        f.hook("approve", 'test "$1 $2" = "delete fleet-alice"')
+        f.run("sprite-delete", "fleet-alice")
+        self.assertGone()
+
+    def test_failed_delete_changes_nothing_and_a_lost_answer_is_finished_later(self):
+        f, before = self.f, self.kept()
+        for file in ("approved", "fail"):
+            (f.tmp / file).touch()
+        f.run("sprite-delete", "fleet-alice", ok=False)
+        self.assertEqual(self.kept(), before)
+        (f.tmp / "fail").rename(f.tmp / "lose-answer")
+        f.run("sprite-delete", "fleet-alice", ok=False)
+        self.assertFalse((f.machines / "fleet-alice").exists())
+        self.assertIn("fleet-alice", f.registry())
+        # The machine is gone, so no approval is needed to clean up after it.
+        (f.tmp / "approved").unlink()
+        f.run("sprite-delete", "fleet-alice")
+        self.assertGone()
+
+    def test_another_machine_is_never_deleted(self):
+        f, before = self.f, self.kept()
+        (f.tmp / "approved").touch()
+        record = f.machines / "fleet-alice/machine.json"
+        original = record.read_text()
+        record.write_text(json.dumps({**json.loads(original), "url": "https://fleet-alice-new.machines.example"}))
+        self.assertIn("not fleet-alice.machines", f.run("sprite-delete", "fleet-alice", ok=False).stderr)
+        record.write_text(original)
+        # Replaced under the same name while the hook was running.
+        f.hook("delete-allowed", f"sed -i 's/\"id\": \"/&new-/' {record}")
+        self.assertIn("replaced", f.run("sprite-delete", "fleet-alice", ok=False).stderr)
+        (f.hooks / "delete-allowed").unlink()
+        record.write_text(original)
+        self.assertEqual(self.kept(), before)
+
+    def test_deleting_a_template_forgets_its_checkpoint(self):
+        f = self.f
+        f.configure(autoApprovePrefix="fleet-")
+        f.run("sprite-golden-refresh")
+        self.assertTrue((f.cfg / "fleet-template.checkpoint").exists())
+        f.run("sprite-delete", "fleet-template")
+        self.assertEqual([p.name for p in f.cfg.glob("fleet-template.*") if p.suffix != ".lock"], [])
 
 
 class Leases(unittest.TestCase):

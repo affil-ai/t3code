@@ -46,7 +46,7 @@ Required to enable:
 | `profileSpaceGiB`, `profiles`, `defaultProfile` | The runner's profiles with the disk space each checkout needs, those Sprites may lease, and the client's default  |
 | `t3Url`, `t3Login`                              | The host's own T3 server, over plain HTTP on loopback, and the file with its login. See [T3 login](#t3-login)     |
 
-Optional: `reservedNames` (templates that may never be served or request workers), `deniedRunArguments` (argument text mapped to the refusal message), `hostLabel` (how messages name the host), `maxLeasesPerEnvironment` (1), `maxLeasesTotal` (4, counting every lease on the host), `maxLeaseSeconds` (10800), `maxRequestAgeSeconds` (600), `pollSeconds` (20), `maxConcurrent` (4), `allowLink` (true), and the paths `releaseSprite`, `spritesDir`, `registryDir`, `leasesDir`, `remoteHome` and `remoteRoot`.
+Optional: `labels` (registry labels of Sprites whose label is not their name, such as `{ "member-maya": "maya" }`; see [Labels](../README.md#labels)), `reservedNames` (templates that may never be served or request workers), `deniedRunArguments` (argument text mapped to the refusal message), `hostLabel` (how messages name the host), `maxLeasesPerEnvironment` (1), `maxLeasesTotal` (4, counting every lease on the host), `maxLeaseSeconds` (10800), `maxRequestAgeSeconds` (600), `pollSeconds` (20), `maxConcurrent` (4), `allowLink` (true), and the paths `releaseSprite`, `spritesDir`, `registryDir`, `leasesDir`, `remoteHome` and `remoteRoot`.
 
 ## T3 login
 
@@ -83,7 +83,7 @@ The broker itself knows no provider. To use other Linux machines, provide the pa
 ## What the deployment provides
 
 - **Runner** (`releaseSprite`, default `~/.local/bin/release-sprite`): accepts `acquire|resize PROFILE`, `prepare SHA`, `run SHA -- COMMAND`, `gate PR SHA`, `wait` and `release`, with the lease owner in `T3CODE_THREAD_ID`. It prints one JSON object last. A lease has `name`, `host`, `profile`, `phase`, `environmentId` and `projectId`; a job has `exit`; a release has `verifiedAbsent`. It keeps each lease at `<leasesDir>/<sha256 of owner>.json`, returns the existing lease on a repeated acquire, refuses to release a busy worker, and reaps idle ones.
-- **Registry** (`registryDir`, default `~/.config/sprites`): `registry.tsv` with tab-separated name, host, T3 environment id, project id and label (equal to the name for a permanent Sprite), plus `<name>.hold` (front proxy key) and `<name>.api` (value for `SPRITES_API_CONFIG`).
+- **Registry** (`registryDir`, default `~/.config/sprites`): `registry.tsv` with tab-separated name, host, T3 environment id, project id and label (for a permanent Sprite its name, or exactly the one `labels` gives it), plus `<name>.hold` (front proxy key) and `<name>.api` (value for `SPRITES_API_CONFIG`).
 - **Remote exec** (`spritesDir/sprite-api.mjs`): `put NAME REMOTE LOCAL MODE` and `run NAME SCRIPT SECONDS`. It must honor `SPRITE_AUTO_APPROVE` as a name prefix; the broker passes `!none` so nothing is approved automatically.
 - **Front proxy** on each machine: `GET /__file?root=&path=&max=` with the hold key as a bearer token, and `GET /__pair/<hold key>` on workers. `~/.sprite-name` holds the machine's name.
 - **Keeper**: `~/ops/services/keeper.sh` runs the scripts in `~/ops/services/enabled`.

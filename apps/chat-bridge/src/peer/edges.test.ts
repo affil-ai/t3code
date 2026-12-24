@@ -12,7 +12,7 @@ import { BridgeStore, ensureSchema } from "../store.ts";
 import { createPeer, parsePeerConfig } from "./index.ts";
 import { observationFor } from "./observe.ts";
 import { startPeerServer } from "./server.ts";
-import { configOf, harness, request, TOKEN, turn } from "./testHarness.ts";
+import { CHANNEL, configOf, harness, request, TOKEN, turn } from "./testHarness.ts";
 
 it("has no peer without config, and refuses config it doesn't understand", () => {
   assert.equal(parsePeerConfig(undefined), undefined);
@@ -170,4 +170,40 @@ it("passes on only public messages and its own buttons from granted channels, wi
       view: { callback_id: "its_modal" },
     }),
   );
+});
+
+it("takes response_url out of clicks saved before it was withdrawn, refused ones too", async () => {
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  const observe = { actionIds: ["approve"] };
+  const click = (user: string) => ({
+    type: "block_actions",
+    channel: { id: CHANNEL },
+    user: { id: user },
+    response_url: "https://hooks.slack.com/actions/secret",
+    response_urls: [{ response_url: "https://hooks.slack.com/actions/secret" }],
+    actions: [{ action_id: "approve" }],
+  });
+  let refused = "";
+  {
+    await using h = await harness({ db, config: { observe: { ...observe, responseUrls: true } } });
+    h.peer.observe("interaction", click("U1"));
+    h.peer.observe("interaction", click("U2"));
+    const waiting = await h.poll();
+    expect(waiting).toHaveLength(2);
+    expect(JSON.stringify(waiting)).toContain("hooks.slack.com");
+    refused = waiting[0]!.id;
+    await request(h.socketPath, "/v1/refuse", { id: refused, code: "LATER" });
+  }
+  await using h = await harness({ db, config: { observe: { ...observe, responseUrls: false } } });
+  expect(JSON.stringify(db.prepare("SELECT body FROM peer_delivery").all())).not.toContain("hooks");
+  expect(await h.poll()).toHaveLength(1);
+  await request(h.socketPath, "/v1/release", { id: refused });
+  const told = await h.poll();
+  expect(told.map((each) => each.id)).toContain(refused);
+  expect(told).toHaveLength(2);
+  expect(JSON.stringify(told)).not.toContain("hooks");
+  for (const { body } of told)
+    expect(JSON.parse((body as { payload: string }).payload)).toMatchObject({
+      actions: [{ action_id: "approve" }],
+    });
 });

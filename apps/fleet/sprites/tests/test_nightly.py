@@ -49,6 +49,7 @@ class Nightly(unittest.TestCase):
         program(self.home / "bin/node", NODE)
         program(self.home / "bin/npm", '#!/bin/sh\necho "${TAG:-0.1.2-nightly.20260101.1234}"\n')
         program(self.home / "bin/curl", "#!/bin/sh\nexit 0\n")
+        program(self.home / "bin/sleep", "#!/bin/sh\nexit 0\n")  # Retries run without the wait.
 
     def nightly(self, *args, **env):
         real = subprocess.check_output(["bash", "-c", "command -v node"], text=True).strip()
@@ -78,6 +79,44 @@ class Nightly(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("team-b verify", calls)
         self.assertNotRegex(calls, "apply|template")
+
+    def without_template(self):
+        self.checkpoint.unlink()
+        registry = self.cfg / "registry.tsv"
+        registry.write_text("".join(x for x in registry.read_text().splitlines(True) if not x.startswith("template")))
+        return registry
+
+    def test_without_a_template_the_first_sandbox_is_the_canary(self):
+        registry = self.without_template()
+        code, calls = self.nightly("--all", STAGE="staged")
+        self.assertEqual(code, 0)
+        for name in ("team-a apply", "team-b apply"):
+            self.assertIn(name, calls)
+        self.assertNotRegex(calls, "template|checkpoint|v2-release")
+        self.assertFalse(self.checkpoint.exists())
+        # A bad build stops at the first sandbox, or at the first one that was not busy.
+        code, calls = self.nightly("--all", STAGE="staged", BAD="team-a")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("team-b", calls)
+        code, calls = self.nightly("--all", STAGE="staged", BUSY="team-a", BAD="team-b")
+        self.assertNotEqual(code, 0)
+        self.assertIn("team-b apply", calls)
+        # Once one is verified, a later failure is that sandbox's own.
+        names = registry.read_text()
+        registry.write_text(names + names.splitlines()[0].replace("team-a", "team-c") + "\n")
+        code, calls = self.nightly("--all", BAD="team-b")
+        self.assertNotEqual(code, 0)
+        self.assertIn("team-c verify", calls)
+        registry.unlink()
+        self.assertEqual(self.nightly("--all"), (0, ""))
+
+    def test_unfinished_template_stops_the_rollout(self):
+        self.without_template()
+        for file in ("api", "host", "checkpoint"):
+            started = self.cfg / f"template.{file}"
+            started.write_text("started\n")
+            self.assertEqual(self.nightly("--all"), (1, ""), file)
+            started.unlink()
 
     def test_busy_locked_and_leased(self):
         code, calls = self.nightly("team-a", STAGE="staged", ACTIVITY="busy")
