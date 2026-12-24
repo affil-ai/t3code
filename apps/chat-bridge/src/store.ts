@@ -1121,6 +1121,14 @@ export class BridgeStore {
       .map(questionFromRow);
   }
 
+  /** A run can end before all parts of a question have been delivered. */
+  unpostedQuestions(): Array<AskedRecord> {
+    return this.db
+      .prepare("SELECT * FROM question WHERE closed = 0 AND posted = 0 ORDER BY rowid")
+      .all()
+      .map(questionFromRow);
+  }
+
   /** The chat thread's questions still waiting, oldest first. */
   openQuestions(chatThreadKey: string): Array<AskedRecord> {
     return this.db

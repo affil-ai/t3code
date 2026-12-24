@@ -707,6 +707,7 @@ export class Bridge {
   private readonly background = new Map<string, string>();
   /** Questions being posted now, by request and chat thread, so two watchers post one once. */
   private readonly postingQuestions = new Set<string>();
+  private readonly questionRetries = new Set<string>();
   /** What the agent said it is doing with `chat_status`, and the activity position it said it at. */
   private readonly notes = new Map<string, { readonly text: string; readonly at: number }>();
   /** The newest activity position seen in each chat thread. */
@@ -2094,15 +2095,39 @@ export class Bridge {
   }
 
   /** Asks the open question as numbered text, with its options for platforms that offer them. */
-  private async ask(record: AskedRecord): Promise<void> {
+  private async ask(record: AskedRecord, attempt = 1): Promise<void> {
     const { chatThreadKey, asked } = record;
     const id = openQuestion(asked)?.id;
     if (id === undefined) return;
-    const eventId = `question:${asked.requestId}:${id}`;
+    // Preserve the old Slack card's receipt (including a lost acknowledgement) on upgrade.
+    const eventId = chatThreadKey.startsWith("slack:")
+      ? id === asked.questions[0]?.id
+        ? `question:${asked.requestId}`
+        : `question-part:${JSON.stringify([asked.requestId, id])}`
+      : `question:${asked.requestId}:${id}`;
     const key = `${eventId}\n${chatThreadKey}`;
     if (this.postingQuestions.has(key)) return;
     this.postingQuestions.add(key);
     try {
+      if (attempt > 1) {
+        const pending = await this.threads.pendingQuestions(record.threadId);
+        const live = this.store.question(asked.requestId, chatThreadKey);
+        const binding = this.store.binding(chatThreadKey);
+        if (
+          this.stopped ||
+          !live ||
+          live.closed ||
+          live.posted ||
+          openQuestion(live.asked)?.id !== id ||
+          binding?.threadId !== record.threadId ||
+          binding.muted
+        )
+          return;
+        if (!pending.some((each) => each.requestId === asked.requestId)) {
+          this.store.updateQuestion({ ...live, closed: true });
+          return;
+        }
+      }
       const choices = questionChoices(asked);
       const sent = await this.deliver({
         eventId,
@@ -2112,8 +2137,20 @@ export class Bridge {
         ...(choices === undefined ? {} : { choices }),
       });
       if (sent !== "sent") return;
-      this.store.updateQuestion({ ...record, posted: true });
+      const live = this.store.question(asked.requestId, chatThreadKey);
+      if (!live || live.closed || openQuestion(live.asked)?.id !== id) return;
+      this.store.updateQuestion({ ...live, posted: true });
       this.postedTo(chatThreadKey, "question");
+    } catch (error) {
+      this.log(`Asking ${eventId} in ${chatThreadKey} failed: ${String(error)}`);
+      // A held delivery returns above. Retry a refusal even if the run ended between parts.
+      if (!this.stopped && attempt < MAX_POST_ATTEMPTS && !this.questionRetries.has(key)) {
+        this.questionRetries.add(key);
+        this.schedule(RETRY_DELAY_MS * attempt, () => {
+          this.questionRetries.delete(key);
+          if (!this.stopped) void this.ask(record, attempt + 1);
+        });
+      }
     } finally {
       this.postingQuestions.delete(key);
     }
@@ -2754,6 +2791,7 @@ export class Bridge {
     // A claim the last process held unfinished is answered again. `sendOnce` then posts it only
     // if the post never began; one that did is held, since the chat may already show it.
     this.store.releaseUnfinishedClaims();
+    for (const question of this.store.unpostedQuestions()) void this.ask(question, 2);
     // Each reply waits for its own conversation's notices before it answers.
     for (const owed of this.store.owedDispatches()) void this.dispatch(owed);
     for (const reply of this.store.pendingReplies()) this.watch(reply);
@@ -3072,10 +3110,7 @@ export class Bridge {
     for (const copy of copies) {
       const updated = { ...copy, asked, closed: next.closed, posted: next.closed };
       this.store.updateQuestion(updated);
-      if (!updated.closed)
-        await this.ask(updated).catch((error: unknown) => {
-          this.log(`Asking the next question in ${copy.chatThreadKey} failed: ${String(error)}`);
-        });
+      if (!updated.closed) await this.ask(updated);
     }
     this.store.usedConversation(record.chatThreadKey);
     if (answers !== undefined) this.followAnswer(next);

@@ -1721,6 +1721,59 @@ it("posts the reply of the run an answer starts, when the question ended its run
   ]);
 });
 
+it.each([false, true])(
+  "retries a refused second question after the run ends (restart: %s)",
+  async (restart) => {
+    const second = Promise.withResolvers<void>();
+    const delivered: string[] = [];
+    let refuse = true;
+    const post = async ({ text }: Reply) => {
+      if (text === "Second?" && refuse) {
+        refuse = false;
+        throw slackRefusal("ratelimited");
+      }
+      delivered.push(text);
+      if (text === "Second?") second.resolve();
+    };
+    let h = harness(freshDatabase(), { post });
+    const { t3 } = h;
+    await h.bridge.receive(event("100.1"));
+    t3.questions.set("two", [
+      { id: "first", header: "Question", question: "First?", options: [] },
+      { id: "second", header: "Question", question: "Second?", options: [] },
+    ]);
+    t3.activity.push({
+      itemId: "ask",
+      type: "user_input_request",
+      runId: "run-1",
+      status: "waiting",
+    });
+    await t3.tick();
+    t3.finish("run-1", "completed", "");
+    await h.bridge.idle();
+    await h.bridge.receive(event("100.2", { kind: "follow_up", text: "One" }));
+    assert.isFalse(refuse);
+    assert.deepStrictEqual(delivered, ["First?"]);
+    if (restart) {
+      h.bridge.stop();
+      h = harness(h.db, { t3, post });
+      await h.bridge.resume();
+    }
+    for (const timer of h.scheduledRuns.splice(0)) timer.run();
+    await second.promise;
+    assert.deepStrictEqual(delivered, ["First?", "Second?"]);
+    t3.options.answerStartsRun = "run-7";
+    await h.bridge.receive(event("100.3", { kind: "follow_up", text: "Two" }));
+    assert.deepStrictEqual(t3.calls.find((call) => call.args.action === "respond")?.args.answers, {
+      first: "One",
+      second: "Two",
+    });
+    t3.finish("run-7", "completed", "Done.");
+    await h.bridge.idle();
+    h.bridge.stop();
+  },
+);
+
 it("starts a thread on the model a switch names, without the switch in its message", async () => {
   const { t3, bridge } = harness();
   await bridge.receive(event("100.1", { text: "!sol-high fix the build" }));
@@ -5642,7 +5695,7 @@ it("holds an uncertain question without taking an unrelated message as its answe
   await h.t3.tick();
   await h.t3.tick();
   assert.lengthOf(asked, 1);
-  assert.isTrue(h.store.heldSends().some((each) => each.eventId === "question:req-1:q1"));
+  assert.isTrue(h.store.heldSends().some((each) => each.eventId === "question:req-1"));
   const result = await h.bridge.receive(event("100.2", { kind: "follow_up", text: "Staging" }));
   assert.strictEqual(result.type, "followed_up");
   assert.isFalse(h.t3.calls.some((call) => call.args.action === "respond"));
