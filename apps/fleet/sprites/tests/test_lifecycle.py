@@ -153,6 +153,23 @@ class Deletion(unittest.TestCase):
         self.assertEqual([p.name for p in f.cfg.glob("fleet-alice.*") if p.suffix != ".lock"], [])
         self.assertEqual((f.cfg / "revoked").read_text(), "fleet-alice alice\n")
 
+    def test_name_is_reserved_until_cleanup_finishes(self):
+        f = self.f
+        (f.tmp / "approved").touch()
+        # The provider has freed the name. Try a real provisioning command while
+        # the old credentials and registry entry are still being cleaned up.
+        f.hook("credential-revoke", """
+if "$SPRITES_HERE/sprite-new" "$1" replacement >"$SPRITES_CFG/race" 2>&1; then
+  exit 1
+fi
+echo "$1 $2" >> "$SPRITES_CFG/revoked"
+""")
+        f.run("sprite-delete", "fleet-alice")
+        self.assertIn("maintenance in progress", (f.cfg / "race").read_text())
+        self.assertGone()
+        f.run("sprite-new", "fleet-alice", "replacement")
+        self.assertEqual(f.registry()["fleet-alice"][3], "replacement")
+
     def test_refusals_change_nothing(self):
         f, before = self.f, self.kept()
         # The gateway owns approval.

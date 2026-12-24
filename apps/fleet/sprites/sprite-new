@@ -21,10 +21,7 @@ trap 'log "FAILED at line $LINENO: $BASH_COMMAND"' ERR
 name="${1:?usage: sprite-new <name> \"<label>\" [--refresh]}"; label="${2:?label}"; refresh="${3:-}"
 case "$name" in *[!a-z0-9-]*|-*|*--*) die "name: lowercase letters, digits and single dashes" ;; esac
 case "$label" in *[!A-Za-z0-9._-]*|"") die "label: letters, digits, '.', '_' and '-'" ;; esac
-if ! is_lease "$name"; then
-  exec 7>"$SPRITES_CFG/$name.maintenance.lock"
-  flock -n 7 || die "$name maintenance in progress"
-fi
+lock_maintenance "$name"
 use_backend "$name" new
 t0=$(date +%s)
 path=existing

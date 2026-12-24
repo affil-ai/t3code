@@ -847,7 +847,13 @@ class TestSettings(unittest.TestCase):
         self.assertEqual(wb.config_problems(cfg), [])
         # The example people and the example broker describe the same sandbox.
         people = json.loads((HERE.parent / "people.example.json").read_text())
-        self.assertLessEqual(cfg["labels"].items(), {p["sandbox"]: p["owner"] for p in people}.items())
+        registry = "\n".join(
+            "{0}\t{0}-x1.machines.example\t{1}\tproj\t{2}".format(p["sandbox"], env, p["owner"])
+            for p, env in zip(people, (ENV_A, ENV_B), strict=True)
+        )
+        self.assertTrue(cfg["sprites"])
+        served = wb.allowed_sprites(cfg, registry, has_key=lambda name: True)
+        self.assertEqual([s.name for s in served], cfg["sprites"])
 
     def test_no_identity_is_built_in(self):
         problems = " ".join(wb.config_problems(dict(wb.DEFAULTS)))

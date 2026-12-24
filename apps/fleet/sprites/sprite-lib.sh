@@ -49,6 +49,14 @@ run_hook() { local hook="$1"; shift; "$FLEET_HOOKS_DIR/$hook" "$@"; }
 
 is_lease() { [[ "$1" == v2-release-* ]]; }
 
+# Prevent a replacement from taking the same name while earlier credentials are being
+# revoked. Temporary workers already hold their lease lock for the whole operation.
+lock_maintenance() {
+  is_lease "$1" && return 0
+  exec 7>"$SPRITES_CFG/$1.maintenance.lock"
+  flock -n 7 || die "$1 maintenance in progress"
+}
+
 # Runs a short command in the Sprite and prints its output without the shell's noise.
 on() {
   local name="$1" out rc=0; shift

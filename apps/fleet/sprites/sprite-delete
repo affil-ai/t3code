@@ -12,6 +12,7 @@ set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/sprite-lib.sh"
 name="${1:?usage: sprite-delete <name>}"
 [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid Sprite name"
+lock_maintenance "$name"
 use_backend "$name"
 
 current="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
