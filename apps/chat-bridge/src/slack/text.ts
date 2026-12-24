@@ -2,7 +2,7 @@
  * Readable text from a raw Slack message. Apps often put the real body in
  * Block Kit or legacy attachments and leave only a summary in `text`, and a
  * link's label can hide its URL. This adds those parts to the text the Chat
- * SDK gives, the way Office does.
+ * SDK gives.
  */
 import { SlackFormatConverter } from "@chat-adapter/slack";
 

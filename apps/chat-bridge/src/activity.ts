@@ -1,7 +1,7 @@
 /**
  * What a T3 run is doing now, as one short line in the present tense, such as
  * "Running `pnpm test`" or "Searching the web for slack streams". Slack shows
- * it in the thread's status, the way Devin and Office do. Nothing here
+ * it in the thread's status, while work is in progress. Nothing here
  * touches Slack or T3.
  */
 import { redactSlackSecrets } from "./slack/host.ts";

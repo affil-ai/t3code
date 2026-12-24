@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Updates the operator's own agent rules and tools on a Sprite, through the rules hook. It leaves T3
+# and credentials alone. Without the hook there is nothing to update.
+#   sprite-rules <name>
+set -euo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/sprite-lib.sh"
+name="${1:?usage: sprite-rules <name>}"
+[[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid Sprite name"
+use_backend "$name"
+has_hook rules || { log "no rules hook; nothing to update"; exit 0; }
+kind=permanent; ! is_lease "$name" || kind=lease
+run_hook rules "$name" "$kind"

@@ -1,3 +1,5 @@
+import { SWITCH_MODEL_CALLBACK } from "./modelShortcut.ts";
+
 /** A Slack app manifest for the bridge, in Socket Mode, so it needs no public URL. */
 export function slackAppManifest(appName: string): string {
   return JSON.stringify(
@@ -13,6 +15,15 @@ export function slackAppManifest(appName: string): string {
         },
         // Slack's agent experience: session status, the stop button, titles and streamed task rows.
         agent_view: { suggested_prompts: [] },
+        // In a message's menu: picks the model for that thread.
+        shortcuts: [
+          {
+            name: "Switch model",
+            type: "message",
+            callback_id: SWITCH_MODEL_CALLBACK,
+            description: "Choose the model for this thread",
+          },
+        ],
       },
       oauth_config: {
         scopes: {
@@ -26,12 +37,14 @@ export function slackAppManifest(appName: string): string {
             // Read the files people attach, and upload the files the agent sends.
             "files:read",
             "files:write",
-            // React to messages through chat_react.
+            // Receive people's reactions and let the agent react through chat_react.
+            "reactions:read",
             "reactions:write",
             // Agent session status, titles and streaming.
             "assistant:write",
             "users:read",
-            "metadata.message:read",
+            // The Switch model shortcut.
+            "commands",
           ],
         },
       },
@@ -44,10 +57,12 @@ export function slackAppManifest(appName: string): string {
             "message.channels",
             "message.groups",
             "message.im",
+            "reaction_added",
+            "reaction_removed",
           ],
         },
         org_deploy_enabled: false,
-        // The answer buttons under agents' questions.
+        // The Switch model message shortcut and the link to T3.
         interactivity: { is_enabled: true },
         socket_mode_enabled: true,
         token_rotation_enabled: false,

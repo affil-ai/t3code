@@ -2,6 +2,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "vite-plus/test";
 
+import { checkLegacyPeer } from "./legacyPeer.ts";
 import { BridgeStore, ensureSchema } from "./store.ts";
 
 const freshStore = () => {
@@ -21,23 +22,23 @@ it("migrates old single bindings into unsynced groups and keeps replies and ques
       thread_id TEXT NOT NULL UNIQUE, chat_key TEXT NOT NULL UNIQUE,
       created_by_user_id TEXT NOT NULL, created_at INTEGER NOT NULL
     );
-    INSERT INTO binding VALUES ('office:chat', 'chat', 'p', 't', 'key', 'member', 42);
+    INSERT INTO binding VALUES ('peer:chat', 'chat', 'p', 't', 'key', 'member', 42);
     CREATE TABLE owed_reply (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
       chat_thread_key TEXT NOT NULL, posted_at INTEGER);
-    INSERT INTO owed_reply VALUES ('r', 't', 'office:chat', NULL);
+    INSERT INTO owed_reply VALUES ('r', 't', 'peer:chat', NULL);
     CREATE TABLE question (request_id TEXT PRIMARY KEY, chat_thread_key TEXT NOT NULL,
       thread_id TEXT NOT NULL, asked TEXT NOT NULL, message_id TEXT NOT NULL DEFAULT '',
       closed INTEGER NOT NULL DEFAULT 0);
-    INSERT INTO question VALUES ('q', 'office:chat', 't',
+    INSERT INTO question VALUES ('q', 'peer:chat', 't',
       '{"requestId":"q","questions":[],"answers":{},"submitted":[]}', '', 0);
   `);
   ensureSchema(db);
   ensureSchema(db);
   const store = new BridgeStore(db);
-  const original = store.binding("office:chat")!;
+  const original = store.binding("peer:chat")!;
   assert.equal(original.chatKey, "key");
   assert.isFalse(store.synced("t"));
-  assert.deepEqual(store.recipients("office:chat"), ["office:chat"]);
+  assert.deepEqual(store.recipients("peer:chat"), ["peer:chat"]);
   store.insertBinding({
     ...original,
     chatThreadKey: "slack:C:1",
@@ -46,22 +47,22 @@ it("migrates old single bindings into unsynced groups and keeps replies and ques
   });
   assert.lengthOf(store.bindingsForThread("t"), 2);
   store.setSync("t", true);
-  assert.deepEqual(store.recipients("office:chat"), ["office:chat", "slack:C:1"]);
+  assert.deepEqual(store.recipients("peer:chat"), ["peer:chat", "slack:C:1"]);
   store.usedConversation("slack:C:1");
   assert.equal(store.bindingByThreadId("t")?.chatThreadKey, "slack:C:1");
-  const office = { runId: "r", threadId: "t", chatThreadKey: "office:chat" };
-  const slack = { ...office, chatThreadKey: "slack:C:1" };
+  const peer = { runId: "r", threadId: "t", chatThreadKey: "peer:chat" };
+  const slack = { ...peer, chatThreadKey: "slack:C:1" };
   store.oweReply(slack);
-  assert.isTrue(store.claimReply(office));
+  assert.isTrue(store.claimReply(peer));
   assert.deepEqual(store.pendingReplies(), [slack]);
-  assert.isFalse(store.claimReply(office));
+  assert.isFalse(store.claimReply(peer));
   assert.isTrue(store.claimReply(slack));
   store.releaseReply("r", "slack:C:1");
   assert.deepEqual(store.pendingReplies(), [slack]);
-  const question = store.question("q", "office:chat")!;
+  const question = store.question("q", "peer:chat")!;
   assert.isTrue(store.addQuestion({ ...question, chatThreadKey: "slack:C:1" }));
   store.updateQuestion({ ...question, closed: true });
-  assert.lengthOf(store.openQuestions("office:chat"), 0);
+  assert.lengthOf(store.openQuestions("peer:chat"), 0);
   assert.lengthOf(store.openQuestions("slack:C:1"), 1);
 });
 
@@ -168,4 +169,99 @@ it("finds a bound Slack DM thread by its ts", () => {
   // The same ts in two people's DMs names neither: the check after the post decides.
   bind("slack:D0DM000002:100.1");
   assert.isUndefined(store.slackDmThread("100.1"));
+});
+
+it("renames a built-in service's saved jobs and reviews to the peer's, once, keeping T3's retry key", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  ensureSchema(db);
+  const old = "office-command:job-1";
+  const event = { eventId: old, chatThreadKey: "slack:C:1", preparedBy: "office", text: "" };
+  db.exec("DELETE FROM bridge_meta WHERE key = 'peer_names_v1'");
+  const before = new BridgeStore(db, () => 42);
+  before.enqueue({ eventId: old, chatThreadKey: "slack:C:1", event: JSON.stringify(event) });
+  before.retryLater(old, 3, 99, "T3 is unavailable");
+  before.setMeta(`launch_chat_key:${old}`, "key");
+  before.setMeta(`launch_target:${old}`, '{"projectId":"p"}');
+  before.setMeta("office_review:run-1", '{"commandId":"job-0","chatThreadKey":"slack:C:1"}');
+  before.markHandled("office-command:job-0");
+  before.markDelivered("office-command:job-0", "t");
+  ensureSchema(db);
+  ensureSchema(db);
+  const store = new BridgeStore(db);
+  const entry = store.inboxHead("slack:C:1")!;
+  assert.deepInclude(entry, { eventId: "peer-command:job-1", attempts: 3, retryAt: 99 });
+  assert.deepStrictEqual(JSON.parse(entry.event), {
+    ...event,
+    eventId: "peer-command:job-1",
+    preparedBy: "peer",
+  });
+  assert.equal(store.meta("request_id:peer-command:job-1"), `chat-bridge:${old}`);
+  assert.equal(store.meta("launch_chat_key:peer-command:job-1"), "key");
+  assert.equal(store.meta("launch_target:peer-command:job-1"), '{"projectId":"p"}');
+  assert.equal(store.meta("peer_review:run-1"), store.meta("office_review:run-1"));
+  assert.isTrue(store.isHandled("peer-command:job-0"));
+  assert.isTrue(store.isHandled("office-command:job-0"));
+  assert.equal(store.deliveredTo("peer-command:job-0", "slack:C:1"), "t");
+});
+
+it("continues a private conversation's seed alone and the rest of its chat together", () => {
+  const store = freshStore();
+  for (const key of ["slack:D1:1", "slack:C1:1", "peer:chat"])
+    store.insertSeed({
+      chatThreadKey: key,
+      channelId: key.split(":")[1]!,
+      chatId: "chat",
+      oldThreadId: "old",
+      sync: true,
+    });
+  const seed = store.seed("slack:C1:1")!;
+  store.consumeSeed(seed, {
+    chatThreadKey: "slack:C1:1",
+    channelId: "C1",
+    projectId: "p",
+    threadId: "t",
+    chatKey: "key",
+    createdByUserId: "u",
+  });
+  assert.sameMembers(store.recipients("slack:C1:1"), ["slack:C1:1", "peer:chat"]);
+  assert.isUndefined(store.binding("slack:D1:1"));
+  assert.isDefined(store.seed("slack:D1:1"));
+});
+
+it("records a send until its end is known, and forgets only confirmed ones", () => {
+  let now = 1;
+  const db = new NodeSqlite.DatabaseSync(":memory:");
+  ensureSchema(db);
+  const store = new BridgeStore(db, () => now);
+  assert.strictEqual(store.database, db);
+  assert.isUndefined(store.beginSend("a", "slack:C:1"));
+  assert.equal(store.beginSend("a", "slack:C:1"), "sending");
+  assert.isUndefined(store.beginSend("a", "peer:1"), "each destination has its own");
+  store.endSend("a", "slack:C:1", "held");
+  store.endSend("a", "peer:1", "sent");
+  now = 100;
+  store.pruneSends(50);
+  assert.deepStrictEqual(store.heldSends(), [{ eventId: "a", chatThreadKey: "slack:C:1", at: 1 }]);
+  assert.isUndefined(store.beginSend("a", "peer:1"));
+  store.forgetSend("a", "peer:1");
+  assert.isUndefined(store.beginSend("a", "peer:1"));
+});
+
+it("requires the original peer for a pending legacy inbox or link before migration", () => {
+  using db = new NodeSqlite.DatabaseSync(":memory:");
+  checkLegacyPeer(db);
+  ensureSchema(db);
+  const store = new BridgeStore(db);
+  store.enqueue({ eventId: "one", chatThreadKey: "slack:C:1", event: "{}" });
+  checkLegacyPeer(db);
+  store.enqueue({ eventId: "pending", chatThreadKey: "office:demo", event: "{}" });
+  store.retryLater("pending", 2, 3000, "held");
+  for (const name of [undefined, "other"])
+    assert.throws(() => checkLegacyPeer(db, name), /peer.name.*office/);
+  checkLegacyPeer(db, "office");
+  assert.equal(store.inboxHead("office:demo")?.attempts, 2);
+  store.finish("pending");
+  checkLegacyPeer(db);
+  store.setMeta("binding_links:office:demo", "{}");
+  assert.throws(() => checkLegacyPeer(db), /peer.name/);
 });

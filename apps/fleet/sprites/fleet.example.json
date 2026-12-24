@@ -1,0 +1,20 @@
+{
+  "template": "fleet-template",
+  "autoApprovePrefix": "",
+  "cpus": 8,
+  "ramGiB": 16,
+  "t3Url": "http://127.0.0.1:3773",
+  "driver": "",
+  "hostSuffix": ".sprites.app",
+  "requiredHooks": [],
+  "gateOnly": [],
+  "publicDevUrls": false,
+  "project": {
+    "repo": "https://git.example.com/team/app.git",
+    "branch": "main",
+    "dir": "work/app",
+    "title": "App",
+    "install": "npm ci",
+    "dev": "exec npm run dev -- --port \"$PORT\""
+  }
+}

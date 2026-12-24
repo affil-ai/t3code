@@ -1,0 +1,622 @@
+#!/usr/bin/python3 -I
+"""Temporary release and test workers. Each T3 thread controls its own lease."""
+
+import argparse
+import fcntl
+import functools
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CFG = Path.home() / ".config/sprites"
+LEASES = CFG / "release-leases"
+NAME = re.compile(r"v2-release-[0-9a-f]{16}")
+
+
+# CPU ceiling, RAM ceiling, local memory headroom, checkout space (GiB).
+PROFILES = {
+    "check": (4, 8, 8, 8),
+    "qa": (6, 12, 12, 10),
+    "gate": (16, 32, 24, 12),
+    "release": (2, 4, 4, 4),
+}
+IDLE = 15 * 60
+
+
+def check(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+@functools.cache
+def fleet():
+    """The checked settings from fleet.json. status does not need them."""
+    result = subprocess.run(
+        ["node", HERE / "sprite-api.mjs", "config", "json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    check(result.returncode == 0, result.stderr.strip() or "Fleet settings unavailable")
+    return json.loads(result.stdout)
+
+
+def hook(name):
+    path = Path(fleet()["hooksDir"]) / name
+    return path if path.exists() else None
+
+
+def pressure(cpus, load, memory, disk, profile):
+    wanted, _, ram, space = PROFILES[profile]
+    reasons = []
+    if cpus - load < min(wanted, max(cpus / 2, 1)):
+        reasons.append("cpu")
+    if memory < ram:
+        reasons.append("memory")
+    if disk < space:
+        reasons.append("disk")
+    return {
+        "profile": profile,
+        "cpus": cpus,
+        "load1": load,
+        "availableGiB": round(memory, 1),
+        "freeHomeGiB": round(disk, 1),
+        "pressure": reasons,
+        "recommended": "sprite" if reasons else "local",
+    }
+
+
+def headroom(stats, space_gib):
+    def percent(total, free, available, growth=0):
+        if not (0 <= available <= free <= total and total > 0):
+            return None
+        used = total - free
+        capacity = used + available
+        return (100 * (used + growth) + capacity - 1) // capacity if capacity else None
+
+    disk = percent(stats.f_blocks, stats.f_bfree, stats.f_bavail)
+    inodes = percent(stats.f_files, stats.f_ffree, stats.f_favail)
+    size = stats.f_frsize or stats.f_bsize
+    blocks = (space_gib * 2**30 + size - 1) // size
+    projected = percent(stats.f_blocks, stats.f_bfree, stats.f_bavail, blocks)
+    high = max(disk or 0, inodes or 0)
+    if None in (disk, inodes, projected) or high >= 80:
+        level = "block"
+    elif high >= 75 or projected >= 80:
+        level = "offload"
+    else:
+        level = "reclaim" if high >= 70 else "ok"
+    return dict(diskUsedPercent=disk, inodeUsedPercent=inodes, projectedDiskPercent=projected,
+                diskPlacement=level)
+
+
+def capacity(profile):
+    mem = Path("/proc/meminfo").read_text()
+    available = int(re.search(r"MemAvailable:\s+(\d+)", mem)[1]) / 2**20
+    stats = os.statvfs(Path.home())
+    result = pressure(
+        len(os.sched_getaffinity(0)),
+        os.getloadavg()[0],
+        available,
+        stats.f_bavail * stats.f_frsize / 2**30,
+        profile,
+    )
+    result.update(headroom(stats, PROFILES[profile][3]))
+    if result["diskPlacement"] in ("offload", "block"):
+        if "disk" not in result["pressure"]:
+            result["pressure"].append("disk")
+        result["recommended"] = "sprite"
+    return result
+
+
+def invoke(*args, extra=None, timeout=180):
+    env = dict(
+        os.environ,
+        SPRITES_API_CONFIG=str(CFG / "api-v2.json"),
+        SPRITE_GOLDEN=fleet()["template"],
+        SPRITE_AUTO_APPROVE="v2-release-",
+    )
+    env.update(extra or {})
+    try:
+        child = subprocess.Popen(
+            args,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+            raise
+    except subprocess.TimeoutExpired:
+        sys.exit(f"{Path(args[0]).name} timed out. Check lease status.")
+    result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+    if result.returncode:
+        # Never forward provider responses, URLs, credential diagnostics or job output.
+        failed = re.findall(r"^FAIL ([a-zA-Z0-9 .-]+):", result.stdout, re.MULTILINE)
+        stage = Path(args[0]).name
+        if stage == "node":
+            stage = Path(args[1]).name + " " + args[2]
+        markers = re.findall(r"FAILED at line (\d+)", result.stderr)
+        if markers:
+            stage += " at line " + markers[-1]
+        raise SystemExit(
+            f"{stage} failed ({result.returncode}). "
+            f"Checks: {', '.join(failed) or 'see lease status'}. "
+            "Retain this thread for cleanup."
+        )
+    return result.stdout.strip()
+
+
+def api(*args, **options):
+    return invoke("node", HERE / "sprite-api.mjs", *args, **options)
+
+
+def can(verb):
+    """Whether the platform's driver has this optional verb."""
+    env = dict(os.environ, SPRITES_API_CONFIG=str(CFG / "api-v2.json"))
+    code = subprocess.run(
+        ["node", HERE / "sprite-api.mjs", "can", verb], env=env, capture_output=True, timeout=60
+    ).returncode
+    check(code in (0, 1), "Sandbox driver unavailable")
+    return code == 0
+
+
+def save(path, data):
+    data["idleCheckAt"] = int(time.time()) + IDLE
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def record(name):
+    registry = CFG / "registry.tsv"
+    rows = (
+        [
+            line.split("\t")
+            for line in registry.read_text().splitlines()
+            if line.startswith(name + "\t")
+        ]
+        if registry.exists()
+        else []
+    )
+    check(len(rows) <= 1, "Ambiguous registry entry")
+    if rows:
+        _, host, env, project, label = rows[0]
+        check(label == name and host and env and project, "Registration mismatch")
+        return {"environmentId": env, "projectId": project, "host": host}
+    return {}
+
+
+def verify_identity(lease):
+    name = lease["name"]
+    check(NAME.fullmatch(name), "Invalid release worker")
+    remote = json.loads(api("get", name))
+    if remote is not None:
+        check(
+            remote.get("name") == name
+            and (remote.get("forked") or lease.get("installed"))
+            and remote.get("id")
+            and remote["id"] == lease.get("id", remote["id"]),
+            "Sprite identity changed",
+        )
+    row = record(name)
+    backend = CFG / (name + ".api")
+    if backend.exists():
+        check(
+            backend.read_text().strip() == str(CFG / "api-v2.json"),
+            "Wrong worker backend",
+        )
+    hostfile = CFG / (name + ".host")
+    if hostfile.exists():
+        saved = hostfile.read_text().strip()
+        check(
+            saved.startswith((name + "-", name + "."))
+            and saved.endswith(fleet()["hostSuffix"])
+            and saved == lease.get("host", saved),
+            "Unrecognized worker host",
+        )
+        if remote:
+            check(
+                remote.get("url", "").rstrip("/") == "https://" + saved, "Host changed"
+            )
+    if row:
+        check(all(lease.get(k, v) == v for k, v in row.items()), "Wrong linked Sprite")
+        check((CFG / (name + ".host")).read_text().strip() == row["host"], "Wrong host")
+        if remote:
+            check(
+                remote.get("url", "").rstrip("/") == "https://" + row["host"],
+                "URL changed",
+            )
+    return remote, row
+
+
+def linked(host):
+    links = json.loads(
+        invoke(
+            os.environ.get("T3_BIN") or fleet()["t3Bin"],
+            "environment",
+            "list",
+            "--base-dir",
+            os.environ.get("T3_BASE") or fleet()["t3Base"],
+            "--json",
+        )
+    )
+    ids = [
+        e["environmentId"]
+        for e in links
+        if any(u.rstrip("/") == "https://" + host for u in e.get("urls", []))
+    ]
+    check(len(ids) <= 1, "Multiple links to worker")
+    return ids[0] if ids else ""
+
+
+def idle(row, automatic=False):
+    since = [str(int(time.time()) - IDLE)] if automatic else []
+    return (
+        invoke(
+            "node",
+            HERE / "sprite-project.ts",
+            row["environmentId"],
+            "--idle",
+            *since,
+            timeout=60,
+        )
+        == "idle"
+    )
+
+
+def acquire(path, lease, profile, resize=False):
+    cpus, ram, *_ = PROFILES[profile]
+    if not lease:
+        check(not resize, "Acquire a worker first")
+        template = fleet()["template"]
+        check((CFG / "api-v2.json").stat().st_size, "Missing api-v2.json")
+        # Without forks every lease is a full install, so it takes as long as a new sandbox.
+        forks = can("fork")
+        snapshot = CFG / (template + ".checkpoint")
+        check(not forks or snapshot.stat().st_size, "Missing template checkpoint")
+        name = "v2-release-" + secrets.token_hex(8)
+        check(
+            not record(name)
+            and not list(CFG.glob(name + ".*"))
+            and api("get", name) == "null",
+            "Worker name in use",
+        )
+        lease.update(
+            name=name,
+            phase="starting",
+            profile=profile,
+            created=int(time.time()),
+            owner=path.stem,
+            **({} if forks else {"installed": True}),
+        )
+        save(path, lease)
+        size = {"SPRITE_CPUS": str(cpus), "SPRITE_RAM_GB": str(ram)}
+        if forks:
+            api("fork", template, snapshot.read_text().strip(), name)
+        else:
+            api("create", name, name, extra=size)
+    name = lease["name"]
+    remote, row = verify_identity(lease)
+    check(remote, "Worker unavailable. Run release-sprite release.")
+    if lease["phase"] == "ready":
+        check(row and linked(row["host"]) == row["environmentId"], "Missing link")
+        if profile == lease["profile"]:
+            save(path, lease)
+            return lease
+        check(resize, "Use resize PROFILE to change capacity")
+        check(
+            not lease.get("job") and idle(row),
+            "Worker busy. Finish jobs before resize.",
+        )
+        lease.update(phase="resizing", profile=profile)
+    check(
+        lease["phase"] in ("starting", "resizing") and lease["profile"] == profile,
+        "Finish or release current lease first",
+    )
+    lease.update(id=remote["id"], cpus=cpus, ramGiB=ram)
+    save(path, lease)
+    print(f"Preparing {name} ({cpus} CPUs, {ram} GB)", file=sys.stderr, flush=True)
+    invoke(
+        HERE / "sprite-new",
+        name,
+        name,
+        extra={
+            "SPRITE_EXPECT_ID": lease["id"],
+            "SPRITE_CPUS": str(cpus),
+            "SPRITE_RAM_GB": str(ram),
+            **({"SPRITE_LEASE_INSTALL": "1"} if lease.get("installed") else {}),
+        },
+        timeout=5400 if lease.get("installed") else 600,
+    )
+    remote, row = verify_identity(lease)
+    check(remote and row and remote["label"] == name, "Missing worker identity")
+    check(remote["cpus"] == cpus and remote["ramGiB"] == ram, "Unexpected worker size")
+    check(not remote["publicDev"], "Public dev URLs forbidden")
+    lease.update(row, phase="ready")
+    save(path, lease)
+    return lease
+
+
+def release(path, lease, automatic=False):
+    if not lease:
+        return {"phase": "absent", "verifiedAbsent": True}
+    name = lease["name"]
+    remote, row = verify_identity(lease)
+    host = (
+        lease.get("host")
+        or row.get("host")
+        or ((remote or {}).get("url") or "").removeprefix("https://").rstrip("/")
+    )
+    env = linked(host) if host else ""
+    check(
+        not env or env == lease.get("environmentId", row.get("environmentId", env)),
+        "Unexpected linked environment",
+    )
+    if remote:
+        check(
+            remote["id"] == lease.get("id")
+            or lease["phase"] == "starting"
+            and not row
+            and not env,
+            "Missing worker identity",
+        )
+        if lease["phase"] == "ready":
+            check(remote["label"] == name, "Lease label changed")
+    if remote and lease["phase"] == "ready":
+        check(row and env, "Missing link. Check worker before removal")
+        if lease.get("job"):
+            if not automatic:
+                sys.exit("Run release-sprite wait before release")
+            job(path, lease, once=True)
+            return
+        if not idle(row, automatic):
+            if automatic:
+                save(path, lease)
+                return
+            sys.exit("Active T3 delegate. Let it finish first.")
+    if remote:
+        lease["id"] = remote["id"]
+    lease["phase"] = "removing"
+    save(path, lease)
+    invoke(
+        HERE / "sprite-delete",
+        name,
+        extra={"SPRITE_EXPECT_ENV": env, "SPRITE_EXPECT_ID": lease.get("id", "")},
+        timeout=300,
+    )
+    if absent := hook("credential-absent"):
+        invoke(absent, name)
+    check(
+        api("get", name) == "null"
+        and not record(name)
+        and not list(CFG.glob(name + ".*"))
+        and (not host or not linked(host)),
+        "Cleanup incomplete. Retry release.",
+    )
+    path.unlink()
+    return {"name": name, "phase": "absent", "verifiedAbsent": True}
+
+
+def job(path, lease, sha=None, cmd=None, once=False):
+    check(lease.get("phase") == "ready", "Run release-sprite acquire first")
+    remote, row = verify_identity(lease)
+    check(
+        remote and row and remote["label"] == lease["name"],
+        "Worker disappeared or changed",
+    )
+    if sha:
+        check(
+            re.fullmatch("[0-9a-f]{40}", sha) and cmd,
+            "Expected FULL_SHA -- COMMAND ...",
+        )
+        check("job" not in lease, "Run release-sprite wait for the existing job")
+        check(fleet()["project"]["repo"], "Jobs need project.repo in fleet.json")
+        check(idle(row), "Active T3 worker. Finish it first.")
+        lease.update(job=secrets.token_hex(8), sha=sha)
+        save(path, lease)
+        api(
+            "script",
+            lease["name"],
+            HERE / "release-job.sh",
+            "start",
+            lease["name"],
+            lease["job"],
+            sha,
+            *cmd,
+        )
+    check("job" in lease, "No current job. Check status for the last result.")
+    while True:
+        status = api(
+            "script",
+            lease["name"],
+            HERE / "release-job.sh",
+            "read",
+            lease["name"],
+            lease["job"],
+        )
+        if status == "running":
+            if once:
+                return None
+            time.sleep(8)
+            continue
+        check(
+            re.fullmatch(r"[a-z]+ [0-9]{1,3}( [0-9]{1,8}){4}", status),
+            "Unexpected worker response",
+        )
+        stage, code, total, install, elapsed, peak = status.split()
+        result = {
+            "sha": lease.pop("sha"),
+            "job": lease.pop("job"),
+            "stage": stage,
+            "exit": int(code),
+            "totalSeconds": int(total),
+            "installSeconds": int(install),
+            "commandSeconds": int(elapsed),
+            "peakWorkerMiB": int(peak),
+        }
+        result["checkout"] = fleet()["guestHome"] + "/release-jobs/" + result["job"] + "/src"
+        lease["lastResult"] = result
+        save(path, lease)
+        return result
+
+
+def load(path):
+    if not path.exists():
+        return {}
+    lease = json.loads(path.read_text())
+    check(
+        lease["owner"] == path.stem and NAME.fullmatch(lease["name"]),
+        "Lease owner mismatch",
+    )
+    return lease
+
+
+def sweep():
+    (LEASES / "heartbeat").touch()
+    for path in LEASES.glob("*.json"):
+        try:
+            with path.with_suffix(".lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                lease = load(path)
+                if lease and (
+                    lease["phase"] != "ready" or lease["idleCheckAt"] <= time.time()
+                ):
+                    result = release(path, lease, automatic=True)
+                    if result:
+                        print(json.dumps(result), flush=True)
+        except (
+            SystemExit,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            subprocess.SubprocessError,
+        ) as e:
+            print("Cleanup pending", path.stem[:10], type(e).__name__, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action in ("status", "acquire", "resize"):
+        actions.add_parser(action).add_argument(
+            "profile", choices=PROFILES, nargs="?", default="check"
+        )
+    for action in ("release", "wait", "reap"):
+        actions.add_parser(action)
+    gate = actions.add_parser(
+        "gate", help="Run only missing required gates and re-read the exact PR head"
+    )
+    gate.add_argument("pr")
+    gate.add_argument("sha")
+    prepare = actions.add_parser(
+        "prepare", help="Prepare an exact checkout for interactive QA"
+    )
+    prepare.add_argument("sha")
+    run = actions.add_parser(
+        "run", help="Run a scoped test at a pushed commit"
+    )
+    run.add_argument("sha")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    # Avoid orphaning a local provisioning subprocess on terminal disconnect.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signo, frame: sys.exit(128 + signo))
+    os.umask(0o077)
+    LEASES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.action == "reap":
+        sweep()
+        return 0
+    thread = os.environ.get("T3CODE_THREAD_ID")
+    check(thread, "Run from a T3 thread")
+    path = LEASES / (hashlib.sha256(thread.encode()).hexdigest() + ".json")
+    with path.with_suffix(".lock").open("a") as lock:
+        if args.action != "status":
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit("Operation in progress in this thread")
+        lease = load(path)
+        if args.action == "status":
+            cpu_limit, ram_limit, *_ = PROFILES[args.profile]
+            result = {
+                **capacity(args.profile),
+                "spriteCPUs": cpu_limit,
+                "spriteGiB": ram_limit,
+                "lease": lease or None,
+            }
+        elif args.action in ("acquire", "resize"):
+            tick = LEASES / "heartbeat"
+            check(
+                tick.exists() and time.time() - tick.stat().st_mtime < 360,
+                "Cleanup service unavailable",
+            )
+            result = acquire(path, lease, args.profile, args.action == "resize")
+        elif args.action == "release":
+            result = release(path, lease)
+        elif args.action == "gate":
+            check(re.fullmatch("[1-9][0-9]*", args.pr), "Use a positive PR number")
+            check(
+                lease.get("profile") in ("check", "qa", "gate"),
+                "Resize to gate before running verification",
+            )
+            script = hook("gate.sh")
+            check(script, "This fleet has no gate.sh hook")
+            result = job(
+                path,
+                lease,
+                args.sha,
+                [
+                    "bash",
+                    "-c",
+                    (HERE / "release-gate.sh").read_text(),
+                    "gate",
+                    args.pr,
+                    args.sha,
+                    script.read_text(),
+                ],
+            )
+        elif args.action == "prepare":
+            result = job(path, lease, args.sha, ["true"])
+        elif args.action == "run":
+            check(
+                not any(text in word for text in fleet()["gateOnly"] for word in args.command),
+                "Use gate PR SHA for verification",
+            )
+            result = job(path, lease, args.sha, args.command)
+        else:
+            result = job(path, lease)
+        print(json.dumps(result))
+        return result.get("exit", 0)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, TypeError, KeyError, ValueError) as e:
+        sys.exit(
+            f"Worker state unavailable ({type(e).__name__}). Check release-sprite status before retrying."
+        )

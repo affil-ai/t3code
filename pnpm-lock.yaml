@@ -430,19 +430,19 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 1.29.0
         version: 1.29.0(supports-color@8.1.1)(zod@4.6.5)
+      '@slack/socket-mode':
+        specifier: 2.0.7
+        version: 2.0.7(bufferutil@4.1.0)(debug@4.4.3(supports-color@8.1.1))(supports-color@8.1.1)(utf-8-validate@6.0.6)
       chat:
         specifier: 4.43.0
         version: 4.43.0(supports-color@8.1.1)(zod@4.6.5)
-      convex:
-        specifier: 1.49.0
-        version: 1.49.0(@clerk/react@6.18.0(react-dom@19.3.0(react@19.3.0))(react@19.3.0))(bufferutil@4.1.0)(react@19.3.0)(utf-8-validate@6.0.6)
     devDependencies:
       '@types/node':
         specifier: 24.12.4
         version: 24.12.4
       typescript:
-        specifier: 'catalog:'
-        version: '@tsc-rs/typescript@0.8.0'
+        specifier: 6.0.3
+        version: 6.0.3
       vite-plus:
         specifier: 1.4.0
         version: 1.4.0(@astrojs/compiler-rs@0.5.1)(@tsc-rs/typescript@0.8.0)(@types/node@24.12.4)(@vitest/browser-playwright@5.0.5)(@vitest/ui@5.0.5)(@volar/typescript@2.4.28(@tsc-rs/typescript@0.8.0))(bufferutil@4.1.0)(esbuild@0.28.2)(jiti@2.7.0)(jsdom@30.1.0(@noble/hashes@1.8.0))(playwright@1.60.0)(terser@5.48.0)(unrun@0.2.39)(utf-8-validate@6.0.6)(yaml@2.9.0)

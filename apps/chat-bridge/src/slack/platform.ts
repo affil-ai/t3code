@@ -1,3 +1,4 @@
+import { NotSentError } from "../delivery.ts";
 /** Slack as a `ChatPlatform`: what the core needs, on top of the Socket Mode host. */
 import {
   type Access,
@@ -8,17 +9,8 @@ import {
   postRules,
   type ThreadRoute,
 } from "../platform.ts";
-import type { InboundEvent } from "../bridge.ts";
-import type { SlackChatHost, SlackTransport } from "./host.ts";
+import type { SlackChatHost } from "./host.ts";
 import { SLACK_REPLY_STYLE } from "./replyStyle.ts";
-
-/**
- * Who `allowEveryone` admits on a transport. Behind Office's relay, Office already accepted
- * the event, so any person counts, guests and Slack Connect included; Socket Mode keeps
- * full members only.
- */
-export const slackEligibility = (transport: SlackTransport): "workspace" | "person" =>
-  transport.kind === "office-relay" ? "person" : "workspace";
 
 /**
  * How the agent acknowledges a request in Slack: the status line, and an eyes reaction
@@ -27,19 +19,15 @@ export const slackEligibility = (transport: SlackTransport): "workspace" | "pers
 export const SLACK_ACKNOWLEDGE =
   "React rarely. Use chat_react (eyes) at most once per request, on the message that asks you for work you won't answer within about a minute. Don't react when you'll answer in this run, or to follow-ups, answers to your questions, thanks, asides or messages not addressed to you. When you take on work, set chat_status to the step you're on, and again at each new step.";
 
-/** John Ta's Slack user id. He asked that agents not react to his messages. */
-export const JOHN_TA_SLACK_ID = "U0791S1K34N";
-
-/** Added to the first turn of a chat John Ta starts. */
+/** Added to the first turn of a chat started by someone in `noReactionUserIds`. */
 export const NO_REACT_TO_STARTER =
-  "This chat was started by John Ta: don't react to his messages (no chat_react, eyes included).";
+  "The person who started this chat asked not to get reactions: don't react to their messages (no chat_react, eyes included).";
 
-/** Tells the agent how its answer reaches Slack, once per thread. `start` is the message that started it. */
-export function slackFirstTurnNote(chatKey: string, start?: Pick<InboundEvent, "author">): string {
+/** Tells the agent how its answer reaches Slack, once per thread. */
+export function slackFirstTurnNote(chatKey: string): string {
   return [
     postRules("Slack thread"),
     SLACK_ACKNOWLEDGE,
-    ...(start?.author.userId === JOHN_TA_SLACK_ID ? [NO_REACT_TO_STARTER] : []),
     DELIVER_FIRST,
     SLACK_REPLY_STYLE,
     "To mention someone there, write <@USERID>, such as <@U0123ABCD>.",
@@ -83,17 +71,18 @@ export function slackPlatform(options: {
   /** Where a mention in an unlisted channel the bot is a member of starts; see `slack.memberChannels`. */
   readonly memberRoute?: ThreadRoute | (() => ThreadRoute | undefined) | undefined;
   /**
-   * Who `allowEveryone` admits. `workspace` (Socket Mode): full members only. `person`
-   * (Office relay): Office already accepted the event, so any person who can reach the
-   * Office app, guests and Slack Connect users included; bots stay out.
+   * Who `allowEveryone` admits. `workspace` (the default): full members only. `person`: anyone
+   * who can reach the app, guests and Slack Connect users included; bots stay out.
    */
   readonly eligibility?: "workspace" | "person";
-  /** Told of each post once Slack confirmed it, such as Office's reply receipts. */
-  readonly onPosted?: ((message: OutboundMessage) => void) | undefined;
+  /** Slack member ids of people who don't want reactions; the agent is told when they start a chat. */
+  readonly noReactionUserIds?: ReadonlyArray<string> | undefined;
+  /** Told of each post once Slack confirmed it. */
+  readonly onPosted?: ((message: OutboundMessage, messageTs?: string) => void) | undefined;
 }): ChatPlatform {
   const connected = () => {
     const host = options.host();
-    if (host === undefined) throw new Error("Slack is not connected yet.");
+    if (host === undefined) throw new NotSentError("Slack is not connected yet.");
     return host;
   };
   return {
@@ -122,21 +111,22 @@ export function slackPlatform(options: {
       return live(options.directRoute);
     },
     person: (userId, name) => `${name} (<@${userId}>)`,
-    firstTurnNote: slackFirstTurnNote,
+    firstTurnNote: (chatKey, start) =>
+      options.noReactionUserIds?.includes(start.author.userId)
+        ? `${slackFirstTurnNote(chatKey)} ${NO_REACT_TO_STARTER}`
+        : slackFirstTurnNote(chatKey),
     refusal: (userId) =>
       `Sorry, you can't use this bot yet. Ask whoever runs it to add your Slack member ID (${userId}) to its allowed users.`,
     post: async (message) => {
-      const { confirmed } = await connected().post(message);
+      const { confirmed, messageTs } = await connected().post(message);
       if (!confirmed) return;
       try {
-        options.onPosted?.(message);
+        options.onPosted?.(message, messageTs);
       } catch {
         // The post is in Slack: what follows it never fails it, so it is never sent again.
       }
     },
     react: (reaction) => connected().react(reaction),
-    postBlocks: (message) => connected().postBlocks(message),
-    updateBlocks: (message) => connected().updateBlocks(message),
     // Before Slack connects there is no status to set.
     setState: async (chatThreadKey, state, text) =>
       options.host()?.setState(chatThreadKey, state, text),
@@ -147,7 +137,6 @@ export function slackPlatform(options: {
     ...(options.adoptOwnThreads
       ? { tookPart: (chatThreadKey, messageId) => connected().tookPart(chatThreadKey, messageId) }
       : {}),
-    feedbackTarget: (event) => connected().feedbackTarget(event),
     bound: (chatThreadKey) => connected().follow(chatThreadKey),
     threadStarted: async (chatThreadKey, threadId, remote, authorId) => {
       const environment = remote ?? options.localEnvironmentId;
@@ -162,11 +151,11 @@ export function slackPlatform(options: {
       const url = `https://app.t3.codes/threads/${hostedSegment(environment)}/${hostedSegment(threadId)}`;
       await host.postBlocks({
         chatThreadKey,
-        text: "Office agent started. Open in T3 Code",
+        text: "Agent started. Open in T3 Code",
         blocks: [
           {
             type: "section",
-            text: { type: "mrkdwn", text: "*Office agent started*" },
+            text: { type: "mrkdwn", text: "*Agent started*" },
           },
           {
             type: "actions",

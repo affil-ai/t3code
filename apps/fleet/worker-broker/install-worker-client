@@ -1,0 +1,66 @@
+#!/usr/bin/python3 -I
+"""On the broker host: copy the worker client and its settings to one registered permanent Sprite.
+
+  install-worker-client NAME
+
+The Sprite needs a complete registry row, a hold key and an API config, but does not have to be in
+"sprites" yet. Nothing is created or deleted, and approvals stay with a person.
+"""
+
+import json
+import os
+import sys
+import tempfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+
+
+def load_broker():
+    spec = spec_from_loader("worker_broker", SourceFileLoader("worker_broker", str(HERE / "worker-broker")))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main():
+    wb = load_broker()
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+        print(__doc__, file=sys.stderr)
+        return 64
+    name = sys.argv[1]
+    os.umask(0o077)
+    try:
+        cfg = wb.load_config()
+    except wb.ConfigError as e:
+        sys.exit(f"{wb.CONFIG}: {e}")
+    problems = wb.config_problems(cfg)
+    if problems:
+        sys.exit(f"{wb.CONFIG}: " + "; ".join(problems))
+    if not wb.permanent_name(cfg, name):
+        print("only permanent Sprites get the client", file=sys.stderr)
+        return 64
+    if not wb.live_sprites({**cfg, "sprites": [name]}):
+        sys.exit(f"{name} is not completely registered")
+    live = wb.Live(cfg)
+    home, root = cfg["remoteHome"], cfg["remoteRoot"]
+    # Settings first: a client without them refuses every request.
+    fd, local = tempfile.mkstemp(dir=live.tmp)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(wb.client_config(cfg), f)
+        live.api(name, "put", name, f"{home}/.config/worker-broker/client.json", local, "600")
+    finally:
+        os.unlink(local)
+    live.api(name, "put", name, f"{home}/.local/bin/worker", str(HERE / "worker"), "700")
+    out = live.api(name, "run", name, f"mkdir -p {root}/inbox && chmod 700 {root} {root}/inbox && "
+                   f"{home}/.local/bin/worker status >/dev/null 2>&1; echo \"worker installed: $?\"", "60")
+    print(out.strip())
+    return 0 if out.strip().endswith("worker installed: 0") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
