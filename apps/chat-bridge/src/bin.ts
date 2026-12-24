@@ -422,8 +422,6 @@ async function start(): Promise<void> {
           // A replayed stop carries Slack's time, so a replayed one can't stop a later run.
           onStop: (chatThreadKey, userId) =>
             core.stopRequested(chatThreadKey, userId, currentSlackEnvelope()?.eventTimeMs),
-          onAnswer: (chatThreadKey, userId, value) =>
-            core.questionClicked(chatThreadKey, userId, value),
           onReaction: (reaction) => core.reacted(reaction),
           log,
         })

@@ -13,7 +13,6 @@ import {
   type InboundReaction,
   routeFor,
   threadTitle,
-  type BlockMessage,
   type Reply,
   launchTargetKey,
   READ_ONLY_FOLDER_NOTE,
@@ -423,9 +422,7 @@ function harness(
     members?: ReadonlyArray<string>;
     /** The platform lists each finished step and shows the plan, as Linear does. */
     steps?: boolean;
-    /** The platform has no buttons, as Linear and iMessage don't. */
-    noButtons?: boolean;
-    /** Posting a question with buttons fails this many times before it succeeds. */
+    /** Fail a question before the chat accepts it. */
     questionPostFailures?: number;
     sleep?: (ms: number) => Promise<void>;
     /** The same T3 as another harness's, such as across a restart. */
@@ -443,7 +440,6 @@ function harness(
     readOnlyBases?: Record<string, string>;
   } = {},
 ) {
-  const blockPosts: Array<BlockMessage & { messageId?: string }> = [];
   const renamed: Array<string> = [];
   let renameFailures = options.renameFailures ?? 0;
   let questionPostFailures = options.questionPostFailures ?? 0;
@@ -479,8 +475,13 @@ function harness(
         // An answer is recorded as before; anything else names its kind.
         post:
           options.post ??
-          (async ({ kind, eventId: _eventId, ...reply }) =>
-            void posted.push(kind === undefined || kind === "answer" ? reply : { ...reply, kind })),
+          (async ({ kind, eventId: _eventId, ...reply }) => {
+            if (kind === "question" && questionPostFailures > 0) {
+              questionPostFailures -= 1;
+              throw slackRefusal("not_in_channel");
+            }
+            posted.push(kind === undefined || kind === "answer" ? reply : { ...reply, kind });
+          }),
         setState: async (chatThreadKey, state, text) =>
           void statuses.push(`${chatThreadKey} ${state}${text ? ` ${text}` : ""}`),
         ...(options.steps === true
@@ -494,19 +495,6 @@ function harness(
                 void plans.push(plan.map((step) => `${step.status} ${step.text}`).join(", ")),
             }
           : {}),
-        ...(options.noButtons === true
-          ? {}
-          : {
-              postBlocks: async (message) => {
-                if (questionPostFailures > 0) {
-                  questionPostFailures -= 1;
-                  throw slackRefusal("not_in_channel");
-                }
-                blockPosts.push(message);
-                return `900.${blockPosts.length}`;
-              },
-              updateBlocks: async (message) => void blockPosts.push(message),
-            }),
         rename: async (chatThreadKey, title) => {
           if (renameFailures > 0) {
             renameFailures -= 1;
@@ -548,7 +536,6 @@ function harness(
     statuses,
     steps,
     plans,
-    blockPosts,
     renamed,
     scheduled,
     scheduledRuns,
@@ -1517,7 +1504,7 @@ it("shows the run's to-do list where the platform has a plan, once per change", 
 });
 
 it("asks without buttons as numbered text that carries the options to pick from", async () => {
-  const { t3, bridge, posted } = harness(undefined, { noButtons: true });
+  const { t3, bridge, posted } = harness();
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
     {
@@ -1579,8 +1566,8 @@ it("sends no status once the run has ended, so nothing lands after the answer", 
   ]);
 });
 
-it("asks the agent's question with buttons and hands a click back to T3", async () => {
-  const { t3, bridge, blockPosts, statuses } = harness();
+it("asks once and accepts an option number only from an allowed user", async () => {
+  const { t3, bridge, posted, statuses } = harness();
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
     {
@@ -1601,20 +1588,18 @@ it("asks the agent's question with buttons and hands a click back to T3", async 
   });
   await t3.tick();
   await t3.tick();
-  assert.lengthOf(blockPosts, 1, "asked once, however many checks see it");
+  assert.lengthOf(posted, 1, "asked once, however many checks see it");
   assert.include(statuses, "slack:C1:100.1 suspended Thinking…");
-  const actions = blockPosts[0]!.blocks.find((block) => block.type === "actions") as {
-    elements: Array<{ value: string; text: { text: string } }>;
-  };
-  assert.deepStrictEqual(
-    actions.elements.map((button) => button.text.text),
-    ["Staging", "Production"],
+  assert.include(posted[0]!.text, "2. Production");
+  await bridge.receive(
+    event("100.2", {
+      kind: "follow_up",
+      text: "2",
+      author: { userId: "U9", userName: "other", fullName: "Other" },
+    }),
   );
-
-  // Someone not allowed can't answer.
-  await bridge.questionClicked("slack:C1:100.1", "U9", actions.elements[1]!.value);
   assert.isUndefined(t3.calls.find((call) => call.args.action === "respond"));
-  await bridge.questionClicked("slack:C1:100.1", "U1", actions.elements[1]!.value);
+  await bridge.receive(event("100.3", { kind: "follow_up", text: "2" }));
   const respond = t3.calls.find((call) => call.args.action === "respond");
   assert.deepStrictEqual(respond?.args, {
     action: "respond",
@@ -1622,17 +1607,53 @@ it("asks the agent's question with buttons and hands a click back to T3", async 
     requestId: "req-1",
     answers: { q1: "prod" },
   });
-  // The question shows its answer, without buttons.
-  const shownAnswer = blockPosts.at(-1)!;
-  assert.strictEqual(shownAnswer.messageId, "900.1");
-  assert.isUndefined(shownAnswer.blocks.find((block) => block.type === "actions"));
   t3.activity[0]!.status = "completed";
   t3.finish("run-1", "completed", "Deployed.");
   await bridge.idle();
 });
 
+it("posts one part at a time and returns a typed multi-select and a free answer together", async () => {
+  const { bridge, t3, posted } = harness();
+  await bridge.receive(event("100.1"));
+  t3.questions.set("two", [
+    {
+      id: "steps",
+      header: "Question",
+      question: "Which checks?",
+      options: [
+        { label: "Lint", description: "" },
+        { label: "Tests", description: "" },
+      ],
+      multiSelect: true,
+      allowCustomAnswer: false,
+    },
+    { id: "note", header: "Question", question: "Anything else?", options: [] },
+  ]);
+  t3.activity.push({
+    itemId: "ask",
+    type: "user_input_request",
+    runId: "run-1",
+    status: "waiting",
+  });
+  await t3.tick();
+  assert.lengthOf(posted, 1);
+  assert.notInclude(posted[0]!.text, "Anything else?");
+  await bridge.receive(event("100.2", { kind: "follow_up", text: "2,1" }));
+  await t3.tick();
+  assert.lengthOf(posted, 2);
+  assert.equal(posted[1]!.text, "Anything else?");
+  assert.isUndefined(t3.calls.find((call) => call.args.action === "respond"));
+  await bridge.receive(event("100.3", { kind: "follow_up", text: "Include the report" }));
+  assert.deepStrictEqual(t3.calls.find((call) => call.args.action === "respond")?.args.answers, {
+    steps: ["Tests", "Lint"],
+    note: "Include the report",
+  });
+  t3.finish("run-1", "completed", "Done.");
+  await bridge.idle();
+});
+
 it("asks through the per-action question tools of an older T3 server", async () => {
-  const { t3, bridge, blockPosts } = harness();
+  const { t3, bridge, posted } = harness();
   t3.options.splitPendingTools = true;
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
@@ -1650,11 +1671,8 @@ it("asks through the per-action question tools of an older T3 server", async () 
     status: "waiting",
   });
   await t3.tick();
-  assert.lengthOf(blockPosts, 1);
-  const actions = blockPosts[0]!.blocks.find((block) => block.type === "actions") as {
-    elements: Array<{ value: string }>;
-  };
-  await bridge.questionClicked("slack:C1:100.1", "U1", actions.elements[0]!.value);
+  assert.lengthOf(posted, 1);
+  await bridge.receive(event("100.2", { kind: "follow_up", text: "red" }));
   const respond = t3.calls.find((call) => call.tool === "t3_pending_request_respond");
   assert.deepStrictEqual(respond?.args, {
     threadId: THREAD,
@@ -1672,7 +1690,7 @@ it("asks through the per-action question tools of an older T3 server", async () 
 });
 
 it("posts the reply of the run an answer starts, when the question ended its run", async () => {
-  const { t3, bridge, blockPosts, posted } = harness();
+  const { t3, bridge, posted } = harness();
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
     {
@@ -1689,20 +1707,18 @@ it("posts the reply of the run an answer starts, when the question ended its run
     status: "waiting",
   });
   await t3.tick();
-  assert.lengthOf(blockPosts, 1);
+  assert.lengthOf(posted, 1);
   // The run ends with an empty message while its question waits.
   t3.finish("run-1", "completed", "");
   await bridge.idle();
-  assert.deepStrictEqual(posted, []);
-
+  assert.lengthOf(posted, 1);
   t3.options.answerStartsRun = "run-7";
-  const actions = blockPosts[0]!.blocks.find((block) => block.type === "actions") as {
-    elements: Array<{ value: string }>;
-  };
-  await bridge.questionClicked("slack:C1:100.1", "U1", actions.elements[0]!.value);
+  await bridge.receive(event("100.2", { kind: "follow_up", text: "Yes" }));
   t3.finish("run-7", "completed", "You picked Yes.");
   await bridge.idle();
-  assert.deepStrictEqual(posted, [{ chatThreadKey: "slack:C1:100.1", text: "You picked Yes." }]);
+  assert.deepStrictEqual(posted.slice(1), [
+    { chatThreadKey: "slack:C1:100.1", text: "You picked Yes." },
+  ]);
 });
 
 it("starts a thread on the model a switch names, without the switch in its message", async () => {
@@ -1833,7 +1849,7 @@ it("takes a typed reply as the answer while a question is open, not as a new mes
   });
 });
 
-it("refuses a typed answer to a question that only takes its buttons", async () => {
+it("asks for a listed option when custom replies are disabled", async () => {
   const { t3, bridge, posted } = harness();
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
@@ -1855,7 +1871,7 @@ it("refuses a typed answer to a question that only takes its buttons", async () 
   await bridge.receive(event("100.2", { kind: "follow_up", text: "maybe" }));
   assert.deepStrictEqual(posted.at(-1), {
     chatThreadKey: "slack:C1:100.1",
-    text: "Pick one of the buttons above to answer.",
+    text: "Reply with an option number or label from the question above.",
   });
   assert.isUndefined(t3.calls.find((call) => call.args.action === "respond"));
   t3.finish("run-1", "completed", "Done.");
@@ -2886,7 +2902,7 @@ it("posts neither the chat run's older final message nor another thread's run on
 
 it("counts a relayed question as posted, and arms the fallback again on its answer", async () => {
   for (const answered of [false, true]) {
-    const { t3, bridge, posted, blockPosts } = harness(undefined, SILENT);
+    const { t3, bridge, posted } = harness(undefined, SILENT);
     await bridge.receive(event("100.1"));
     t3.questions.set("req-1", [
       {
@@ -2907,19 +2923,16 @@ it("counts a relayed question as posted, and arms the fallback again on its answ
     });
     await t3.tick();
     await t3.tick();
-    assert.lengthOf(blockPosts, 1);
+    assert.lengthOf(posted, 1);
     if (answered) {
-      const actions = blockPosts[0]!.blocks.find((block) => block.type === "actions") as {
-        elements: Array<{ value: string }>;
-      };
-      await bridge.questionClicked("slack:C1:100.1", "U1", actions.elements[1]!.value);
+      await bridge.receive(event("100.2", { kind: "follow_up", text: "2" }));
     }
     t3.activity[0]!.status = "completed";
     t3.finish("run-1", "completed", "Deployed.");
     await bridge.idle();
     // Unanswered, the question was the last word; answered, the result is owed.
     assert.deepStrictEqual(
-      posted.map((reply) => reply.text),
+      posted.slice(1).map((reply) => reply.text),
       answered ? ["Deployed."] : [],
     );
   }
@@ -3214,7 +3227,7 @@ it("retries a follow-up with files after a lost reply; T3 has no retry key for i
 });
 
 it("asks a question again after posting it failed, and takes no message as its answer meanwhile", async () => {
-  const { t3, bridge, blockPosts } = harness(freshDatabase(), { questionPostFailures: 1 });
+  const { t3, bridge, posted } = harness(freshDatabase(), { questionPostFailures: 1 });
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
     {
@@ -3234,16 +3247,16 @@ it("asks a question again after posting it failed, and takes no message as its a
     status: "waiting",
   });
   await t3.tick();
-  assert.lengthOf(blockPosts, 0);
+  assert.lengthOf(posted, 0);
   // Nobody has seen the question, so a message goes to the agent instead of answering it.
   const meanwhile = await bridge.receive(event("100.2", { kind: "follow_up", text: "Staging" }));
   assert.strictEqual(meanwhile.type, "followed_up");
   assert.isUndefined(t3.calls.find((call) => call.args.action === "respond"));
 
   await t3.tick();
-  assert.lengthOf(blockPosts, 1);
+  assert.lengthOf(posted, 1);
   await t3.tick();
-  assert.lengthOf(blockPosts, 1, "asked once it reached the chat");
+  assert.lengthOf(posted, 1, "asked once it reached the chat");
   t3.activity[0]!.status = "completed";
   t3.finish("run-1", "completed", "Done.");
   await bridge.idle();
@@ -3353,8 +3366,6 @@ async function liveSlack(
       reclaim: (key) => currentSlackEnvelope()?.redispatch === true && isChatSdkDedupeKey(key),
     }),
     onError: (error) => assert.fail(String(error)),
-    onAnswer: (chatThreadKey, userId, value) =>
-      bridge.questionClicked(chatThreadKey, userId, value),
     onReaction: (reaction) => bridge.reacted(reaction),
     onStop: (chatThreadKey, userId) =>
       bridge.stopRequested(chatThreadKey, userId, currentSlackEnvelope()?.eventTimeMs),
@@ -3405,8 +3416,8 @@ it("starts a thread from a Slack mention on the socket", async () => {
   await slack.close();
 });
 
-it("resolves a question from a Slack button click", async () => {
-  const { t3, bridge, blockPosts, db } = harness();
+it("resolves a question from a typed Slack thread reply", async () => {
+  const { t3, bridge, posted, db } = harness();
   await bridge.receive(event("100.1"));
   t3.questions.set("req-1", [
     {
@@ -3426,19 +3437,17 @@ it("resolves a question from a Slack button click", async () => {
     status: "waiting",
   });
   await t3.tick();
-  const actions = blockPosts[0]!.blocks.find((block) => block.type === "actions") as {
-    elements: Array<{ action_id: string; value: string }>;
-  };
-  const button = actions.elements[1]!;
+  assert.include(posted[0]!.text, "1. Staging");
   const slack = await liveSlack(bridge, db);
-  await slack.interact({
-    type: "block_actions",
-    user: { id: "U1", username: "ada", name: "Ada" },
-    channel: { id: "C1" },
-    container: { type: "message", channel_id: "C1", message_ts: "900.1", thread_ts: "100.1" },
-    message: { ts: "900.1", thread_ts: "100.1" },
-    trigger_id: "trigger-1",
-    actions: [{ action_id: button.action_id, value: button.value }],
+  await slack.event({
+    type: "message",
+    channel: "C1",
+    channel_type: "channel",
+    user: "U1",
+    ts: "100.2",
+    thread_ts: "100.1",
+    text: "Production",
+    team: "T1",
   });
   const respond = t3.calls.find((call) => call.args.action === "respond");
   assert.deepStrictEqual(respond?.args, {
@@ -4784,6 +4793,43 @@ it("does not repeat a post that differs from the final message only by a local l
   );
 });
 
+it("keeps two people's DMs separate when the second person reacts to a request", async () => {
+  const s = await slackStartHarness();
+  try {
+    const first = "slack:DOTHER:1794300300.000100";
+    s.h.store.replaceBinding({
+      chatThreadKey: first,
+      channelId: "DOTHER",
+      projectId: PROJECT,
+      threadId: "first-thread",
+      chatKey: "first-key",
+      createdByUserId: "UOTHER",
+    });
+    const ask = { channel: "U0ADA", text: "Should I delete it?" };
+    assert.include(await s.startError({ ...ask, threadId: "first-thread" }), "already answers");
+    assert.isEmpty(s.api.calls.filter((c) => c.method === "chat.postMessage"));
+    // The new DM has its own thread, independent of the first one.
+    Object.assign(s.h.t3.thread, { parentThreadId: null, relationshipToParent: null });
+    await s.start(ask);
+    await s.react({ channel: "D0DMADA", ts: "1794300500.000100" }, "+1");
+    const { sends, launches } = s.t3Got();
+    assert.equal(launches, 0);
+    assert.deepStrictEqual(
+      sends.map(([id]) => id),
+      ["child-thread"],
+    );
+    assert.include(sends[0]![1], "<@U0ADA>");
+    assert.include(sends[0]![1], "thumbs_up");
+    assert.equal(s.h.store.binding(first)?.threadId, "first-thread");
+    assert.deepStrictEqual(s.h.store.recipients(first), [first]);
+    assert.deepStrictEqual(s.h.store.recipients("slack:D0DMADA:1794300500.000100"), [
+      "slack:D0DMADA:1794300500.000100",
+    ]);
+  } finally {
+    await s.close();
+  }
+});
+
 it("turns a Slack reaction into a turn for the thread it was made in", async () => {
   const s = await slackStartHarness({ root: "1794300400.000100" });
   try {
@@ -5242,7 +5288,6 @@ it("withholds a background result that may be a desktop turn's, across a restart
     await again.bridge.idle();
     assert.deepStrictEqual(h.peer.texts(), [WITHHELD_TEXT]);
     assert.isEmpty(again.posted);
-    assert.isEmpty(again.blockPosts);
     assert.notInclude(JSON.stringify([seen, again.statuses]), "PRIVATE");
     again.bridge.stop();
   }
@@ -5568,14 +5613,12 @@ it("succeeds for the agent when only a linked chat missed its post, so it isn't 
   assert.deepStrictEqual(textsOf(h), ["Done."]);
 });
 
-it("asks a question once when Slack may have taken it, and its button still answers", async () => {
-  const asked: Array<BlockMessage> = [];
+it("holds an uncertain question without taking an unrelated message as its answer", async () => {
+  const asked: Array<Reply> = [];
   const h = harness(freshDatabase(), {
-    slack: {
-      postBlocks: async (message) => {
-        asked.push(message);
-        throw timedOut();
-      },
+    post: async (message) => {
+      asked.push(message);
+      throw timedOut();
     },
   });
   await h.bridge.receive(event("100.1"));
@@ -5599,12 +5642,10 @@ it("asks a question once when Slack may have taken it, and its button still answ
   await h.t3.tick();
   await h.t3.tick();
   assert.lengthOf(asked, 1);
-  assert.isTrue(h.store.heldSends().some((each) => each.eventId === "question:req-1"));
-  const actions = asked[0]!.blocks.find((block) => block.type === "actions") as {
-    elements: Array<{ value: string }>;
-  };
-  await h.bridge.questionClicked(SLACK_KEY, "U1", actions.elements[0]!.value);
-  assert.isTrue(h.t3.calls.some((call) => call.args.action === "respond"));
+  assert.isTrue(h.store.heldSends().some((each) => each.eventId === "question:req-1:q1"));
+  const result = await h.bridge.receive(event("100.2", { kind: "follow_up", text: "Staging" }));
+  assert.strictEqual(result.type, "followed_up");
+  assert.isFalse(h.t3.calls.some((call) => call.args.action === "respond"));
   h.bridge.stop();
 });
 

@@ -66,6 +66,10 @@ try {
   const slack = JSON.parse(output);
   NodeAssert.strict.equal(slack.settings.socket_mode_enabled, true);
   NodeAssert.strict.equal(slack.display_information.name, "Example");
+  NodeAssert.ok(slack.oauth_config.scopes.bot.includes("reactions:read"));
+  for (const event of ["reaction_added", "reaction_removed"]) {
+    NodeAssert.ok(slack.settings.event_subscriptions.bot_events.includes(event));
+  }
   const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "bridge.db"));
   db.exec(
     "CREATE TABLE outbound_send (event_id, chat_thread_key, state, at); INSERT INTO outbound_send VALUES ('a','slack:C1:1.2','held',42), ('b','slack:C1:1.2','sent',43)",

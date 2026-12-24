@@ -10,7 +10,6 @@ import { createSlackAdapter, type SlackAdapter, SlackFormatConverter } from "@ch
 import type { Chat, Logger, Message, MessageContext, Thread } from "chat";
 
 import type {
-  BlockMessage,
   EarlierMessage,
   EventFile,
   InboundEvent,
@@ -19,6 +18,7 @@ import type {
   MissedRequest,
   SessionState,
 } from "../bridge.ts";
+import type { BlockMessage } from "../platform.ts";
 import type { Deliver, Route } from "../chatHost.ts";
 import {
   slackErrorCode,
@@ -160,10 +160,8 @@ export interface SlackChatHost {
    * organization (Slack Connect). Unknown or unreadable channels are not.
    */
   readonly isMemberChannel: (channelId: string) => Promise<boolean>;
-  /** Posts a message with blocks, such as a question with buttons; returns its `ts`. */
+  /** Posts the link to the T3 thread and returns the Slack timestamp. */
   readonly postBlocks: (message: BlockMessage) => Promise<string>;
-  /** Replaces a message posted with `postBlocks`. */
-  readonly updateBlocks: (message: BlockMessage & { readonly messageId: string }) => Promise<void>;
   /** The thread's messages before `messageId`, oldest first; none when the message starts the thread. */
   readonly history: (chatThreadKey: string, messageId: string) => Promise<Array<EarlierMessage>>;
   /** One message of the thread: who wrote it, whether that was the bot, and its text. */
@@ -1050,15 +1048,6 @@ export function createSlackHost(options: SlackChatHostOptions): {
           blocks: blocks as never,
         });
         return String(posted.ts ?? "");
-      },
-      updateBlocks: async ({ chatThreadKey, messageId, text, blocks }) => {
-        const { channel } = slack.decodeThreadId(chatThreadKey);
-        await slack.webClient.chat.update({
-          channel,
-          ts: messageId,
-          text,
-          blocks: blocks as never,
-        });
       },
       history,
       tookPart,

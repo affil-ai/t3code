@@ -170,7 +170,7 @@ export interface Reaction {
   readonly emoji: string;
 }
 
-/** A message the bridge posts with blocks, such as a question with buttons. */
+/** A message with structured content, such as a link to a thread. */
 export interface BlockMessage {
   readonly chatThreadKey: string;
   /** Shown in notifications, and where blocks can't be. */
@@ -257,13 +257,6 @@ export interface ChatPlatform {
    * agent instead of reacting, such as how else to acknowledge.
    */
   readonly reactionsUnseen?: string;
-  /**
-   * Posts a question with buttons and returns its message id. Without it,
-   * questions are posted as text and answered by replying.
-   */
-  readonly postBlocks?: (message: BlockMessage) => Promise<string>;
-  /** Replaces a message posted with `postBlocks`. */
-  readonly updateBlocks?: (message: BlockMessage & { readonly messageId: string }) => Promise<void>;
   /**
    * Shows the conversation's agent state, and what it is doing while it
    * processes. `active` after a turn carries how the turn ended.

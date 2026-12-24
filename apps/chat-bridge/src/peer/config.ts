@@ -19,7 +19,6 @@ export interface PeerConfig {
     readonly channels: ReadonlyArray<string>;
     /** Buttons that are the peer's, by `action_id`. */
     readonly signedActionIds?: ReadonlyArray<string>;
-    readonly signedDirectActionIds?: ReadonlyArray<string>;
     readonly actionIds: ReadonlyArray<string>;
     /** Shortcuts and modals that are the peer's, by `callback_id`. */
     readonly callbackIds: ReadonlyArray<string>;
@@ -89,7 +88,6 @@ export function parsePeerConfig(raw: unknown): PeerConfig | undefined {
     "channels",
     "actionIds",
     "signedActionIds",
-    "signedDirectActionIds",
     "callbackIds",
     "responseUrls",
   ]);
@@ -151,12 +149,6 @@ export function parsePeerConfig(raw: unknown): PeerConfig | undefined {
       signedActionIds: list(
         observe.signedActionIds,
         "peer.observe.signedActionIds",
-        ID,
-        "an action_id",
-      ),
-      signedDirectActionIds: list(
-        observe.signedDirectActionIds,
-        "peer.observe.signedDirectActionIds",
         ID,
         "an action_id",
       ),

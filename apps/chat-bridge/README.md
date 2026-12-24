@@ -137,8 +137,8 @@ These apply on every platform unless a section says otherwise.
   output can link local files, embed local images or carry `t3-thread://` (or
   `t3://`) links that chat readers can't open. Before the bridge posts such
   text itself (a run's final message on Linear or the optional peer,
-  the unanswered-request fallback on Slack or iMessage, and text-based relayed
-  questions on platforms without button blocks), any Markdown or Slack
+  the unanswered-request fallback on Slack or iMessage, and relayed
+  questions), any Markdown or Slack
   angle-bracket link or image pointing to a local file or a T3 thread loses
   its target and keeps its label (or the filename when unlabeled; bare
   `t3-thread://` and `t3://` URLs are removed). If nothing remains, nothing is
@@ -162,11 +162,11 @@ These apply on every platform unless a section says otherwise.
   one conversation, the bridge unbinds it, preserves its mute state and starts
   a new thread on the route the conversation has now, with the chat's earlier
   messages as context, instead of queueing into the dead thread.
-- **Questions come to the chat.** When the agent asks a question, Slack gets a
-  button per option (and Submit for multiple choice), Linear gets its own
-  chooser for single choice, and other cases get numbered text. A typed reply
-  answers too. The answer goes back through T3's `t3_pending_request` tool, so
-  the same run carries on.
+- **Questions come to the chat.** In Slack, reply with a number, an option label,
+  or your own words when allowed. For multiple choices, send the numbers together.
+  Linear still offers its native single-choice picker. Answers go to T3 through
+  `t3_pending_request`. **Open in T3 Code** is the only button the bridge adds
+  to Slack messages.
 - **Permissions can't be granted from chat.** T3's tools can't approve a
   permission request, so a run that asks for one is stopped and the thread
   says why. Use `runtimeMode: "full-access"` (or `auto`) to make this rare.
@@ -339,28 +339,28 @@ Print a manifest and create the app from it at <https://api.slack.com/apps> →
 node src/bin.ts manifest --name "T3 Code"
 ```
 
-The manifest turns on Socket Mode, interactivity (for question buttons),
+The manifest turns on Socket Mode, interactivity,
 the Switch model message shortcut, Slack's agent features (`agent_view` and agent tasks) and the Messages tab, so
 people can DM the bot. It asks for these bot scopes:
 
 `app_mentions:read`, `assistant:write`, `channels:history`, `chat:write`,
 `files:read`, `files:write`, `groups:history`, `im:history`,
-`commands`, `reactions:write`, `users:read`
+`commands`, `reactions:read`, `reactions:write`, `users:read`
 
 and subscribes to these bot events:
 
 `agent_session_stopped` (the stop button), `app_context_changed` (logged
 only), `app_mention`, `message.channels`, `message.groups`, `message.im`
 
-**Reactions, optional.** To pass people's emoji reactions to the agent, also
-add the `reactions:read` scope and subscribe to `reaction_added` and
-`reaction_removed`, then reinstall the app. A reaction an allowed person adds
+**Reactions.** The manifest also subscribes to `reaction_added` and
+`reaction_removed`. For an existing app, check both subscriptions and reinstall
+after adding `reactions:read`. A reaction an allowed person adds
 in a bound conversation reaches the agent as a message from them would: it
 starts a run when the thread is idle, joins the turn when one is running (held
 while a run is still starting, like a plain follow-up), and is sent on its own
 rather than combined with a follow-up message. The agent is told who reacted,
 with which emoji and on which message (quoting up to 400 characters of it), and
-that a thumbs-up or check mark on its question or proposed step is approval. A
+that a thumbs-up or check mark indicates agreement from that person. A
 reaction that is taken back, or one added while the conversation is muted or
 the agent is waiting on an open question, is kept as context for the next turn
 instead of being sent right away. Removing and re-adding the same reaction
@@ -1113,10 +1113,8 @@ for the submit, file staging, poll, ack, refuse and release contracts. Reuse ide
 submissions on retry and acknowledge each delivery after durable processing.
 
 With HTTP ingress only, `observe.signedActionIds` passes the original signed
-form for a single named button in a granted channel. A separate
-`observe.signedDirectActionIds` grant passes the **full original form, including
-message text**, for those specific buttons in DMs. Keep this list empty unless
-a trusted service must independently verify Slack's signature. The queued
+form for a single named button in a granted channel. This includes message text.
+The bridge never forwards signed forms from DMs. The queued
 form is encrypted using a key derived from the peer token. Expiry, revocation
 or token rotation invalidates pending forms. Ask the user to click again.
 Ordinary chat, reactions and unsigned observations provide no signed proof.
@@ -1192,7 +1190,7 @@ The standalone check starts the pruned production CLI twice with local Slack and
 | `src/thread-mail.mjs`  | Standalone stdio MCP server and CLI client for `thread_send`/`thread_receive`. |
 | `src/runFeed.ts`       | What a run is doing now, from T3's activity view.                              |
 | `src/activity.ts`      | T3 activity items as status lines; redaction.                                  |
-| `src/questions.ts`     | Agents' questions as buttons or numbered text, and their answers.              |
+| `src/questions.ts`     | Agents' questions, numbered options and typed replies.                         |
 | `src/modelCommand.ts`  | The `!model` switch aliases.                                                   |
 | `src/store.ts`         | Inbox, bindings, handled messages and owed replies (SQLite).                   |
 | `src/chatState.ts`     | The Chat SDK's state on the same SQLite file.                                  |

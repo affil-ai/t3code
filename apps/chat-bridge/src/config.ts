@@ -490,10 +490,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
   const machines = parseMachines(raw.machines);
   const peer = parsePeerConfig(raw.peer);
   const slack = parseSlack(raw.slack, pools);
-  if (
-    (peer?.observe.signedActionIds?.length || peer?.observe.signedDirectActionIds?.length) &&
-    slack.transport !== "http"
-  )
+  if (peer?.observe.signedActionIds?.length && slack.transport !== "http")
     fail("Signed peer actions require slack.transport set to http.");
   return {
     t3Url,

@@ -14,7 +14,6 @@ import {
 } from "chat";
 
 import type { InboundReaction } from "./bridge.ts";
-import { ANSWER_ACTION_ID } from "./questions.ts";
 import { currentSlackEnvelope } from "./slack/ingress.ts";
 
 /** How the SDK routed a message: a new mention, a reply in a followed thread, or a direct message. */
@@ -37,10 +36,6 @@ export interface ChatHostOptions {
   readonly onError: (error: unknown) => void;
   /** Someone pressed a platform's stop control on a thread. */
   readonly onStop?: ((chatThreadKey: string, userId: string) => Promise<unknown>) | undefined;
-  /** Someone pressed an answer button under a question; `value` is the button's. */
-  readonly onAnswer?:
-    | ((chatThreadKey: string, userId: string, value: string) => Promise<unknown>)
-    | undefined;
   /** Someone added or removed a reaction on a message, on any platform. */
   readonly onReaction?: ((reaction: InboundReaction) => Promise<unknown>) | undefined;
   readonly log: (line: string) => void;
@@ -137,14 +132,6 @@ export async function startChatHost(options: ChatHostOptions): Promise<Chat> {
     if (event.user.isMe || event.user.isBot === true) return;
     try {
       await options.onReaction?.(toInboundReaction(event));
-    } catch (error) {
-      failed(error);
-    }
-  });
-  chat.onAction(async (event) => {
-    if (!event.actionId.startsWith(ANSWER_ACTION_ID)) return;
-    try {
-      await options.onAnswer?.(event.threadId, event.user.userId, event.value ?? "");
     } catch (error) {
       failed(error);
     }

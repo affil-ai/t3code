@@ -68,7 +68,7 @@ export interface AskedRecord {
   readonly chatThreadKey: string;
   readonly threadId: string;
   readonly asked: Asked;
-  /** The chat message that shows the question; empty until it is posted. */
+  /** Legacy block message reference. Text questions use per-question send receipts. */
   readonly messageId: string;
   /** False until the question reaches the chat, so a failed post is tried again. */
   readonly posted: boolean;

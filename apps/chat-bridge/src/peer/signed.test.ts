@@ -3,7 +3,7 @@ import { parseConfig } from "../config.ts";
 import { signedActions, signedPrefix } from "./signed.ts";
 import { CHANNEL, configOf, harness, TOKEN } from "./testHarness.ts";
 
-const observe = { signedActionIds: ["release"], signedDirectActionIds: ["decide"] };
+const observe = { signedActionIds: ["review"] };
 function click(channel: string, ids: string[], container = channel) {
   const payload = JSON.stringify({
     type: "block_actions",
@@ -20,7 +20,7 @@ function click(channel: string, ids: string[], container = channel) {
   };
 }
 
-it("requires direct HTTP and distinct channel and direct-message grants for signed clicks", () => {
+it("allows signed clicks only over direct HTTP in a granted channel, never in a DM", () => {
   const peer = {
     name: "example",
     route: { projectId: "p" },
@@ -31,17 +31,17 @@ it("requires direct HTTP and distinct channel and direct-message grants for sign
   expect(() => parseConfig(raw)).toThrow(/http/);
   expect(parseConfig({ ...raw, slack: { transport: "http" } }).peer?.name).toBe("example");
   const actions = signedActions(configOf(peer.socketPath, { observe }), TOKEN, () => 1800000000000);
-  expect(actions.seal(click(CHANNEL, ["release"]))).toBeDefined();
+  expect(actions.seal(click(CHANNEL, ["review"]))).toBeDefined();
   for (const proof of [
-    click("CUNKNOWN", ["release"]),
+    click("CUNKNOWN", ["review"]),
     click(CHANNEL, ["decide"]),
-    click("D123", ["release"]),
-    click("D123", ["decide", "release"]),
+    click("D123", ["review"]),
+    click("D123", ["decide", "review"]),
     click("D123", ["decide"], CHANNEL),
   ]) {
     expect(actions.seal(proof)).toBeUndefined();
   }
-  const sealed = actions.seal(click("D123", ["decide"]))!;
+  const sealed = actions.seal(click(CHANNEL, ["review"]))!;
   expect(
     signedActions(configOf(peer.socketPath), TOKEN, () => 1800000000000).forPeer(sealed.payload),
   ).toBeUndefined();
@@ -56,7 +56,7 @@ it("requires direct HTTP and distinct channel and direct-message grants for sign
 
 it("journals one encrypted form, redelivers it exactly and discards expired clicks", async () => {
   await using h = await harness({ config: { observe } });
-  const proof = click("D123", ["decide"]);
+  const proof = click(CHANNEL, ["review"]);
   expect(h.peer.signedInteraction(proof)).toBe(true);
   expect(h.peer.signedInteraction(proof)).toBe(true);
   const rows = h.db.prepare("SELECT body FROM peer_delivery").all();

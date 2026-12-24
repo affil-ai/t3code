@@ -41,8 +41,7 @@ export function signedActions(config: PeerConfig, token: string, now: () => numb
       return false;
     const action = payload.actions[0]?.action_id;
     if (typeof action !== "string") return false;
-    if (/^D[A-Z0-9]+$/.test(channel))
-      return config.observe.signedDirectActionIds?.includes(action) === true;
+    if (channel.startsWith("D")) return false;
     return (
       config.channels.includes(channel) && config.observe.signedActionIds?.includes(action) === true
     );

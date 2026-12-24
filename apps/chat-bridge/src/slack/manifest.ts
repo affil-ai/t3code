@@ -37,7 +37,8 @@ export function slackAppManifest(appName: string): string {
             // Read the files people attach, and upload the files the agent sends.
             "files:read",
             "files:write",
-            // React to messages through chat_react.
+            // Receive people's reactions and let the agent react through chat_react.
+            "reactions:read",
             "reactions:write",
             // Agent session status, titles and streaming.
             "assistant:write",
@@ -56,10 +57,12 @@ export function slackAppManifest(appName: string): string {
             "message.channels",
             "message.groups",
             "message.im",
+            "reaction_added",
+            "reaction_removed",
           ],
         },
         org_deploy_enabled: false,
-        // The answer buttons under agents' questions.
+        // The Switch model message shortcut and the link to T3.
         interactivity: { is_enabled: true },
         socket_mode_enabled: true,
         token_rotation_enabled: false,

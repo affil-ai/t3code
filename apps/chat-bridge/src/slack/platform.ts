@@ -127,8 +127,6 @@ export function slackPlatform(options: {
       }
     },
     react: (reaction) => connected().react(reaction),
-    postBlocks: (message) => connected().postBlocks(message),
-    updateBlocks: (message) => connected().updateBlocks(message),
     // Before Slack connects there is no status to set.
     setState: async (chatThreadKey, state, text) =>
       options.host()?.setState(chatThreadKey, state, text),

@@ -11,8 +11,6 @@ import type * as NodeSqlite from "node:sqlite";
 
 import { LogLevel, SocketModeClient } from "@slack/socket-mode";
 
-import { ANSWER_ACTION_ID } from "../questions.ts";
-
 /** The installation the bot token belongs to; nothing from another one is handled. */
 export interface SlackInstallation {
   readonly teamId: string;
@@ -129,7 +127,8 @@ function isOurs(
     : payload.team_id === own.teamId;
 }
 
-/** A click that answers the bridge's own question. */
+/** Keep answers to old Slack messages out of the peer feed, even after upgrading. */
+export const ANSWER_ACTION_ID = "t3_answer";
 const isOwnAnswer = (payload: Json): boolean =>
   Array.isArray(payload.actions) &&
   payload.actions

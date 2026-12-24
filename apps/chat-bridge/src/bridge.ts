@@ -12,16 +12,12 @@ import { PEER_COMMAND_PREFIX, peerReviewKey, requestIdKey, t3RequestId } from ".
 
 import { type ActivityItem, answeredByPost, THINKING } from "./activity.ts";
 import {
-  applyClick,
   applyReply,
-  applyText,
   type Asked,
   finalAnswers,
   numberedQuestion,
   openQuestion,
   questionChoices,
-  questionBlocks,
-  questionText,
 } from "./questions.ts";
 import {
   describeModel,
@@ -293,7 +289,7 @@ export type InboundOutcome =
         | "bad_command";
     };
 
-export type { BlockMessage, ChannelRoute } from "./platform.ts";
+export type { ChannelRoute } from "./platform.ts";
 
 /** The route a new thread from this channel message takes, if any. */
 export function routeFor(
@@ -372,7 +368,7 @@ const startsOverKey = (eventId: string): string => `starts_over:${eventId}`;
 const REACTION_QUOTE = 400;
 /** Sent with every reaction, so the agent knows what one means here. */
 export const REACTION_NOTE =
-  "A reaction is this person's reply. A thumbs-up or check mark on a question you asked or a step you proposed is their approval: go ahead. If it needs no reply and no action, make your whole final message exactly NO_REPLY.";
+  "A reaction is this person's reply. A thumbs-up or check mark on your specific proposal means agreement from that person. Check who reacted and what they agreed to before acting. If it needs no reply and no action, make your whole final message exactly NO_REPLY.";
 
 const TERMINAL_TEXT: Partial<Record<RunStatus, string>> = {
   failed: "The run failed. Open the thread in T3 Code for details.",
@@ -2098,16 +2094,29 @@ export class Bridge {
   }
 
   /** Asks the open question as numbered text, with its options for platforms that offer them. */
-  private async ask(chatThreadKey: string, asked: Asked): Promise<void> {
-    const choices = questionChoices(asked);
-    await this.deliver({
-      eventId: `question:${asked.requestId}:${openQuestion(asked)?.id ?? "done"}`,
-      chatThreadKey,
-      text: this.safe(chatThreadKey, numberedQuestion(asked)),
-      kind: "question",
-      ...(choices === undefined ? {} : { choices }),
-    });
-    this.postedTo(chatThreadKey, "question");
+  private async ask(record: AskedRecord): Promise<void> {
+    const { chatThreadKey, asked } = record;
+    const id = openQuestion(asked)?.id;
+    if (id === undefined) return;
+    const eventId = `question:${asked.requestId}:${id}`;
+    const key = `${eventId}\n${chatThreadKey}`;
+    if (this.postingQuestions.has(key)) return;
+    this.postingQuestions.add(key);
+    try {
+      const choices = questionChoices(asked);
+      const sent = await this.deliver({
+        eventId,
+        chatThreadKey,
+        text: this.safe(chatThreadKey, numberedQuestion(asked)),
+        kind: "question",
+        ...(choices === undefined ? {} : { choices }),
+      });
+      if (sent !== "sent") return;
+      this.store.updateQuestion({ ...record, posted: true });
+      this.postedTo(chatThreadKey, "question");
+    } finally {
+      this.postingQuestions.delete(key);
+    }
   }
 
   /** Files as T3 imports them, downloaded on demand. */
@@ -3019,26 +3028,6 @@ export class Bridge {
     );
   }
 
-  /** Someone pressed an answer button. Only allowed users may answer. */
-  async questionClicked(chatThreadKey: string, userId: string, value: string): Promise<void> {
-    if (!(await this.isAllowed(this.platform(chatThreadKey), userId))) {
-      this.log(`Ignored an answer in ${chatThreadKey} from ${userId}, who is not allowed.`);
-      return;
-    }
-    let requestId: string;
-    try {
-      requestId = String((JSON.parse(value) as { r?: unknown }).r ?? "");
-    } catch {
-      return;
-    }
-    const record = this.store.question(requestId, chatThreadKey);
-    if (record === undefined || record.closed || record.chatThreadKey !== chatThreadKey) return;
-    const asked = applyClick(record.asked, value);
-    if (asked === record.asked) return;
-    this.armFallback(chatThreadKey, `answer:${requestId}:${value}`, true);
-    await this.saveAnswer(record, { ...asked, answeredBy: userId });
-  }
-
   /** The question a message in the conversation answers: the first still open that people have seen. */
   private asking(chatThreadKey: string): AskedRecord | undefined {
     const asking = this.store.openQuestions(chatThreadKey).find((each) => each.posted);
@@ -3051,15 +3040,9 @@ export class Bridge {
     record: AskedRecord,
     event: InboundEvent,
   ): Promise<InboundOutcome> {
-    const buttons = this.platform(event.chatThreadKey).postBlocks !== undefined;
-    const asked = (buttons ? applyText : applyReply)(record.asked, event.text);
+    const asked = applyReply(record.asked, event.text);
     if (asked === undefined) {
-      await this.notify(
-        event,
-        buttons
-          ? "Pick one of the buttons above to answer."
-          : "Reply with the number of one of the options above.",
-      );
+      await this.notify(event, "Reply with an option number or label from the question above.");
       return { type: "noted", threadId: binding.threadId };
     }
     this.armFallback(event.chatThreadKey, event.eventId, true);
@@ -3087,9 +3070,12 @@ export class Bridge {
     const next = { ...record, asked, closed: answers !== undefined };
     const copies = this.store.questionCopies(asked.requestId);
     for (const copy of copies) {
-      const updated = { ...copy, asked, closed: next.closed };
+      const updated = { ...copy, asked, closed: next.closed, posted: next.closed };
       this.store.updateQuestion(updated);
-      await this.showQuestion(updated);
+      if (!updated.closed)
+        await this.ask(updated).catch((error: unknown) => {
+          this.log(`Asking the next question in ${copy.chatThreadKey} failed: ${String(error)}`);
+        });
     }
     this.store.usedConversation(record.chatThreadKey);
     if (answers !== undefined) this.followAnswer(next);
@@ -3425,42 +3411,17 @@ export class Bridge {
     this.watching.set(key, follow);
   }
 
-  private async showQuestion(record: AskedRecord, closed?: string): Promise<void> {
-    const platform = this.platform(record.chatThreadKey);
-    if (platform.postBlocks === undefined) {
-      // Without buttons, each part of a question is asked on its own, as the last is answered.
-      if (record.closed || closed !== undefined) return;
-      await this.ask(record.chatThreadKey, record.asked).catch((error: unknown) => {
-        this.log(`Asking the next question in ${record.chatThreadKey} failed: ${String(error)}`);
-      });
-      return;
-    }
-    if (platform.updateBlocks === undefined || record.messageId === "") return;
-    await platform
-      .updateBlocks({
-        chatThreadKey: record.chatThreadKey,
-        messageId: record.messageId,
-        text: questionText(record.asked),
-        blocks: questionBlocks(record.asked, closed),
-      })
-      .catch((error: unknown) => {
-        this.log(`Updating the question in ${record.chatThreadKey} failed: ${String(error)}`);
-      });
-  }
-
   /**
    * Posts the run's new questions to the chat thread, once each, and closes
    * the ones answered elsewhere.
    */
   private async relayQuestions(reply: OwedReply): Promise<void> {
-    const platform = this.platform(reply.chatThreadKey);
     const pending = await this.threads.pendingQuestions(reply.threadId);
     const pendingIds = new Set(pending.map((each) => each.requestId));
     for (const record of this.store.openQuestions(reply.chatThreadKey)) {
       if (record.threadId !== reply.threadId || pendingIds.has(record.asked.requestId)) continue;
       const closed = { ...record, closed: true };
       this.store.updateQuestion(closed);
-      await this.showQuestion(closed, "Answered elsewhere.");
     }
     const audience = this.store.runAudience(reply.runId);
     for (const { requestId, questions } of pending) {
@@ -3477,40 +3438,8 @@ export class Bridge {
         posted: false,
         closed: false,
       });
-      const key = `${requestId}\n${reply.chatThreadKey}`;
       const record = this.store.question(requestId, reply.chatThreadKey);
-      if (record === undefined || record.posted || record.closed) continue;
-      if (this.postingQuestions.has(key)) continue;
-      this.postingQuestions.add(key);
-      try {
-        // A failed post leaves it unposted, so the next check asks again.
-        if (platform.postBlocks === undefined) {
-          await this.ask(reply.chatThreadKey, record.asked);
-          this.store.updateQuestion({ ...record, posted: true });
-          continue;
-        }
-        const postBlocks = platform.postBlocks;
-        // Built first, so an error here isn't taken for one in sending it.
-        const message = {
-          chatThreadKey: reply.chatThreadKey,
-          text: questionText(record.asked),
-          blocks: questionBlocks(record.asked),
-        };
-        let messageId = "";
-        const sent = await this.sendOnce(
-          platform,
-          { eventId: `question:${requestId}`, chatThreadKey: reply.chatThreadKey, text: "" },
-          async () => {
-            messageId = await postBlocks(message);
-          },
-        );
-        // Its buttons work if it did arrive; until someone presses one, no message answers it.
-        if (sent === "held") continue;
-        this.store.updateQuestion({ ...record, messageId, posted: true });
-        this.postedTo(reply.chatThreadKey, "question");
-      } finally {
-        this.postingQuestions.delete(key);
-      }
+      if (record && !record.closed && !record.posted) await this.ask(record);
     }
   }
 

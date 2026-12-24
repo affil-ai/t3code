@@ -12,7 +12,6 @@ import { assert, it } from "vite-plus/test";
 import type { InboundEvent } from "../bridge.ts";
 import { startChatHost } from "../chatHost.ts";
 import { createChatState } from "../chatState.ts";
-import { ANSWER_ACTION_ID } from "../questions.ts";
 import { fakeSlackApi } from "./fakeSlackApi.ts";
 import {
   fakeSlackSocket,
@@ -24,6 +23,7 @@ import {
 import { createSlackHost, type SlackChatHostOptions } from "./host.ts";
 import { SLACK_EVENTS_PATH, SLACK_INTERACTIONS_PATH } from "./http.ts";
 import {
+  ANSWER_ACTION_ID,
   currentSlackEnvelope,
   INGRESS_CONCURRENCY,
   INGRESS_MAX_ATTEMPTS,
