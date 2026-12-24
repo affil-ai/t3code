@@ -225,6 +225,14 @@ default; leave them off on a T3 server other people's chats run on.
 non-Slack-Connect channel the bot is a member of when `slack.memberChannels` is
 set, or as a DM to someone allowed to use the bot.
 
+A T3 subagent can handle a DM while its parent continues a different chat.
+Pass the subagent's `childThreadId` to `slack_start`, or have the subagent
+call it with its own thread ID. Choose one sender so the opening message goes
+out once. Replies and reactions go to the child. The two Slack conversations
+stay separate, but T3 can report the child's result to its parent. If the
+delegated task finishes before the person replies, have the child send the
+later result to the parent using the parent's T3 address.
+
 `slack_start` takes `threadId`, `channel` (a channel id `C…` or `G…`, or a
 person's member id `U…` or `W…` for a DM), `text` (up to 4,000 characters,
 Markdown), and three optional arguments:

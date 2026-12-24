@@ -4846,7 +4846,7 @@ it("does not repeat a post that differs from the final message only by a local l
   );
 });
 
-it("keeps two people's DMs separate when the second person reacts to a request", async () => {
+it("routes a delegated Slack DM to the child while the parent keeps its own DM", async () => {
   const s = await slackStartHarness();
   try {
     const first = "slack:DOTHER:1794300300.000100";
@@ -4854,26 +4854,50 @@ it("keeps two people's DMs separate when the second person reacts to a request",
       chatThreadKey: first,
       channelId: "DOTHER",
       projectId: PROJECT,
-      threadId: "first-thread",
+      threadId: "orchestrator",
       chatKey: "first-key",
       createdByUserId: "UOTHER",
     });
     const ask = { channel: "U0ADA", text: "Should I delete it?" };
-    assert.include(await s.startError({ ...ask, threadId: "first-thread" }), "already answers");
+    assert.include(await s.startError({ ...ask, threadId: "orchestrator" }), "already answers");
     assert.isEmpty(s.api.calls.filter((c) => c.method === "chat.postMessage"));
-    // The new DM has its own thread, independent of the first one.
-    Object.assign(s.h.t3.thread, { parentThreadId: null, relationshipToParent: null });
     await s.start(ask);
     await s.react({ channel: "D0DMADA", ts: "1794300500.000100" }, "+1");
+    await s.say({
+      channel: "D0DMADA",
+      ts: "1794300800.000100",
+      threadTs: "1794300500.000100",
+      text: "Keep a backup",
+    });
+    await s.say({
+      channel: "DOTHER",
+      ts: "1794300900.000100",
+      threadTs: "1794300300.000100",
+      text: "Any news?",
+    });
     const { sends, launches } = s.t3Got();
     assert.equal(launches, 0);
     assert.deepStrictEqual(
       sends.map(([id]) => id),
-      ["child-thread"],
+      ["child-thread", "child-thread", "orchestrator"],
     );
     assert.include(sends[0]![1], "<@U0ADA>");
     assert.include(sends[0]![1], "thumbs_up");
-    assert.equal(s.h.store.binding(first)?.threadId, "first-thread");
+    assert.include(sends[1]![1], "Keep a backup");
+    assert.include(sends[2]![1], "Any news?");
+    assert.isUndefined(
+      await s.h.bridge.attachRefusal({
+        threadId: "orchestrator",
+        chatThreadKey: first,
+        replace: false,
+      }),
+    );
+    assert.include(await s.startError(ask), "already answers");
+    assert.lengthOf(
+      s.api.calls.filter((c) => c.method === "chat.postMessage"),
+      1,
+    );
+    assert.equal(s.h.store.binding(first)?.threadId, "orchestrator");
     assert.deepStrictEqual(s.h.store.recipients(first), [first]);
     assert.deepStrictEqual(s.h.store.recipients("slack:D0DMADA:1794300500.000100"), [
       "slack:D0DMADA:1794300500.000100",
@@ -5472,18 +5496,30 @@ it("keeps a thread that held a private conversation from answering another, afte
   );
 });
 
-it("starts no private conversation from a thread whose work is reported to a shared one", async () => {
+it("keeps the ancestor restriction for forks and non-Slack private chats", async () => {
   const h = harness();
   await h.bridge.receive(event("100.1"));
-  Object.assign(h.t3.thread, { projectId: PROJECT, parentThreadId: THREAD });
+  Object.assign(h.t3.thread, {
+    projectId: PROJECT,
+    parentThreadId: THREAD,
+    relationshipToParent: "fork",
+  });
   const child = { threadId: "child-thread", replace: false };
   assert.include(
     await h.bridge.attachRefusal({ ...child, chatThreadKey: DM_KEY }),
     `reports to ${THREAD}`,
   );
   // Before the direct message exists it has no key, so the caller says what it will be.
-  assert.include(await h.bridge.attachRefusal({ ...child, private: true }), `reports to ${THREAD}`);
+  assert.include(
+    await h.bridge.attachRefusal({ ...child, startingSlackDm: true }),
+    `reports to ${THREAD}`,
+  );
   assert.isUndefined(await h.bridge.attachRefusal({ ...child, chatThreadKey: "slack:C1:300.1" }));
+  Object.assign(h.t3.thread, { relationshipToParent: "subagent" });
+  assert.include(
+    await h.bridge.attachRefusal({ ...child, chatThreadKey: "imessage:one" }),
+    `reports to ${THREAD}`,
+  );
   h.bridge.stop();
 });
 

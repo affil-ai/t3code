@@ -66,7 +66,21 @@ import {
   type RunStatus,
   TERMINAL_STATUSES,
   type T3Threads,
+  type ThreadShape,
 } from "./threads.ts";
+
+// A delegated Slack DM belongs to the child. T3 can report the result to the
+// parent without making the parent an owner of the child's conversation.
+function restrictAncestors(
+  shape: ThreadShape,
+  key: string | undefined,
+  startingSlackDm = false,
+): boolean {
+  if (key === undefined) return startingSlackDm && shape.relationshipToParent !== "subagent";
+  return (
+    isPrivateChat(key) && !(key.startsWith("slack:") && shape.relationshipToParent === "subagent")
+  );
+}
 
 export interface ChatAuthor {
   readonly userId: string;
@@ -3571,8 +3585,8 @@ export class Bridge {
     readonly threadId: string;
     readonly chatThreadKey?: string | undefined;
     readonly replace: boolean;
-    /** A new conversation, without a key yet, that will be a private one, such as a new DM. */
-    readonly private?: boolean | undefined;
+    /** Before Slack assigns the DM channel and timestamp there is no key. */
+    readonly startingSlackDm?: boolean | undefined;
   }): Promise<string | undefined> {
     // Reading it checks the thread exists.
     const shape = await this.threads.shape(input.threadId);
@@ -3584,15 +3598,11 @@ export class Bridge {
     if (bound !== undefined && bound.threadId !== input.threadId && !input.replace) {
       return `${input.chatThreadKey} already goes to thread ${bound.threadId}. Pass replace: true to move it to ${input.threadId}.`;
     }
-    // What someone wrote in private stays with them: not in another conversation of the same
-    // thread, and not through T3's report of a child thread's work to a parent that has one.
+    // A thread that held a private chat stays reserved for that chat.
     const owner = this.store.privateOwner(input.threadId);
     if (owner !== undefined && owner !== input.chatThreadKey)
       return `${input.threadId} holds a private conversation, so it can't answer another one. Start a separate thread.`;
-    if (
-      input.private === true ||
-      (input.chatThreadKey !== undefined && isPrivateChat(input.chatThreadKey))
-    ) {
+    if (restrictAncestors(shape, input.chatThreadKey, input.startingSlackDm)) {
       const parents = await this.ancestors(input.threadId, shape.parentThreadId);
       if (parents === undefined)
         return `The threads above ${input.threadId} couldn't be read, so a private conversation can't start from it. Start it from a thread of its own.`;
@@ -3681,8 +3691,7 @@ export class Bridge {
       );
       this.store.consumeSeed(seed, binding);
     }
-    // Work done here reaches the threads above it, so they answer no other conversation later.
-    if (isPrivateChat(input.chatThreadKey))
+    if (restrictAncestors(shape, input.chatThreadKey))
       for (const parent of (await this.ancestors(input.threadId, shape.parentThreadId)) ?? [])
         this.store.markPrivate(parent, input.chatThreadKey);
     for (const key of taken) {

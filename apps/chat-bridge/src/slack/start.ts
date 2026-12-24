@@ -69,7 +69,7 @@ async function startOn(
     refusal = await deps.core.attachRefusal({
       threadId: request.threadId,
       chatThreadKey: replyKey,
-      private: isPersonId(request.channel),
+      startingSlackDm: isPersonId(request.channel),
       replace,
     });
   } catch (error) {
