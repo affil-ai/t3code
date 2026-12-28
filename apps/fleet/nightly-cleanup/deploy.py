@@ -18,9 +18,10 @@ dry-run to the fleet. Keep the older schedule disabled.
 
 On each host, touch ~/.local/state/nightly-cleanup/paused to stop new jobs.
 On the collector, monitor current/supervisor.py check. For disk-intensive work
-run supervisor.py placement on the candidate host. Exit 0 permits it, 75 needs
-offload, 80 blocks. Treat any other failure as unavailable. Never remove the
-managed fence during cutover.
+run supervisor.py placement on the candidate host. Disk and inode pressure is
+advisory: valid readings exit 0 (75% recommends offload, 80%+ warns only with
+no disk-based job refusal). Treat any nonzero exit as unavailable. Never remove
+the managed fence during cutover.
 """
 import base64
 import fcntl

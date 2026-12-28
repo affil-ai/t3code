@@ -34,6 +34,7 @@ SERVICES = ("nightly-tick", "nightly-collect")
 KEYS = {"version", "source", "deployment", "collector", "hosts", "profiles", "registry", "transport",
         "runner", "resources", "jobs", "global", "render", "cleanup", "unsetEnv", "artifacts", "watch"}
 PERIOD = 6 * 3600
+JOB = re.compile(r"[0-9]{10}(?:-pressure(?:80)?)?")
 GRACE = 2 * 3600
 CHUNK = 4096
 MAX_BYTES = 32 * 1024 * 1024
@@ -76,7 +77,7 @@ def read(path, default=None):
 def usage(stats):
     def percent(total, free, available):
         used = total - free
-        # Same reserved-block treatment as df. Round up for admission.
+        # Same reserved-block treatment as df. Round up like df.
         capacity = used + available
         if total <= 0 or capacity <= 0 or not 0 <= available <= free <= total:
             return None
@@ -85,10 +86,10 @@ def usage(stats):
     disk = percent(stats.f_blocks, stats.f_bfree, stats.f_bavail)
     inodes = percent(stats.f_files, stats.f_ffree, stats.f_favail)
     high = max(disk or 0, inodes or 0)
-    block = high >= 80 or None in (disk, inodes)
+    warning = high >= 80 or None in (disk, inodes)
     return dict(diskPercent=disk, inodePercent=inodes, reclaim=high >= 70,
-                placement="block" if block else "offload" if high >= 75 else "local",
-                alert=block)
+                placement="warning" if warning else "offload" if high >= 75 else "local",
+                alert=warning)
 
 
 def configure(data):
@@ -354,9 +355,18 @@ def tick(cfg, lock):
     start = slot(time.time())
     if start < cfg["first"] or (ROOT / "paused").exists():
         return
-    job = str(start)
-    if (jobs(cfg) / job).exists():
+    # Claims and collector cursors advance in this order, even after a restart.
+    high = max(pressure["diskPercent"] or 0, pressure["inodePercent"] or 0) >= 80
+    rising = pressure["reclaim"] and not previous.get("pressure", {}).get("reclaim")
+    urgent = str(start) + "-pressure80"
+    early = rising and not high and not (jobs(cfg) / urgent).exists()
+    for job, due in ((str(start), True), (str(start) + "-pressure", early), (urgent, high)):
         status_file = jobs(cfg) / job / "status.json"
+        if not status_file.parent.exists():
+            if due:
+                machine(cfg, job, lock)
+                return
+            continue
         status = read(status_file, {})
         if status.get("status") in (None, "running"):
             if status.get("exit") == 0:
@@ -366,19 +376,13 @@ def tick(cfg, lock):
             # has exited, including any child which inherited the lock.
             write(status_file, dict(status, status="interrupted", finished=int(time.time())))
             return
-        if (status["status"] != "complete" or not pressure["reclaim"]
-                or previous.get("pressure", {}).get("reclaim")):
+        if status["status"] != "complete":
             return
-        # One extra pass on a rising edge. It never replaces scheduled evidence.
-        job += "-pressure"
-        if (jobs(cfg) / job).exists():
-            return
-    machine(cfg, job, lock)
 
 
 def serve(cfg, cursor, offset=None):
     # Only read host-chosen files. Never accept paths or commands from the collector.
-    require(re.fullmatch(r"[0-9]{10}(-pressure)?", cursor), "invalid job")
+    require(JOB.fullmatch(cursor), "invalid job")
     local = jobs(cfg)
     if offset is not None:
         require(offset.isdecimal(), "invalid offset")
@@ -401,7 +405,9 @@ def serve(cfg, cursor, offset=None):
         return {"pulse": pulse, "ready": [], "current": "scheduled",
                 "exit": None, "started": None, "pressureJob": None}
     current = read(local / scheduled / "status.json", {})
-    extra = read(local / (scheduled + "-pressure") / "status.json", {})
+    extra = read(local / (scheduled + "-pressure80") / "status.json", {})
+    if not extra:
+        extra = read(local / (scheduled + "-pressure") / "status.json", {})
     return {"pulse": pulse, "ready": ready, "current": current.get("status", "missing"),
             "exit": current.get("exit"), "started": current.get("started"),
             "pressureJob": extra.get("status")}
@@ -417,7 +423,7 @@ def remote(label, env_id, *args):
 
 def download(request, receipt, label, cfg):
     job, size = receipt["job"], receipt["size"]
-    require(re.fullmatch(r"[0-9]{10}(-pressure)?", job) and 0 < size <= MAX_BYTES,
+    require(JOB.fullmatch(job) and 0 < size <= MAX_BYTES,
             "bad receipt")
     data = bytearray()
     for offset in range(0, size, CHUNK):
@@ -439,11 +445,11 @@ def pull(label, cfg):
         return serve(cfg, *args) if label == COLLECTOR else remote(label, env_id, *args)
 
     cursor_file = series(cfg) / f"cursor-{label}.json"
-    cursor = max(read(cursor_file, ""), str(cfg["first"] - PERIOD) + "-pressure")
+    cursor = max(read(cursor_file, ""), str(cfg["first"] - PERIOD) + "-pressure80")
     snapshot = request(cursor)
     pulse = snapshot["pulse"]
     require(isinstance(pulse["at"], int) and isinstance(pulse["pressure"], dict)
-            and pulse["pressure"].get("placement") in ("local", "offload", "block"),
+            and pulse["pressure"].get("placement") in ("local", "offload", "warning", "block"),
             "malformed heartbeat")
     require(pulse["label"] == label and pulse["identity"] == env_id
             and pulse["sha"] == cfg["sha"] and pulse["mode"] == cfg["mode"]
@@ -457,8 +463,8 @@ def pull(label, cfg):
         start = int(job.split("-")[0])
         require(cfg["first"] <= start <= slot(time.time()) and start == slot(start), "wrong slot")
         directory = series(cfg) / stamp(start)
-        if job.endswith("-pressure"):
-            directory /= "pressure"
+        if "-" in job:
+            directory /= job.split("-", 1)[1]
         target = directory / f"machine-{label}.json"
         if target.exists():
             require(target.read_bytes() == raw, "conflicting report")
@@ -543,10 +549,11 @@ def collect(cfg):
                 hosts[label] = {"status": "collection-failed", "error": type(exc).__name__}
     now = int(time.time())
     alerts = watchdog_health(now)
+    warnings = []
     for label, host in hosts.items():
         if host.get("paused"):
             alerts.append(f"{label}: paused")
-        if (host.get("pressureJob") == "failed"
+        if (host.get("pressureJob") in ("failed", "interrupted")
                 or (host.get("pressureJob") == "running" and not host.get("running"))):
             alerts.append(f"{label}: pressure job failed or interrupted")
         if host["status"] in ("collection-failed", "failed", "interrupted"):
@@ -554,7 +561,7 @@ def collect(cfg):
         elif not -300 <= now - host.get("at", 0) <= 600:
             alerts.append(f"{label}: stale heartbeat")
         if host.get("pressure", {}).get("alert"):
-            alerts.append(f"{label}: block disk-intensive placement")
+            warnings.append(f"{label}: check disk and inode usage")
     pending = []
     for start in range(cfg["first"], slot(now) + 1, PERIOD):
         directory = series(cfg) / stamp(start)
@@ -570,7 +577,7 @@ def collect(cfg):
             pending.append((directory, True))
         elif missing and now - start >= GRACE and not summary:
             pending.append((directory, False))
-    health = dict(**cfg, at=now, hosts=hosts, alerts=alerts,
+    health = dict(**cfg, at=now, hosts=hosts, alerts=alerts, warnings=warnings,
                   latest=str(series(cfg) / stamp(slot(now))))
     write(ARTIFACTS / "health.json", health)
     if alerts:
@@ -589,7 +596,7 @@ def main(action, *args):
     if action == "placement":
         pressure = usage(os.statvfs(HOME))
         print(json.dumps(pressure))
-        return {"local": 0, "offload": 75, "block": 80}[pressure["placement"]]
+        return 0
     if action in ("preflight", "install"):
         staged(action)
         return 0

@@ -57,17 +57,18 @@ finish() {
   exec sleep infinity
 }
 trap finish EXIT
-# One job at a time on each worker. Check space for the largest profile
-# again before paying for the install or running an arbitrary build.
-admit() {
-  stage=capacity
-  local used avail pct inodes
-  read -r used avail pct inodes < <(df -B1 --output=used,avail,pcent,ipcent "$HOME" | tail -1) || exit 75
-  [[ $used =~ ^[0-9]+$ && $avail =~ ^[0-9]+$ && $pct =~ ^[0-9]+%$ && $inodes =~ ^[0-9]+%$ ]] || exit 75
-  (( ${pct%?} < 75 && ${inodes%?} < 75 && (used + 12 * 1024**3) * 100 <= 79 * (used + avail) )) || exit 75
+# Check headroom for the largest profile without refusing work based on an estimate.
+warn_capacity() {
+  local sample used avail pct inodes
+  if ! sample=$(timeout 5 df -B1 --output=used,avail,pcent,ipcent "$HOME" | tail -1) ||
+     ! read -r used avail pct inodes <<< "$sample" ||
+     ! [[ $used =~ ^[0-9]+$ && $avail =~ ^[0-9]+$ && $pct =~ ^[0-9]+%$ && $inodes =~ ^[0-9]+%$ ]]; then
+    echo "warning: disk or inode usage unavailable before $stage" >&2
+  elif (( ${pct%?} >= 75 || ${inodes%?} >= 75 || (used + 12 * 1024**3) * 100 > 79 * (used + avail) )); then
+    echo "warning: disk pressure before $stage (disk $pct, inodes $inodes, $avail bytes available, 12 GiB projected growth)" >&2
+  fi
 }
-admit
-stage=fetch
+warn_capacity
 sha=$1
 shift
 fleet="$HOME/.config/sprite-fleet"
@@ -79,8 +80,8 @@ timeout 120 git fetch -q origin "$sha"
 stage=checkout
 git worktree add -q --detach "$dir/src" "$sha"
 cd "$dir/src"
-admit
 stage=dependencies
+warn_capacity
 before=$SECONDS
 [[ -z "$FLEET_PROJECT_INSTALL" ]] || timeout -k 15 600 bash -c "$FLEET_PROJECT_INSTALL"
 install=$((SECONDS-before))
@@ -94,8 +95,8 @@ stage=verify
 verify
 # Service commands do not source a login profile, so the deployment's build settings come from here.
 if [[ -e "$fleet/hooks/job-env" ]]; then . "$fleet/hooks/job-env"; fi
-admit
 stage=command
+warn_capacity
 before=$SECONDS
 rc=0
 timeout -k 30 2700 "$@" || rc=$?

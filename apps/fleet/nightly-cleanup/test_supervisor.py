@@ -114,14 +114,14 @@ if (action === 'machine') {
         s.write(target, dict(at=now, incidents={"quota":dict(deliveryFailed=True,failedSince=now-1801)}))
         self.assertIn("delivery failed", s.watchdog_health(now)[0])
 
-    def test_percentages_and_admission(self):
-        for peak, reclaim, placement, rc in [(69, False, "local", 0), (70, True, "local", 0),
-                (75, True, "offload", 75), (79, True, "offload", 75), (80, True, "block", 80)]:
+    def test_advisory_placement(self):
+        for peak, reclaim, placement in [(69, False, "local"), (70, True, "local"),
+                (75, True, "offload"), (79, True, "offload"), (80, True, "warning"), (94, True, "warning")]:
             for stats in (fs(20, peak), fs(peak, 20)):
                 p = s.usage(stats)
-                self.assertEqual((p["placement"], p["reclaim"], p["alert"]), (placement, reclaim, rc == 80))
+                self.assertEqual((p["placement"], p["reclaim"], p["alert"]), (placement, reclaim, peak >= 80))
                 with patch.object(s.os, "statvfs", return_value=stats), redirect_stdout(io.StringIO()):
-                    self.assertEqual(s.main("placement"), rc)
+                    self.assertEqual(s.main("placement"), 0)
         stats = fs(72, 0)
         stats.f_bavail -= 10
         self.assertEqual(s.usage(stats)["diskPercent"], 80)
@@ -148,6 +148,55 @@ if (action === 'machine') {
         self.assertEqual(len(commands), 2)
         self.assertNotIn("--live", str(commands))
         self.assertTrue((s.jobs(self.cfg) / (self.job + "-pressure") / "report.z").exists())
+
+        with patch.object(s.os, "statvfs", return_value=fs(79, 80)):
+            s.tick(self.cfg, self.lock)
+            s.tick(self.cfg, self.lock)
+        with patch.object(s, "remote", lambda label, env, *args: s.serve(self.cfg, *args)):
+            s.pull(LABEL, self.cfg)
+            s.pull(LABEL, self.cfg)
+        run = s.series(self.cfg) / s.stamp(self.start)
+        for suffix in ("pressure", "pressure80"):
+            receipt = s.read(run / suffix / f"receipt-{LABEL}.json")
+            self.assertEqual(receipt["job"], self.job + "-" + suffix)
+        self.assertEqual(len(Path("invocations").read_text().splitlines()), 3)
+
+    def test_sustained_pressure_respects_pause_and_never_rewinds_cursor(self):
+        self.cfg["mode"] = "live"
+        with patch.object(s.os, "statvfs", return_value=fs(94, 20)):
+            self.run_job()
+            (self.root / "paused").touch()
+            s.tick(self.cfg, self.lock)
+            self.assertEqual(len(Path("invocations").read_text().splitlines()), 1)
+            (self.root / "paused").unlink()
+            s.tick(self.cfg, self.lock)
+            s.tick(self.cfg, self.lock)
+        s.tick(self.cfg, self.lock)
+        with patch.object(s.os, "statvfs", return_value=fs(72, 20)):
+            s.tick(self.cfg, self.lock)
+        ready = s.serve(self.cfg, str(self.start-s.PERIOD))["ready"]
+        self.assertEqual([item["job"] for item in ready], [self.job, self.job + "-pressure80"])
+        self.assertEqual(len(Path("invocations").read_text().splitlines()), 2)
+
+    def test_failed_early_cleanup_prevents_a_second_live_attempt(self):
+        self.cfg["mode"] = "live"
+        self.run_job()
+        Path("fake.mjs").write_text("process.exit(17)")
+        with patch.object(s.os, "statvfs", return_value=fs(70, 25)), self.assertRaises(ValueError):
+            s.tick(self.cfg, self.lock)
+        with patch.object(s.os, "statvfs", return_value=fs(81, 25)):
+            s.tick(self.cfg, self.lock)
+        self.assertEqual(s.serve(self.cfg, self.job)["pressureJob"], "failed")
+        self.assertFalse((s.jobs(self.cfg) / (self.job + "-pressure80")).exists())
+
+    def test_disk_warning_does_not_fail_health_check(self):
+        cfg = dict(self.cfg, label=s.COLLECTOR, first=self.start+s.PERIOD)
+        host = dict(at=int(s.time.time()), pressure=s.usage(fs(94, 35)), status="scheduled")
+        with patch.object(s, "pull", return_value=host):
+            s.collect(cfg)
+        health = s.read(s.ARTIFACTS / "health.json")
+        self.assertEqual(health["alerts"], [])
+        self.assertEqual(len(health["warnings"]), len(s.HOSTS))
 
     def test_failed_live_job_never_replayed(self):
         self.cfg["mode"] = "live"

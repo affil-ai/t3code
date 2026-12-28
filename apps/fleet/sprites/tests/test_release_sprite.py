@@ -31,12 +31,27 @@ class Capacity(unittest.TestCase):
                                     f_frsize=2**30, f_files=100, f_ffree=100 - inodes, f_favail=100 - inodes)
             return m.headroom(stats, space)["diskPlacement"]
 
-        for used, expected in ((69, "ok"), (70, "reclaim"), (75, "offload"), (80, "block")):
+        for used, expected in ((69, "ok"), (70, "reclaim"), (75, "offload"), (80, "warning")):
             self.assertEqual(level(used), expected)
-        self.assertEqual(level(68, space=12), "offload")
+        self.assertEqual(level(63, space=12), "offload")
+        self.assertEqual(level(68, space=12), "warning")
+        self.assertEqual(level(95, space=12), "warning")
         for inodes in (80, 100, 101):
-            self.assertEqual(level(10, inodes), "block")
+            self.assertEqual(level(10, inodes), "warning")
 
+    def test_projected_warning_alone_recommends_sprite(self):
+        stats = SimpleNamespace(f_blocks=100, f_bfree=32, f_bavail=32, f_frsize=2**30,
+                                f_files=100, f_ffree=100, f_favail=100)
+        with (
+            patch.object(m.os, "statvfs", return_value=stats),
+            patch.object(m.os, "getloadavg", return_value=(0, 0, 0)),
+            patch.object(m.os, "sched_getaffinity", return_value=range(16)),
+            patch.object(Path, "read_text", return_value="MemAvailable: 33554432 kB"),
+        ):
+            result = m.capacity("gate")
+        self.assertEqual(result["diskPlacement"], "warning")
+        self.assertEqual(result["pressure"], ["disk"])
+        self.assertEqual(result["recommended"], "sprite")
 
 
 class Job(unittest.TestCase):
@@ -52,7 +67,7 @@ class Job(unittest.TestCase):
             "sprite-env": '[[ "$1 $2" == "services create" ]] || exit 0; exec "$5"',
             "sleep": '[[ "$1" != infinity ]] || exit 0; exec /bin/sleep "$1"',
             # Each check takes the next line of samples; the last one repeats.
-            "df": 'echo x >> "$HOME/checks"; echo header\n'
+            "df": 'echo x >> "$HOME/checks"; [[ -s "$HOME/samples" ]] || exit 1; echo header\n'
                   'n=$(wc -l < "$HOME/checks"); head -n "$n" "$HOME/samples" | tail -n 1',
         }
         for name, text in tools.items():
@@ -78,10 +93,10 @@ class Job(unittest.TestCase):
     def git(self, cwd, *args):
         return subprocess.check_output(["git", *args], cwd=cwd, env=self.env, text=True).strip()
 
-    def job(self, *samples):
+    def job(self, *samples, command='echo ran >> "$HOME/commanded"'):
         """Runs one job; returns its stage and status, capacity checks, and which steps happened."""
         lines = [s if isinstance(s, str) else f"{s[0] * 2**30} {s[1] * 2**30} {s[2]} {s[3]}" for s in samples]
-        (self.home / "samples").write_text("\n".join(lines) + "\n")
+        (self.home / "samples").write_text("".join(line + "\n" for line in lines))
         for name in ("checks", "installed", "commanded"):
             (self.home / name).unlink(missing_ok=True)
         folder = self.home / "release-jobs" / self.ID
@@ -90,27 +105,33 @@ class Job(unittest.TestCase):
             return subprocess.run(["bash", HERE / "release-job.sh", *args], env=self.env, cwd=self.home,
                                   capture_output=True, text=True, timeout=60, check=True).stdout
 
-        script("start", self.NAME, self.ID, self.sha, "bash", "-c", 'echo ran >> "$HOME/commanded"')
+        script("start", self.NAME, self.ID, self.sha, "bash", "-c", command)
         stage, code = script("read", self.NAME, self.ID).split()[:2]
         steps = [(folder / "src").exists(), (self.home / "installed").exists(), (self.home / "commanded").exists()]
         checks = len((self.home / "checks").read_text().splitlines())
+        self.log = (folder / "log").read_text()
         shutil.rmtree(folder)
         self.git(self.home / "work/app", "worktree", "prune")
         return stage, int(code), checks, steps
 
-    def test_capacity_lost_during_a_job_stops_the_next_step(self):
+    def test_capacity_warnings_do_not_stop_the_next_step(self):
         room, full = self.ROOM, (90, 10, "90%", "30%")
-        self.assertEqual(self.job(room), ("complete", 0, 3, [True, True, True]))
-        self.assertEqual(self.job(full), ("capacity", 75, 1, [False, False, False]))
-        # Lost during the checkout: no install. Lost during the install: no command.
-        self.assertEqual(self.job(room, full), ("capacity", 75, 2, [True, False, False]))
-        self.assertEqual(self.job(room, room, full), ("capacity", 75, 3, [True, True, False]))
+        for samples, warnings in [([room], 0), ([full], 3), ([room, full], 2), ([room, room, full], 1)]:
+            with self.subTest(samples=samples):
+                self.assertEqual(self.job(*samples), ("complete", 0, 3, [True, True, True]))
+                self.assertEqual(self.log.count("warning: disk"), warnings)
 
-    def test_every_limit_refuses(self):
-        # 12 GiB would not fit; too few inodes; too full; an answer that is no number.
-        for sample in ((70, 30, "70%", "20%"), (40, 60, "40%", "75%"), (40, 60, "75%", "30%"), "- - - -", ""):
-            with self.subTest(sample=sample):
-                self.assertEqual(self.job(sample), ("capacity", 75, 1, [False, False, False]))
+    def test_projected_pressure_inodes_and_missing_telemetry_only_warn(self):
+        for samples in ([(68, 32, "68%", "20%")], [(40, 60, "40%", "75%")],
+                        [(40, 60, "40%", "100%")], [(75, 25, "75%", "30%")], ["- - - -"], [""], []):
+            with self.subTest(samples=samples):
+                self.assertEqual(self.job(*samples), ("complete", 0, 3, [True, True, True]))
+                self.assertEqual(self.log.count("warning: disk"), 3)
+
+    def test_disk_warning_does_not_hide_command_write_failure(self):
+        result = self.job((100, 0, "100%", "100%"), command="echo data > /dev/full")
+        self.assertEqual(result[:2], ("command", 1))
+        self.assertIn("No space left on device", self.log)
 
 
 class Lease(unittest.TestCase):

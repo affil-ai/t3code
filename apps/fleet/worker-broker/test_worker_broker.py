@@ -722,13 +722,13 @@ class TestClient(unittest.TestCase):
 
     def test_pressure_levels(self):
         # 1000 GiB disks so the release profile's 4 GiB projection never decides the level.
-        cases = [(690, 10, 0.1, "ok"), (700, 10, 0.1, "reclaim"), (750, 10, 0.1, "offload"), (800, 10, 0.1, "block"),
+        cases = [(690, 10, 0.1, "ok"), (700, 10, 0.1, "reclaim"), (750, 10, 0.1, "offload"), (800, 10, 0.1, "warning"),
                  (100, 90, 0.1, "offload"), (100, 10, 0.95, "offload")]
         for used, mem, load, level in cases:
             with self.subTest(used=used, mem=mem, load=load):
                 p = client.pressure(self.disk(used, 1000 - used), 1000, mem * 10, 4, load * 4, "release", 4)
                 self.assertEqual(p["level"], level)
-                self.assertEqual(p["recommended"], "worker" if level in ("offload", "block") else "local")
+                self.assertEqual(p["recommended"], "worker" if level in ("offload", "warning") else "local")
 
     def test_disk_matches_df_rounding_and_inodes(self):
         self.assertEqual(client.df_percent(1, 1000), 1)  # df rounds any fraction up
@@ -736,7 +736,7 @@ class TestClient(unittest.TestCase):
         self.assertEqual(client.df_percent(0, 0), 0)
         self.assertEqual(client.gib_up(2**30 + 1), 1.1)
         p = client.pressure(self.disk(10, 90, inodes_used=800, inodes_free=200), 1000, 10, 4, 0, "check", 8)
-        self.assertEqual((p["inodesUsedPercent"], p["level"], p["reasons"]), (80, "block", ["inodes"]))
+        self.assertEqual((p["inodesUsedPercent"], p["level"], p["reasons"]), (80, "warning", ["inodes"]))
 
     def test_projected_profile_space(self):
         # 60 GiB used of 100: local is fine at 60%, but a gate checkout (12 GiB) would reach 72%:
@@ -746,9 +746,11 @@ class TestClient(unittest.TestCase):
         # 66 used: the projection crosses 75%, so offload before the disk fills.
         p = client.pressure(self.disk(66, 34), 1000, 10, 4, 0, "gate", 12)
         self.assertEqual((p["diskUsedPercent"], p["projectedDiskUsedPercent"], p["level"]), (66, 78, "offload"))
-        # Less free space than the checkout needs: block.
-        p = client.pressure(self.disk(95, 5), 1000, 10, 4, 0, "check", 8)
-        self.assertEqual((p["projectedDiskUsedPercent"], p["level"]), (100, "block"))
+        p = client.pressure(self.disk(68, 32), 1000, 10, 4, 0, "gate", 12)
+        self.assertEqual((p["projectedDiskUsedPercent"], p["level"], p["reasons"]), (80, "warning", ["projected"]))
+        p = client.pressure(self.disk(95, 5), 1000, 900, 4, 4, "check", 8)
+        self.assertEqual((p["projectedDiskUsedPercent"], p["level"], p["recommended"]), (100, "warning", "worker"))
+        self.assertEqual(p["reasons"], ["disk", "projected", "memory", "cpu"])
 
     def test_parse(self):
         self.assertEqual(client.parse(["run", SHA, "--", "pnpm", "test"], CLIENT),

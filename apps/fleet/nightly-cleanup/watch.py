@@ -18,7 +18,7 @@ import supervisor as SUP  # noqa: E402
 
 read, write = SUP.read, SUP.write
 PERIOD = SUP.PERIOD
-# Placement is enforced locally at 80%. A page needs a failed recovery
+# Placement is advisory at 80%. A page needs a failed recovery
 # or an imminent capacity problem, independently of that placement rule.
 AFTER_CLEANUP = 90
 URGENT = 95

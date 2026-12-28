@@ -9,17 +9,20 @@ Everything about a particular fleet lives in one private `fleet.json`. Start fro
 
 ## What runs
 
-| Loop              | Host      | Every | Does                                                                                            |
-| ----------------- | --------- | ----- | ----------------------------------------------------------------------------------------------- |
-| `nightly-tick`    | all       | 60 s  | Heartbeat. One pass per slot at 03, 09, 15 and 21 UTC, plus one when disk or inodes rise to 70% |
-| `nightly-collect` | collector | 240 s | Pulls reports, runs the read-only fleet-wide pass, writes `report.md` and `health.json`         |
-| `fleet-watch`     | collector | 120 s | Alerts. Installed separately with `install_watch.py`                                            |
+| Loop              | Host      | Every | Does                                                                                               |
+| ----------------- | --------- | ----- | -------------------------------------------------------------------------------------------------- |
+| `nightly-tick`    | all       | 60 s  | Heartbeat. One pass per 6-hour slot (03, 09, 15, 21 UTC), plus guarded 70% and 80% pressure passes |
+| `nightly-collect` | collector | 240 s | Pulls reports, runs the read-only fleet-wide pass, writes `report.md` and `health.json`            |
+| `fleet-watch`     | collector | 120 s | Alerts. Installed separately with `install_watch.py`                                               |
 
-A slot is claimed once. A failed or interrupted live pass is never replayed. Touch
+A slot is claimed once. A failed or interrupted live pass is never replayed. Each six-hour slot
+allows at most one early pass on a 70% disk or inode rising edge and another guarded pass when 80%
+is detected (including hosts already over 80%), using the same safe cleanup criteria. Touch
 `~/.local/state/nightly-cleanup/paused` on a host to stop new passes there.
 
-`supervisor.py placement` answers whether a host has room for heavy work: exit 0 yes, 75 offload
-(75% used), 80 blocked (80% used). Treat any other exit as unavailable.
+`supervisor.py placement` reports advisory disk and inode pressure and exits 0 for valid readings:
+75% used recommends offload, and 80%+ is warning only with no disk-based job refusal. Treat any
+nonzero exit as unavailable.
 
 ## What it never removes
 

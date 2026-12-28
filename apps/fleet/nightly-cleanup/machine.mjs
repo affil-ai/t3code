@@ -335,7 +335,7 @@ export function render(dir, { expectedMachines = [], settings = SETTINGS } = {})
     );
     if (m.pressure?.alert)
       needs.push(
-        `${m.machineLabel || m.machine}: disk ${m.pressure.diskPercent}%, inodes ${m.pressure.inodePercent}%, placement blocked`,
+        `${m.machineLabel || m.machine}: disk ${m.pressure.diskPercent}%, inodes ${m.pressure.inodePercent}%, check disk and inode usage`,
       );
   }
   for (const m of expectedMachines.filter(
