@@ -49,7 +49,7 @@ class WatchTest(unittest.TestCase):
         w.monitor()
         return w.read(self.home / 'watch.json')
 
-    def test_placement_blocks_do_not_page(self):
+    def test_placement_warnings_do_not_page(self):
         row = self.rows['hosts'][s.HOSTS[-1]]
         row['pressure'].update(diskPercent=89, inodePercent=80)
         self.save()
