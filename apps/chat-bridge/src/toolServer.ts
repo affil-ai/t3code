@@ -83,20 +83,6 @@ export interface ToolDeps {
   readonly startLinear?: ((request: LinearStartRequest) => Promise<string>) | undefined;
   /** Starts a Slack thread for a thread; absent without Slack. Returns what to tell the caller. */
   readonly startSlack?: ((request: SlackStartRequest) => Promise<string>) | undefined;
-  /**
-   * Sends a thread's request to the orchestrator's thread; absent when the bridge has no
-   * orchestrator. Returns what to tell the caller. `chatThreadKey` is set for a chat's thread;
-   * `environmentId` is the caller's word for where a thread the bridge did not start runs.
-   */
-  readonly askOrchestrator?:
-    | ((request: {
-        readonly threadId: string;
-        readonly chatThreadKey?: string | undefined;
-        readonly environmentId?: string | undefined;
-        readonly text: string;
-        readonly requestId: string;
-      }) => Promise<string>)
-    | undefined;
 }
 
 export interface LinearStartRequest {
@@ -168,33 +154,10 @@ const LINEAR_START_TOOL = {
   },
 };
 
-const ORCHESTRATOR_ASK_TOOL = {
-  name: "orchestrator_ask",
-  description:
-    "Send a request to Vivek's orchestrator, for an approval or decision that is Vivek's to give. It arrives at once. From a chat thread pass its chat key. From any other thread, such as one a person started in T3, pass your own threadId (orchestrator_capabilities returns it as parentThreadId) and, on a machine other than the bridge's, environmentId (from t3_environment_read). Say what you want to do and its exact target, who asked and why, how to undo it, and the risk tier if it is a PR. One request per call, no secrets. Then tell the person in one line that the request is with the orchestrator and end your turn: the answer arrives in your thread as a message that starts with \"Orchestrator decision:\".",
-  inputSchema: {
-    type: "object" as const,
-    properties: {
-      chatKey: { type: "string", description: "The chat key from the chat message." },
-      threadId: {
-        type: "string",
-        description: "Without a chat key: your own T3 thread id, where the answer is sent.",
-      },
-      environmentId: {
-        type: "string",
-        description:
-          "Without a chat key: the environment id of the machine your thread runs on (environmentId from t3_environment_read), when that isn't the bridge's own.",
-      },
-      text: { type: "string", maxLength: MAX_OPENING },
-    },
-    required: ["text"],
-  },
-};
-
 const RESOLVE_SLACK_THREAD = {
   name: "slack_resolve_thread",
   description:
-    "Find the exact T3 environment and thread bound to an Affil Slack parent or reply URL. Use before contacting a Slack-linked agent. Verify expectedThread immediately before sending. Never choose by title. Does not send or grant access.",
+    "Find the exact T3 environment and thread bound to a Slack parent or reply URL. Use before contacting a Slack-linked agent. Verify expectedThread immediately before sending. Never choose by title. Does not send or grant access.",
   annotations: { readOnlyHint: true },
   inputSchema: {
     type: "object" as const,
@@ -202,7 +165,7 @@ const RESOLVE_SLACK_THREAD = {
       permalink: {
         type: "string",
         description:
-          "Original https://affilai.slack.com/archives/... link, including thread_ts for a reply.",
+          "Original https://your-workspace.slack.com/archives/... link, including thread_ts for a reply.",
       },
       expectedThread: {
         type: "string",
@@ -277,7 +240,7 @@ export function slackStartRefusal(
   if (access.channelProjects.some((route) => route.channelId === channel)) return undefined;
   if (memberChannel === true) return undefined;
   if (memberChannel === false)
-    return `${channel} isn't a channel the bridge serves: the Office bot isn't a member of it (or it's a Slack Connect channel), so slack_start won't post there. Invite the bot to the channel first.`;
+    return `${channel} isn't a channel the bridge serves: the Slack bot isn't a member of it (or it's a Slack Connect channel), so slack_start won't post there. Invite the bot to the channel first.`;
   return `${channel} isn't one of the bridge's channels, so slack_start won't post there.`;
 }
 
@@ -508,26 +471,6 @@ export async function callTool(
       return text(await deps.startSlack(slackStartRequest(args)));
     }
     const chatKey = stringArg(args, "chatKey") ?? "";
-    // A thread no chat started has no chat key: it names itself, and the answer goes there.
-    if (name === "orchestrator_ask" && chatKey === "") {
-      if (deps.askOrchestrator === undefined)
-        return text("This bridge has no orchestrator to ask. Ask the person you work for.", true);
-      const threadId = threadIdArg(args);
-      const environmentId = stringArg(args, "environmentId")?.trim() || undefined;
-      if (environmentId !== undefined && !ENVIRONMENT_ID.test(environmentId))
-        throw new ToolInputError("environmentId must be a T3 environment id.");
-      const request = stringArg(args, "text")?.trim() ?? "";
-      if (request === "" || request.length > MAX_OPENING)
-        return text(`text must be 1 to ${MAX_OPENING} characters.`, true);
-      return text(
-        await deps.askOrchestrator({
-          threadId,
-          ...(environmentId === undefined ? {} : { environmentId }),
-          text: request,
-          requestId: invocationId,
-        }),
-      );
-    }
     const binding = deps.bindingByChatKey(chatKey);
     if (binding === undefined) {
       return text("Unknown chat key. Use the one in the chat message this thread received.", true);
@@ -580,7 +523,7 @@ export async function callTool(
           binding,
         );
       }
-      // Posted as before whatever its kind: on Linear and Office the run's final message stays the answer.
+      // Posted as before whatever its kind: on Linear and linked chats the run's final message stays the answer.
       const outgoing: OutboundMessage = {
         eventId: `tool:${binding.threadId}:${invocationId}`,
         chatThreadKey: binding.chatThreadKey,
@@ -620,21 +563,6 @@ export async function callTool(
       if (eyes && instead === undefined) deps.acknowledged.add(binding.chatThreadKey);
       return text(instead ?? `Reacted with :${bare}:.`);
     }
-    if (name === "orchestrator_ask") {
-      if (deps.askOrchestrator === undefined)
-        return text("This bridge has no orchestrator to ask. Ask in the chat instead.", true);
-      const request = stringArg(args, "text")?.trim() ?? "";
-      if (request === "" || request.length > MAX_OPENING)
-        return text(`text must be 1 to ${MAX_OPENING} characters.`, true);
-      return text(
-        await deps.askOrchestrator({
-          threadId: binding.threadId,
-          chatThreadKey: binding.chatThreadKey,
-          text: request,
-          requestId: invocationId,
-        }),
-      );
-    }
     if (name === "chat_status") {
       const status = stringArg(args, "status")?.trim() ?? "";
       if (status === "" || status.length > MAX_STATUS)
@@ -658,12 +586,12 @@ export async function callTool(
  * even after its first turn has been compacted away.
  */
 const INSTRUCTIONS = [
-  "Some threads take their messages from a chat, such as a Slack thread, an iMessage conversation, a Linear agent session or an Office chat. Their turns start with the chat message and carry a chat key, which every chat tool takes.",
+  "Some threads take their messages from a chat, such as a Slack thread, an iMessage conversation, a Linear agent session or a linked chat. Their turns start with the chat message and carry a chat key, which every chat tool takes.",
   `In Slack and iMessage, only chat_post reaches the chat. Post with a kind: question when you need a person to decide or tell you something, blocked when you can't go on until someone acts, done with the result once the request is finished, answer for a direct reply to something a person asked you. Between those, work silently, and post a result once you have it in place of a promise to report later. Read every message; post only for those addressed to you that need your answer. ${FALLBACK_RULE}`,
   VISIBLE_REPLY_RULE,
   "For cross-thread Slack handoffs, use slack_resolve_thread with the original permalink and verify expectedThread before sending. Include the original link. The receiving agent verifies its own link and passes slackPermalink to chat_post. Stop on a failed check. Never route by title.",
   `In a Slack thread: ${SLACK_ACKNOWLEDGE} In a Slack thread, or a chat linked to one: ${SLACK_REPLY_STYLE}`,
-  `In Linear and Office, your final message in each run is posted to the chat. ${QUIET_RULES}`,
+  `In Linear and linked chats, your final message in each run is posted to the chat. ${QUIET_RULES}`,
   "The thread's first turn says how its chat works: how to mention people, and which of these tools it supports.",
 ].join(" ");
 
@@ -678,7 +606,6 @@ function mcpServer(deps: ToolDeps): Server {
       ...(deps.slackLookup ? [RESOLVE_SLACK_THREAD] : []),
       ...(deps.startLinear === undefined ? [] : [LINEAR_START_TOOL]),
       ...(deps.startSlack === undefined ? [] : [SLACK_START_TOOL]),
-      ...(deps.askOrchestrator === undefined ? [] : [ORCHESTRATOR_ASK_TOOL]),
     ],
   }));
   server.setRequestHandler(CallToolRequestSchema, (request) =>

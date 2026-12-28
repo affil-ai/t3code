@@ -3,24 +3,30 @@ import type { T3Tools } from "../t3Client.ts";
 import type { SlackChatHost } from "./host.ts";
 
 export interface SlackLookup {
-  readonly host: Pick<SlackChatHost, "isMemberChannel" | "messageRoot">;
+  readonly host: Pick<SlackChatHost, "isMemberChannel" | "messageRoot" | "workspaceUrl">;
   readonly store: Pick<BridgeStore, "binding" | "threadEnvironment" | "recipients">;
   readonly localEnvironmentId: string;
   readonly t3: Pick<T3Tools, "call">;
 }
 
-function parsePermalink(value: string) {
+function parsePermalink(value: string, workspaceUrl: string) {
   const invalid = new Error(
-    "Use an Affil Slack channel message permalink with an unambiguous parent.",
+    "Use a channel message permalink from this Slack workspace, with an unambiguous parent.",
   );
   const match =
-    /^https:\/\/affilai\.slack\.com\/archives\/([CG][A-Z0-9]{2,20})\/p([0-9]{9,12})([0-9]{6})\/?(?:[?#]|$)/.exec(
+    /^https:\/\/([a-z0-9-]+(?:\.enterprise)?\.slack\.com)\/archives\/([CG][A-Z0-9]{2,20})\/p([0-9]{9,12})([0-9]{6})\/?(?:[?#]|$)/.exec(
       value,
     );
-  if (!match || value.length > 2048) throw invalid;
+  if (
+    !match ||
+    value.length > 2048 ||
+    !URL.canParse(workspaceUrl) ||
+    new URL(workspaceUrl).hostname !== match[1]
+  )
+    throw invalid;
   const url = new URL(value);
-  const channel = match[1]!;
-  const message = `${match[2]}.${match[3]}`;
+  const channel = match[2]!;
+  const message = `${match[3]}.${match[4]}`;
   const param = (key: string) => {
     const values = url.searchParams.getAll(key);
     if (values.length > 1) throw invalid;
@@ -44,10 +50,12 @@ export async function resolveSlackThread(
   expectedThread?: string,
   posting?: Binding,
 ) {
-  const { channel, message, parent } = parsePermalink(permalink);
   const unavailable = new Error(
     "No verified, available Slack binding. Stop and check the original permalink.",
   );
+  const workspaceUrl = await host.workspaceUrl().catch(() => undefined);
+  if (workspaceUrl === undefined) throw unavailable;
+  const { channel, message, parent } = parsePermalink(permalink, workspaceUrl);
   if (!(await host.isMemberChannel(channel).catch(() => false))) throw unavailable;
   const root = await host.messageRoot(channel, message, parent).catch(() => undefined);
   if (!root || !/^\d{9,12}\.\d{6}$/.test(root) || (parent !== undefined && parent !== root))

@@ -1,8 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
 /**
  * `resend-slack <channel> <ts>`: hands one Slack message to the bridge again,
- * for a message its dedupe dropped, such as a relayed row Office recorded again
- * under a new event id. Runs with the bridge stopped; its next start handles it.
+ * for a message its dedupe dropped before it reached T3. Runs with the bridge stopped; its next start handles it.
  * It refuses a message that already reached a T3 thread.
  */
 import type * as NodeSqlite from "node:sqlite";

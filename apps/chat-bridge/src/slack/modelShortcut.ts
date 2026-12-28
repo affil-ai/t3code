@@ -4,7 +4,11 @@ import type { SlackAdapter } from "@chat-adapter/slack";
 import type { Bridge } from "../bridge.ts";
 import { MODELS } from "../modelCommand.ts";
 
-const callback = "office_switch_model";
+/** The message shortcut's callback id in the manifest. */
+export const SWITCH_MODEL_CALLBACK = "switch_model";
+/** An app set up before the manifest had the shortcut may prefix its id, as `acme_switch_model`. */
+const isSwitchModel = (callbackId: string | undefined) =>
+  callbackId !== undefined && /^(?:[a-z0-9]+_)*switch_model$/.test(callbackId);
 const choices = ["neon", "astra", "opus", "fable"];
 const plain = (text: string) => ({ type: "plain_text" as const, text });
 
@@ -24,7 +28,7 @@ interface Interaction {
   };
 }
 
-/** Only Office's verified, team-checked interaction rows reach this handler. */
+/** Only interactions `ingress.ts` checked against this installation reach this handler. */
 export function modelShortcut(
   client: SlackAdapter["webClient"],
   bridge: Pick<Bridge, "modelPicker">,
@@ -57,7 +61,7 @@ export function modelShortcut(
     const user = payload?.user?.id;
     const team = payload?.team?.id;
     if (!user || !team) return false;
-    if (payload.type === "message_action" && payload.callback_id === callback) {
+    if (payload.type === "message_action" && isSwitchModel(payload.callback_id)) {
       const channel = payload.channel?.id;
       const message = payload.message?.ts ?? payload.message_ts;
       const thread_ts = payload.message?.thread_ts ?? message;
@@ -83,7 +87,7 @@ export function modelShortcut(
           trigger_id,
           view: {
             type: "modal",
-            callback_id: callback,
+            callback_id: SWITCH_MODEL_CALLBACK,
             title: plain("Switch model"),
             close: plain(select ? "Cancel" : "Close"),
             ...(select ? { private_metadata: nonce, submit: plain("Switch") } : {}),
@@ -110,7 +114,7 @@ export function modelShortcut(
                   {
                     type: "section",
                     text: plain(
-                      "Choose a message in an active Office thread. Muted or unlinked threads cannot switch models.",
+                      "Choose a message in an active agent thread. Muted or unlinked threads cannot switch models.",
                     ),
                   },
                 ],
@@ -128,10 +132,12 @@ export function modelShortcut(
       }
       return true;
     }
-    if (payload.type !== "view_submission" || payload.view?.callback_id !== callback) return false;
-    const nonce = payload.view.private_metadata;
+    const { view } = payload;
+    if (payload.type !== "view_submission" || !view || !isSwitchModel(view.callback_id))
+      return false;
+    const nonce = view.private_metadata;
     const target = nonce && pending.get(nonce);
-    const choice = payload.view.state?.values?.model?.pick?.selected_option?.value;
+    const choice = view.state?.values?.model?.pick?.selected_option?.value;
     if (
       !target ||
       target.user !== user ||

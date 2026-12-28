@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "source": {
+    "repository": "example/t3code",
+    "revision": "0000000000000000000000000000000000000000",
+    "path": "apps/fleet/nightly-cleanup",
+    "collectorFiles": [
+      "apps/fleet/sprites/sprite-api.mjs",
+      "apps/fleet/nightly-cleanup/sprite-registry.py"
+    ]
+  },
+  "deployment": {
+    "repository": "example/private-fleet",
+    "branch": "main",
+    "files": ["fleet/finished-jobs.mjs", "fleet/paired-resources.mjs"],
+    "collectorFiles": ["fleet/fleet-inventory.mjs"],
+    "watchFiles": ["fleet/provider-inventory.py", "fleet/notify.mjs"]
+  },
+  "collector": "main-host",
+  "hosts": {
+    "main-host": { "profile": "main", "identity": "00000000-0000-4000-8000-000000000001" },
+    "team-a": { "profile": "sprite" },
+    "team-b": { "profile": "sprite" }
+  },
+  "profiles": {
+    "main": {
+      "home": "/home/agent",
+      "service": {
+        "kind": "directory",
+        "path": "ops/services/enabled",
+        "requires": ["ops/services/keeper.sh"],
+        "conflicts": ["ops/services/enabled/old-cleanup.sh"]
+      }
+    },
+    "sprite": {
+      "nameFile": ".sprite-name",
+      "service": {
+        "kind": "command",
+        "command": ["bash", "{release}/sprite-service.sh", "nightly-cleanup", "old-cleanup"]
+      }
+    }
+  },
+  "registry": { "command": ["python3", "-I", "{release}/sprite-registry.py", "api-v2.json"] },
+  "transport": {
+    "command": ["node", "{release}/sprite-api.mjs", "script"],
+    "env": {
+      "SPRITES_API_CONFIG": "{home}/.config/sprites/api-v2.json",
+      "SPRITE_AUTO_APPROVE": "never-approve-",
+      "SPRITE_RUN_SECONDS": "45"
+    },
+    "stageEnv": { "SPRITE_RUN_SECONDS": "300" }
+  },
+  "cleanup": {
+    "stores": [".t3"],
+    "checkoutParents": ["", "work"],
+    "longIdleProjects": ["chats"],
+    "outputMarkers": ["saved-output"]
+  },
+  "jobs": { "module": "{release}/finished-jobs.mjs", "reportKey": "finishedJobs" },
+  "resources": {
+    "command": ["node", "{release}/paired-resources.mjs"],
+    "owned": { "app": "dev/worktree/" },
+    "reportKey": "resourceState"
+  },
+  "global": { "command": ["node", "{release}/fleet-inventory.mjs"], "file": "global.json" },
+  "unsetEnv": ["PROVIDER_DEPLOY_KEY"],
+  "artifacts": ".local/state/nightly-cleanup/reports",
+  "watch": {
+    "root": ".local/state/fleet-watch",
+    "quota": {
+      "name": "Deployments",
+      "commands": [["node", "{current}/paired-resources.mjs", "list", "app"]],
+      "critical": 285,
+      "limit": 300
+    },
+    "inventory": {
+      "command": ["python3", "-I", "{deployment}/fleet/provider-inventory.py"]
+    },
+    "notify": {
+      "channel": "operator",
+      "deliver": ["node", "{deployment}/fleet/notify.mjs", "--deliver"],
+      "check": ["node", "{deployment}/fleet/notify.mjs", "--check"]
+    }
+  }
+}

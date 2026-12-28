@@ -2,7 +2,7 @@ import type { Chat } from "chat";
 import { assert, it } from "vite-plus/test";
 
 import { fakeSlackApi } from "./fakeSlackApi.ts";
-import { slackEligibility, slackPlatform } from "./platform.ts";
+import { NO_REACT_TO_STARTER, slackPlatform } from "./platform.ts";
 
 import {
   chatThreadKeyOf,
@@ -15,42 +15,10 @@ import {
   stripBotMention,
   toEarlierMessages,
   toInboundEvent,
-  feedbackTargetFromMessages,
   createSlackHost,
   type SlackChatHost,
   type SlackTransport,
 } from "./host.ts";
-
-it("selects the newest tagged Office bot post, including custom authors, but never another bot", () => {
-  const tagged = (ts: string, threadId: string) => ({
-    ts,
-    bot_id: "BOFFICE",
-    metadata: { event_type: "office_feedback_thread", event_payload: { t3_thread_id: threadId } },
-  });
-  const messages = [
-    tagged("1.1", "root-owner"),
-    tagged("2.1", "new-owner"),
-    { ...tagged("3.1", "forged-owner"), bot_id: "BOTHER", user: "UHUMAN" },
-    { ts: "4.1", bot_id: "BOFFICE", text: "ordinary Office reply" },
-    tagged("6.1", "future-owner"),
-  ];
-  const identity = { userId: "UOFFICE", botId: "BOFFICE" };
-  assert.deepEqual(feedbackTargetFromMessages(messages, identity, "5.1"), {
-    threadId: "new-owner",
-    threadTs: "2.1",
-  });
-  assert.isUndefined(feedbackTargetFromMessages(messages, identity, "5.1", true));
-  assert.deepEqual(feedbackTargetFromMessages(messages, identity, "2.2", true), {
-    threadId: "new-owner",
-    threadTs: "2.1",
-  });
-  assert.isUndefined(
-    feedbackTargetFromMessages([tagged("1.1", "old")], identity, "172802.1", true),
-  );
-  assert.isUndefined(
-    feedbackTargetFromMessages([{ ...tagged("1.1", "forged"), bot_id: "BOTHER" }], identity, "2.1"),
-  );
-});
 
 it("strips only the leading bot mention", () => {
   assert.strictEqual(stripBotMention("@t3 fix it", ["t3"]), "fix it");
@@ -274,8 +242,10 @@ function recordingChat() {
   const posted: Array<{ readonly key: string; readonly markdown: string }> = [];
   const chat = {
     thread: (key: string) => ({
-      post: async (message: { markdown: string }) =>
-        void posted.push({ key, markdown: message.markdown }),
+      post: async (message: { markdown: string }) => {
+        posted.push({ key, markdown: message.markdown });
+        return { id: "300.0" };
+      },
     }),
   } as unknown as Chat;
   return { chat, posted };
@@ -304,7 +274,8 @@ it("posts a reply with a table as Slack blocks, and one without as markdown, fil
   );
   apiUrl = api.apiUrl;
   try {
-    await host.post({ chatThreadKey: "slack:C1:100.1", text: "No *table* here." });
+    const receipt = await host.post({ chatThreadKey: "slack:C1:100.1", text: "No *table* here." });
+    assert.strictEqual(receipt.messageTs, "300.0");
     assert.deepStrictEqual(posted, [{ key: "slack:C1:100.1", markdown: "No *table* here." }]);
     assert.isEmpty(api.calls);
 
@@ -400,7 +371,7 @@ it("delivers a listed bot's messages as asides, and drops its own and other bots
           ts: "200.4",
           thread_ts: "200.1",
           bot_id: "BJOAN",
-          bot_profile: { name: "Joan of Affil" },
+          bot_profile: { name: "Joan" },
           text: "<@UBOT> Crawl and Scrape complete",
         },
       ],
@@ -423,7 +394,7 @@ it("delivers a listed bot's messages as asides, and drops its own and other bots
           "200.4",
           "follow_up",
           false,
-          { userId: "BJOAN", userName: "unknown", fullName: "Joan of Affil", isBot: true },
+          { userId: "BJOAN", userName: "unknown", fullName: "Joan", isBot: true },
         ],
         // A mention by a listed bot is still never a request, so it starts nothing.
         [
@@ -515,7 +486,7 @@ it("reads one message back from Slack as the event it arrived as", async () => {
   }
 });
 
-it("lets guests and Slack Connect people through the relay's person check, but not bots or deleted users", async () => {
+it("lets guests and Slack Connect people through the person check, but not bots or deleted users", async () => {
   const people: Record<string, Record<string, unknown>> = {
     UGUEST: { team_id: "T1", is_restricted: true },
     UULTRA: { team_id: "T1", is_ultra_restricted: true },
@@ -532,7 +503,7 @@ it("lets guests and Slack Connect people through the relay's person check, but n
         user: { id: args.user, name: "x", ...people[args.user ?? ""] },
       }),
     },
-    { kind: "office-relay" },
+    { kind: "outbound" },
   );
   try {
     const person: Record<string, boolean> = {};
@@ -549,7 +520,7 @@ it("lets guests and Slack Connect people through the relay's person check, but n
       UBOT2: false,
       UGONE: false,
     });
-    // Socket Mode keeps its stricter rule.
+    // Full membership is the stricter rule.
     assert.deepStrictEqual(member, {
       UGUEST: false,
       UULTRA: false,
@@ -563,28 +534,36 @@ it("lets guests and Slack Connect people through the relay's person check, but n
   }
 });
 
-it("asks the person check behind Office's relay and the member check in Socket Mode", async () => {
+it("admits full members unless the config says any person, whatever the transport", async () => {
   const asked: Array<string> = [];
   const host = {
-    isPerson: async (userId: string) => {
-      asked.push(`person ${userId}`);
-      return true;
-    },
-    isWorkspaceMember: async (userId: string) => {
-      asked.push(`member ${userId}`);
-      return false;
-    },
+    isPerson: async (userId: string) => asked.push(`person ${userId}`) > 0,
+    isWorkspaceMember: async (userId: string) => asked.push(`member ${userId}`) < 0,
   } as unknown as SlackChatHost;
-  const platformOn = (transport: SlackTransport) =>
+  const platformWith = (eligibility?: "workspace" | "person") =>
     slackPlatform({
       host: () => host,
       access: { allowedUserIds: [], allowEveryone: true },
       channelRoutes: [],
-      eligibility: slackEligibility(transport),
+      ...(eligibility === undefined ? {} : { eligibility }),
     });
-  assert.isTrue(await platformOn({ kind: "office-relay" }).isEligible!("UGUEST"));
-  assert.isFalse(await platformOn({ kind: "socket", appToken: "xapp-test" }).isEligible!("UGUEST"));
-  assert.deepStrictEqual(asked, ["person UGUEST", "member UGUEST"]);
+  assert.isTrue(await platformWith("person").isEligible!("UGUEST"));
+  assert.isFalse(await platformWith("workspace").isEligible!("UGUEST"));
+  assert.isFalse(await platformWith().isEligible!("UGUEST"));
+  assert.deepStrictEqual(asked, ["person UGUEST", "member UGUEST", "member UGUEST"]);
+});
+
+it("tells the agent not to react only when someone who asked for that starts the chat", () => {
+  const { firstTurnNote } = slackPlatform({
+    host: () => undefined,
+    access: { allowedUserIds: [] },
+    channelRoutes: [],
+    noReactionUserIds: ["UQUIET"],
+  });
+  const startedBy = (userId: string) =>
+    firstTurnNote("key", { author: { userId } } as Parameters<typeof firstTurnNote>[1]);
+  assert.include(startedBy("UQUIET"), NO_REACT_TO_STARTER);
+  assert.notInclude(startedBy("U1"), NO_REACT_TO_STARTER);
 });
 
 it("serves a channel only while the bot is a member and it isn't Slack Connect", async () => {
@@ -633,7 +612,7 @@ it("doesn't count Slackbot as a person", async () => {
         user: { id: args.user, name: "slackbot", team_id: "T1" },
       }),
     },
-    { kind: "office-relay" },
+    { kind: "outbound" },
   );
   try {
     assert.isFalse(await host.isPerson("USLACKBOT"));
@@ -680,11 +659,11 @@ it("puts one Open in T3 Code button below the agent notice for internal threads"
     assert.lengthOf(posts, paths.length);
     for (const [index, post] of posts.entries()) {
       const blocks = JSON.parse(post.args.blocks!);
-      assert.equal(post.args.text, "Office agent started. Open in T3 Code");
+      assert.equal(post.args.text, "Agent started. Open in T3 Code");
       assert.lengthOf(blocks, 2);
       assert.deepEqual(blocks[0], {
         type: "section",
-        text: { type: "mrkdwn", text: "*Office agent started*" },
+        text: { type: "mrkdwn", text: "*Agent started*" },
       });
       assert.equal(blocks[1].type, "actions");
       assert.lengthOf(blocks[1].elements, 1);

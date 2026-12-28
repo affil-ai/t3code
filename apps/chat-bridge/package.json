@@ -4,25 +4,39 @@
   "private": true,
   "license": "MIT",
   "bin": {
-    "t3-chat-bridge": "./src/bin.ts"
+    "t3-chat-bridge": "./src/bin.ts",
+    "t3-thread-mail": "./src/thread-mail.mjs"
   },
+  "files": [
+    "src",
+    "scripts",
+    "tsconfig.json",
+    "vite.config.ts",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
+  "exports": {},
   "scripts": {
     "start": "node src/bin.ts start",
     "typecheck": "tsc --noEmit",
-    "test": "vp test run --config ../../vite.config.ts --dir ."
+    "test": "vp test run --config ./vite.config.ts",
+    "check:standalone": "node scripts/check-standalone.mjs"
   },
   "dependencies": {
     "@chat-adapter/linear": "4.43.0",
     "@chat-adapter/shared": "4.43.0",
     "@chat-adapter/slack": "4.43.0",
     "@modelcontextprotocol/sdk": "1.29.0",
-    "chat": "4.43.0",
-    "convex": "1.49.0"
+    "@slack/socket-mode": "2.0.7",
+    "chat": "4.43.0"
   },
   "devDependencies": {
-    "@types/node": "catalog:",
-    "typescript": "catalog:",
-    "vite-plus": "catalog:"
+    "@types/node": "24.12.4",
+    "typescript": "6.0.3",
+    "vite-plus": "1.4.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
   }
 }

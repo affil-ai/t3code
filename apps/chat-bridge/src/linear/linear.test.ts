@@ -244,7 +244,7 @@ it("reads the linear block: the default route, team routes, and everyone allowed
       linear: { projectId: "p", teams: [{ team: "ENG", projectId: "p-eng", worktreeFrom: "dev" }] },
     }).linear,
     {
-      botName: "office",
+      botName: "assistant",
       webhookPort: 3930,
       webhookPath: "/linear/webhook",
       defaultRoute: { projectId: "p" },

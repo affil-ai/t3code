@@ -1,0 +1,407 @@
+#!/usr/bin/python3 -I
+"""Temporary workers for this Sprite's T3 thread, provided by the deployment's worker broker.
+
+Run from an agent's shell inside a T3 thread on a permanent Sprite. Each request goes to outbox.json
+in the broker folder; the broker pulls it through this Sprite's own front proxy, checks that the
+thread is running here, runs the worker runner for this thread only, and writes the answer to
+inbox/<id>.json. The lease belongs to this Sprite plus this thread. Settings, including the PROFILE
+names: ~/.config/worker-broker/client.json, written by install-worker-client.
+
+  worker status [PROFILE]            local pressure and this thread's last known worker
+  worker acquire [PROFILE] [--link]  lease a worker (without PROFILE: the default one);
+                                     --link also links it to this Sprite's T3 for delegate_task
+  worker resize PROFILE              change the leased worker's size (cold restart)
+  worker prepare SHA                 frozen install of a pushed commit; prints the checkout path
+  worker run SHA -- COMMAND ...      run a scoped command at a pushed commit; exits with its code
+  worker gate PR SHA                 run only missing required PR gates on the worker
+  worker wait                        wait for the current job after an interrupted run
+  worker release                     return the worker; prints verifiedAbsent
+  worker result [ID]                 an answer again (default: this thread's latest)
+
+Answers stay in the inbox, so a result outlives the worker. Exit codes: 0 done (run, gate,
+prepare and wait pass the job's own exit code), 1 failed or refused, 64 usage, 75 still pending
+(read it later with worker result ID). Keep secrets out of COMMAND: it is stored and logged.
+"""
+
+import fcntl
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = 1
+CONFIG = Path.home() / ".config/worker-broker/client.json"
+ACTIONS = ("acquire", "resize", "prepare", "run", "gate", "wait", "release")
+FINAL = ("done", "failed", "refused", "reaped")
+# The broker refuses anything past these limits; checking here gives the agent a clear message.
+MAX_PENDING = 8
+MAX_ARGV = 64
+MAX_ARG = 512
+MAX_ARGV_BYTES = 8192
+MAX_OUTBOX = 65536
+TIMEOUTS = {
+    "acquire": 1200,
+    "resize": 1200,
+    "prepare": 3300,
+    "run": 3300,
+    "gate": 3300,
+    "wait": 3300,
+    "release": 900,
+}
+THREAD = re.compile(r"[A-Za-z0-9:%._-]{1,200}")
+SHA = re.compile(r"[0-9a-f]{40}")
+PR = re.compile(r"[1-9][0-9]{0,6}")
+PRINTABLE = re.compile(r"[\x20-\x7e]*")
+# Percent of the home disk used: start reclaiming, offload heavy work, block new heavy work.
+RECLAIM, OFFLOAD, BLOCK = 70, 75, 80
+LEVELS = ("ok", "reclaim", "offload", "block")
+POLL_SECONDS = 3
+
+
+class Usage(Exception):
+    pass
+
+
+def fail(message, code=1):
+    print(json.dumps({"state": "error", "error": message}))
+    sys.exit(code)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def thread_id():
+    thread = os.environ.get("T3CODE_THREAD_ID", "")
+    if not THREAD.fullmatch(thread):
+        raise Usage("Run from a T3 thread (T3CODE_THREAD_ID missing or invalid)")
+    return thread
+
+
+def load_config(path=CONFIG):
+    """The settings install-worker-client wrote. Without them nothing is requested: an unconfigured
+    machine may be a template or a worker."""
+    try:
+        cfg = json.loads(path.read_text())
+        ok = (cfg["v"] == VERSION and cfg["root"].startswith("/") and cfg["workerPrefix"]
+              and isinstance(cfg["reservedNames"], list) and isinstance(cfg["deniedRunArguments"], dict)
+              and isinstance(cfg["hostLabel"], str) and cfg["defaultProfile"] in cfg["profileSpaceGiB"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        raise Usage("The worker client is not configured on this Sprite; run install-worker-client on the broker host")
+    return cfg
+
+
+def not_a_worker(cfg, home=None):
+    # A worker is a fork of the template; it must never ask for workers of its own.
+    try:
+        name = ((home or Path.home()) / ".sprite-name").read_text().strip()
+    except OSError:
+        return
+    if name in cfg["reservedNames"] or name.startswith(cfg["workerPrefix"]):
+        raise Usage("Temporary workers cannot request workers")
+
+
+# --- pressure -----------------------------------------------------------------------------------
+
+
+def df_percent(used, available):
+    """df's Use%: used over used plus what an unprivileged user can still use, rounded up."""
+    total = used + available
+    return 0 if total <= 0 else -(-used * 100 // total)
+
+
+def gib_up(n):
+    """Bytes as GiB rounded up to a tenth, as df -h rounds."""
+    return -(-n * 10 // 2**30) / 10
+
+
+def disk_stats(path):
+    s = os.statvfs(path)
+    return {
+        "used": (s.f_blocks - s.f_bfree) * s.f_frsize,
+        "available": s.f_bavail * s.f_frsize,
+        "inodesUsed": s.f_files - s.f_ffree,
+        "inodesFree": s.f_ffree,
+    }
+
+
+def level_of(percent):
+    return 3 if percent >= BLOCK else 2 if percent >= OFFLOAD else 1 if percent >= RECLAIM else 0
+
+
+def pressure(disk, mem_total_kib, mem_used_kib, cpus, load1, profile, space_gib):
+    """Sprites 2 reclaims idle page cache, so MemAvailable reads low on an idle machine. Memory in
+    use is anonymous plus shared pages, not MemAvailable. Disk and inodes follow df's
+    rounding; the projection adds the space the profile's checkout would take here."""
+    disk_pct = df_percent(disk["used"], disk["available"])
+    inode_pct = df_percent(disk["inodesUsed"], disk["inodesFree"]) if disk["inodesUsed"] + disk["inodesFree"] else 0
+    need = space_gib * 2**30
+    projected_pct = 100 if need >= disk["available"] else df_percent(disk["used"] + need, disk["available"] - need)
+    mem_pct = round(100 * mem_used_kib / mem_total_kib, 1) if mem_total_kib else 0.0
+    cpu_ratio = round(load1 / cpus, 2) if cpus else 0.0
+    levels = {
+        "disk": level_of(disk_pct),
+        "inodes": level_of(inode_pct),
+        # A local run that would cross a line counts as already over it, but never as reclaim.
+        "projected": level_of(projected_pct) if projected_pct >= OFFLOAD else 0,
+        "memory": 2 if mem_pct >= 85 else 0,
+        "cpu": 2 if cpu_ratio >= 0.9 else 0,
+    }
+    level = max(levels.values())
+    return {
+        "profile": profile,
+        "diskUsedPercent": disk_pct,
+        "diskUsedGiB": gib_up(disk["used"]),
+        "diskAvailableGiB": gib_up(disk["available"]),
+        "inodesUsedPercent": inode_pct,
+        "projectedDiskUsedPercent": projected_pct,
+        "profileSpaceGiB": space_gib,
+        "memoryUsedPercent": mem_pct,
+        "load1PerCpu": cpu_ratio,
+        "level": LEVELS[level],
+        "reasons": [k for k, v in levels.items() if v],
+        "recommended": "worker" if level >= 2 else "local",
+    }
+
+
+def local_pressure(profile, space_gib):
+    info = dict(
+        (k, int(v.split()[0]))
+        for k, v in (
+            line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines() if ":" in line
+        )
+    )
+    used = info.get("AnonPages", 0) + info.get("Shmem", 0)
+    return pressure(
+        disk_stats(Path.home()),
+        info.get("MemTotal", 0),
+        used,
+        len(os.sched_getaffinity(0)),
+        os.getloadavg()[0],
+        profile,
+        space_gib,
+    )
+
+
+# --- outbox and inbox ---------------------------------------------------------------------------
+
+
+def ensure_root(root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / "inbox").mkdir(mode=0o700, exist_ok=True)
+
+
+def answer(rid, root):
+    try:
+        return json.loads((root / "inbox" / (rid + ".json")).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def read_outbox(root):
+    try:
+        data = json.loads((root / "outbox.json").read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return []
+    requests = data.get("requests") if isinstance(data, dict) else None
+    return [r for r in requests or [] if isinstance(r, dict)]
+
+
+def write_outbox(requests, root):
+    body = json.dumps({"v": VERSION, "requests": requests}, separators=(",", ":"))
+    if len(body.encode()) > MAX_OUTBOX:
+        raise Usage("Outbox full; wait for pending requests to finish")
+    tmp = root / "outbox.json.tmp"
+    with open(tmp, "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+        f.write(body)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(root / "outbox.json")
+
+
+def locked(root, fn):
+    with open(root / "outbox.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return fn()
+
+
+def validate(request, cfg):
+    action = request["action"]
+    if action not in ACTIONS:
+        raise Usage("Unknown action")
+    if action in ("acquire", "resize") and request.get("profile") not in cfg["profileSpaceGiB"]:
+        raise Usage("PROFILE must be one of " + ", ".join(cfg["profileSpaceGiB"]))
+    if action in ("prepare", "run", "gate") and not SHA.fullmatch(request.get("sha", "")):
+        raise Usage("SHA must be a full 40-character pushed commit")
+    if action == "gate" and not PR.fullmatch(request.get("pr", "")):
+        raise Usage("PR must be a positive number")
+    if action == "run":
+        argv = request.get("argv") or []
+        if not argv or len(argv) > MAX_ARGV:
+            raise Usage(f"COMMAND needs 1 to {MAX_ARGV} arguments")
+        if any(len(a) > MAX_ARG or not PRINTABLE.fullmatch(a) for a in argv):
+            raise Usage(f"Each argument: printable ASCII, at most {MAX_ARG} characters")
+        if len(json.dumps(argv)) > MAX_ARGV_BYTES:
+            raise Usage("COMMAND too long")
+        for denied, message in cfg["deniedRunArguments"].items():
+            if any(denied in a for a in argv):
+                raise Usage(message)
+
+
+def submit(request, cfg, root):
+    """Adds the request to the outbox, dropping requests that already have a final answer."""
+    validate(request, cfg)
+    ensure_root(root)
+
+    def update():
+        pending = [r for r in read_outbox(root) if (answer(r.get("id", ""), root) or {}).get("state") not in FINAL]
+        if len(pending) >= MAX_PENDING:
+            raise Usage("Too many pending requests on this Sprite; wait for them first")
+        pending.append(request)
+        write_outbox(pending, root)
+
+    locked(root, update)
+
+
+def forget(rid, root):
+    locked(root, lambda: write_outbox([r for r in read_outbox(root) if r.get("id") != rid], root))
+
+
+def wait(rid, timeout, root, host_label, sleep=time.sleep, clock=time.monotonic):
+    deadline = clock() + timeout
+    announced = False
+    while True:
+        got = answer(rid, root)
+        state = (got or {}).get("state")
+        if state in FINAL:
+            forget(rid, root)
+            return got
+        if state == "accepted" and not announced:
+            print(f"worker: request {rid} accepted by {host_label}", file=sys.stderr, flush=True)
+            announced = True
+        if clock() >= deadline:
+            return {"id": rid, "state": "pending", "hint": f"worker result {rid}"}
+        sleep(POLL_SECONDS)
+
+
+def exit_code(response):
+    state = response.get("state")
+    if state not in FINAL:  # pending here, or accepted and still running
+        return 75
+    if state != "done":
+        return 1
+    result = response.get("result") or {}
+    if response.get("action") in ("run", "gate", "prepare", "wait") and isinstance(result.get("exit"), int):
+        return min(max(result["exit"], 0), 255)
+    return 0
+
+
+def latest_for(thread, root):
+    best = None
+    for path in (root / "inbox").glob("*.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if data.get("thread") == thread and (best is None or data.get("at", "") > best.get("at", "")):
+            best = data
+    return best
+
+
+# --- command line --------------------------------------------------------------------------------
+
+
+def parse(argv, cfg):
+    if not argv or argv[0] in ("-h", "--help"):
+        raise Usage(__doc__)
+    action, rest = argv[0], argv[1:]
+    request = {"action": action}
+    if action == "status":
+        if len(rest) > 1 or (rest and rest[0] not in cfg["profileSpaceGiB"]):
+            raise Usage("worker status [PROFILE]")
+        request["profile"] = rest[0] if rest else cfg["defaultProfile"]
+        return request
+    if action == "result":
+        if len(rest) > 1 or (rest and not re.fullmatch(r"[0-9a-f]{32}", rest[0])):
+            raise Usage("worker result [ID]")
+        request["id"] = rest[0] if rest else None
+        return request
+    if action == "acquire":
+        link = "--link" in rest
+        rest = [a for a in rest if a != "--link"]
+        if len(rest) > 1:
+            raise Usage("worker acquire [PROFILE] [--link]")
+        request.update(profile=rest[0] if rest else cfg["defaultProfile"], link=link)
+    elif action == "resize":
+        if len(rest) != 1:
+            raise Usage("worker resize PROFILE")
+        request["profile"] = rest[0]
+    elif action == "prepare":
+        if len(rest) != 1:
+            raise Usage("worker prepare SHA")
+        request["sha"] = rest[0]
+    elif action == "run":
+        if len(rest) < 3 or rest[1] != "--":
+            raise Usage("worker run SHA -- COMMAND ...")
+        request.update(sha=rest[0], argv=rest[2:])
+    elif action == "gate":
+        if len(rest) != 2:
+            raise Usage("worker gate PR SHA")
+        request.update(pr=rest[0], sha=rest[1])
+    elif action in ("wait", "release"):
+        if rest:
+            raise Usage(f"worker {action}")
+    else:
+        raise Usage("Unknown action; see worker --help")
+    return request
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    try:
+        cfg = load_config()
+        root = Path(cfg["root"])
+        request = parse(argv, cfg)
+        action = request["action"]
+        if action == "status":
+            ensure_root(root)
+            thread = os.environ.get("T3CODE_THREAD_ID", "")
+            last = latest_for(thread, root) if THREAD.fullmatch(thread) else None
+            print(json.dumps({
+                "pressure": local_pressure(request["profile"], cfg["profileSpaceGiB"][request["profile"]]),
+                "pending": len([r for r in read_outbox(root) if r.get("thread") == thread]),
+                "worker": (last or {}).get("worker"),
+                "lastAnswer": {k: (last or {}).get(k) for k in ("id", "action", "state", "at")} if last else None,
+            }))
+            return 0
+        thread = thread_id()
+        not_a_worker(cfg)
+        if action == "result":
+            got = answer(request["id"], root) if request["id"] else latest_for(thread, root)
+            if not got:
+                fail("No answer yet")
+            print(json.dumps(got))
+            return exit_code(got)
+        request.update(v=VERSION, id=secrets.token_hex(16), thread=thread, createdAt=now())
+        submit(request, cfg, root)
+        response = wait(request["id"], TIMEOUTS[action], root, cfg["hostLabel"])
+        print(json.dumps(response))
+        return exit_code(response)
+    except Usage as e:
+        print(str(e), file=sys.stderr)
+        return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main())

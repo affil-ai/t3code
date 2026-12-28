@@ -1,0 +1,9 @@
+import "vite-plus/test/config";
+import { defineConfig } from "vite-plus";
+
+export default defineConfig({
+  test: {
+    include: ["src/**/*.test.ts"],
+    testTimeout: 15_000,
+  },
+});

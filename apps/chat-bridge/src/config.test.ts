@@ -18,9 +18,9 @@ it("reads each machine's read-only base, reloads it without a restart and refuse
   assert.deepStrictEqual(running.readOnlyBases, readOnlyBases);
   for (const bad of [
     [],
-    { "env-a": "office-job-base" },
+    { "env-a": "job-base" },
     { "env-a": { ...entry, commit: "87bcbad2a6" } },
-    { "env-a": { ...entry, commit: "refs/tags/office-job-base" } },
+    { "env-a": { ...entry, commit: "refs/tags/job-base" } },
     { "env-a": { ...entry, readyFile: "ready" } },
   ])
     assert.throws(() => parseConfig({ ...raw, readOnlyBases: bad }), /readOnlyBases/);
@@ -146,14 +146,20 @@ it("routes direct messages to a project, in a new worktree when dmWorktreeFrom i
   assert.throws(() => parseConfig({ ...base, dmWorktreeFrom: "dev" }), /dmWorktreeFrom/);
 });
 
-it("uses Socket Mode for Slack unless told to read Office's relay", () => {
+it("defaults to a local socket with no integration and separates access from transport", () => {
   const base = { t3Url: "http://x", channelProjects: [], allowedUserIds: [] };
-  assert.strictEqual(parseConfig(base).slack.transport, "socket");
-  assert.strictEqual(
-    parseConfig({ ...base, slack: { transport: "office-relay" } }).slack.transport,
-    "office-relay",
-  );
-  assert.throws(() => parseConfig({ ...base, slack: { transport: "http" } }), /slack.transport/);
+  const config = parseConfig(base);
+  assert.isUndefined(config.peer);
+  assert.strictEqual(config.slack.transport, "socket");
+  assert.strictEqual(config.slack.eligibility, "workspace");
+  assert.throws(() => parseConfig({ ...base, slack: { transport: "relay" } }), /slack.transport/);
+  assert.throws(() => parseConfig({ ...base, slack: { eligibility: "guest" } }), /eligibility/);
+  const explicit = parseConfig({
+    ...base,
+    slack: { eligibility: "person", noReactionUserIds: ["U1"] },
+  });
+  assert.strictEqual(explicit.slack.eligibility, "person");
+  assert.deepStrictEqual(explicit.slack.noReactionUserIds, ["U1"]);
 });
 
 it("ignores legacy Slack machine buttons without losing the other settings", () => {
@@ -162,11 +168,11 @@ it("ignores legacy Slack machine buttons without losing the other settings", () 
     channelProjects: [],
     allowedUserIds: [],
     slack: {
-      transport: "office-relay",
+      transport: "socket",
       threadConnections: { targets: ["web", "shared"], via: { fly: "Fly 1", other: "Other" } },
     },
   });
-  assert.strictEqual(config.slack.transport, "office-relay");
+  assert.strictEqual(config.slack.transport, "socket");
   assert.notProperty(config.slack, "threadConnections");
 });
 
@@ -311,14 +317,38 @@ it("applies a changed config's routing in place and keeps the old one when the f
   NodeFS.rmSync(dir, { recursive: true });
 });
 
-it("allows Slack channels to opt into routing Office starts", () => {
-  const parse = (routeOffice: unknown) =>
+it("allows Slack channels to opt into routing peer starts", () => {
+  const parse = (routePeer: unknown) =>
     parseConfig({
       t3Url: "http://localhost",
       allowedUserIds: [],
-      channelProjects: [{ channelId: "C1", projectId: "shared", routeOffice }],
+      channelProjects: [{ channelId: "C1", projectId: "shared", routePeer }],
     });
-  assert.isTrue(parse(true).channelProjects[0]?.routeOffice);
-  assert.isUndefined(parse(false).channelProjects[0]?.routeOffice);
-  assert.throws(() => parse("true"), /routeOffice/);
+  assert.isTrue(parse(true).channelProjects[0]?.routePeer);
+  assert.isUndefined(parse(false).channelProjects[0]?.routePeer);
+  assert.throws(() => parse("true"), /routePeer/);
+});
+
+it("makes HTTP delivery explicit and rejects invalid receiver ports", () => {
+  const read = (slack: unknown) =>
+    parseConfig({ t3Url: "http://x", channelProjects: [], allowedUserIds: [], slack }).slack;
+  assert.strictEqual(read({ transport: "http" }).httpPort, 3940);
+  assert.strictEqual(read({ transport: "http", httpPort: 4301 }).httpPort, 4301);
+  for (const httpPort of [0, 65536, 1.5, "3000"])
+    assert.throws(() => read({ transport: "http", httpPort }), /httpPort/);
+  assert.throws(() => read({ httpPort: 4301 }), /httpPort/);
+});
+
+it("does not accept conflicting personal routes", () => {
+  const one = { userId: "U1", environmentId: "sandbox", projectId: "project" };
+  const read = (other: unknown) =>
+    parseConfig({
+      t3Url: "http://x",
+      channelProjects: [],
+      allowedUserIds: [],
+      dmMachines: [one, other],
+    });
+  assert.throws(() => read({ ...one, userId: "U2" }), /unique environment/);
+  assert.throws(() => read({ ...one, environmentId: "other" }), /unique Slack user/);
+  assert.lengthOf(read({ environmentId: "unassigned", projectId: "p" }).dmMachines, 2);
 });

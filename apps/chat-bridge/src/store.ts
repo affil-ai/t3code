@@ -8,7 +8,9 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 
+import { migratePeerNames } from "./legacyPeer.ts";
 import type { ModelSelection } from "./modelCommand.ts";
+import { isPrivateChat } from "./platform.ts";
 import type { Asked } from "./questions.ts";
 
 export interface Binding {
@@ -66,7 +68,7 @@ export interface AskedRecord {
   readonly chatThreadKey: string;
   readonly threadId: string;
   readonly asked: Asked;
-  /** The chat message that shows the question; empty until it is posted. */
+  /** Legacy block message reference. Text questions use per-question send receipts. */
   readonly messageId: string;
   /** False until the question reaches the chat, so a failed post is tried again. */
   readonly posted: boolean;
@@ -82,16 +84,12 @@ export interface ScheduleWake {
   readonly skipped: boolean;
 }
 
-/** The pull requests a reply the bridge posted in Slack named, kept until Office has them. */
-export interface SlackReplyReceipt {
-  /** The post's delivery identity and conversation, so a post saved twice is reported once. */
-  readonly key: string;
-  readonly environmentId: string;
-  readonly threadId: string;
+/** A send that may or may not have reached its chat, kept until someone checks. */
+export interface HeldSend {
+  readonly eventId: string;
   readonly chatThreadKey: string;
-  readonly pullRequests: ReadonlyArray<{ readonly repo: string; readonly number: number }>;
   /** Epoch ms. */
-  readonly postedAt: number;
+  readonly at: number;
 }
 
 /** A Slack message saved before the bridge acts on it, so a crash or a T3 failure cannot lose it. */
@@ -223,21 +221,13 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
       old_thread_id TEXT NOT NULL,
       thread_id TEXT NOT NULL
     );
-    -- Requests handed to a run whose platform has not yet been told so. Office finishes only the
+    -- Requests handed to a run whose platform has not yet been told so. A peer finishes only the
     -- requests it was told about, so a restart tells it before the run's end is reported.
     CREATE TABLE IF NOT EXISTS owed_dispatch (
       event_id TEXT PRIMARY KEY,
       chat_thread_key TEXT NOT NULL,
       run_id TEXT NOT NULL
     );
-    -- Rows from Office's Slack relay: 'started' once a try began, 'handled' once done, so a
-    -- restart neither replays a handled row nor lets the Chat SDK's dedupe drop an unfinished one.
-    CREATE TABLE IF NOT EXISTS slack_relay_row (
-      row_id TEXT PRIMARY KEY,
-      state TEXT NOT NULL,
-      at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS slack_relay_row_at ON slack_relay_row (at);
     -- How far each bound thread's activity has been read for runs T3 starts with a
     -- notification, which the chat is owed; see \`Bridge.watchNotifications\`.
     CREATE TABLE IF NOT EXISTS notification_cursor (
@@ -254,19 +244,15 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
       skipped INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (environment_id, scheduled_task_id)
     );
-    -- Pull requests named in the bridge's confirmed Slack replies, as JSON [{repo, number}], until
-    -- Office takes them; never the reply's text. See office/slackReplies.ts.
-    CREATE TABLE IF NOT EXISTS slack_reply_receipt (
-      receipt_key TEXT PRIMARY KEY,
-      environment_id TEXT NOT NULL,
-      thread_id TEXT NOT NULL,
+    -- Each post by its delivery id and destination: 'sending' from just before the call, then
+    -- 'sent', or 'held' when it may have arrived without a confirmation. A refused one is removed.
+    CREATE TABLE IF NOT EXISTS outbound_send (
+      event_id TEXT NOT NULL,
       chat_thread_key TEXT NOT NULL,
-      pull_requests TEXT NOT NULL,
-      posted_at INTEGER NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      retry_at INTEGER NOT NULL
+      state TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      PRIMARY KEY (event_id, chat_thread_key)
     );
-    CREATE INDEX IF NOT EXISTS slack_reply_receipt_due ON slack_reply_receipt (retry_at);
   `);
   // Databases made before threads could be muted, or replies knew who asked.
   addColumn(db, "binding", "muted", "INTEGER NOT NULL DEFAULT 0");
@@ -279,10 +265,19 @@ export function ensureSchema(db: NodeSqlite.DatabaseSync): void {
   addColumn(db, "binding", "model_switched", "INTEGER NOT NULL DEFAULT 0");
   // A claimed reply is being answered; posted_at waits for delivery, so a crash in between resumes it.
   addColumn(db, "owed_reply", "claimed", "INTEGER NOT NULL DEFAULT 0");
+  db.exec("CREATE INDEX IF NOT EXISTS owed_reply_thread ON owed_reply (thread_id)");
   // Questions saved before this column were posted when saved.
   addColumn(db, "question", "posted", "INTEGER NOT NULL DEFAULT 1");
   // Feedback buttons were tried and removed (2026-11-04).
   db.exec("DROP TABLE IF EXISTS feedback");
+  migratePeerNames(db);
+  // Threads bound to a private conversation before that was recorded.
+  for (const row of db.prepare("SELECT thread_id, chat_thread_key FROM binding").all())
+    if (isPrivateChat(String(row.chat_thread_key)))
+      db.prepare("INSERT OR IGNORE INTO bridge_meta (key, value) VALUES (?, ?)").run(
+        privateThreadKey(String(row.thread_id)),
+        String(row.chat_thread_key),
+      );
 }
 
 function migrateBindingGroups(db: NodeSqlite.DatabaseSync): void {
@@ -345,6 +340,9 @@ function addColumn(db: NodeSqlite.DatabaseSync, table: string, column: string, t
   }
 }
 
+/** Marks a thread that holds a private conversation, even after that conversation has left it. */
+const privateThreadKey = (threadId: string): string => `private_thread:${threadId}`;
+
 const fromRow = (row: Record<string, unknown>): Binding => ({
   chatThreadKey: String(row.chat_thread_key),
   channelId: String(row.channel_id),
@@ -369,13 +367,18 @@ export class BridgeStore {
   private readonly now: () => number;
   /**
    * Called after each binding row is saved, inside the caller's transaction;
-   * it must not throw or touch the database (Office's reporter defers its work).
+   * it must not throw or touch the database (a reporter defers its work).
    */
   onBindingSaved: (() => void) | undefined;
 
   constructor(db: NodeSqlite.DatabaseSync, now: () => number = Date.now) {
     this.db = db;
     this.now = now;
+  }
+
+  /** The open database, for a module that keeps its own tables beside these. */
+  get database(): NodeSqlite.DatabaseSync {
+    return this.db;
   }
 
   /** Runs `run` in one transaction, or inside the one already open. */
@@ -416,6 +419,16 @@ export class BridgeStore {
       .map((row) => this.seed(String(row.chat_thread_key))!);
   }
 
+  /**
+   * The seeds that continue in one thread with this one: its chat's, except that a private
+   * conversation continues alone.
+   */
+  seedGroup(seed: ConversationSeed): Array<ConversationSeed> {
+    return isPrivateChat(seed.chatThreadKey)
+      ? [seed]
+      : this.seeds(seed.chatId).filter((each) => !isPrivateChat(each.chatThreadKey));
+  }
+
   seedKeys(prefix: string): Array<string> {
     return this.db
       .prepare(
@@ -447,7 +460,7 @@ export class BridgeStore {
   /** Publish every destination and its import receipt in the same transaction as removing the seeds. */
   consumeSeed(source: ConversationSeed, binding: Binding): void {
     this.transaction(() => {
-      for (const seed of this.seeds(source.chatId)) {
+      for (const seed of this.seedGroup(source)) {
         const existing = this.binding(seed.chatThreadKey);
         if (existing && existing.threadId !== binding.threadId)
           throw new Error("Seed destination is already bound to another thread.");
@@ -465,15 +478,17 @@ export class BridgeStore {
             "INSERT INTO seed_receipt (chat_thread_key, chat_id, old_thread_id, thread_id) VALUES (?, ?, ?, ?)",
           )
           .run(seed.chatThreadKey, seed.chatId, seed.oldThreadId, binding.threadId);
+        this.db
+          .prepare("DELETE FROM conversation_seed WHERE chat_thread_key = ?")
+          .run(seed.chatThreadKey);
       }
       this.setSync(binding.threadId, source.sync);
-      this.db.prepare("DELETE FROM conversation_seed WHERE chat_id = ?").run(source.chatId);
     });
   }
 
   /**
    * The chat's own model selection the bound thread last followed, such as
-   * Office's picker. A follow-up switches the thread only when the chat's
+   * a peer's picker. A follow-up switches the thread only when the chat's
    * selection changes from this, so a `!model` switch since then stands.
    */
   followedModel(chatThreadKey: string): ModelSelection | undefined {
@@ -555,11 +570,60 @@ export class BridgeStore {
       .run(chatThreadKey, chatThreadKey);
   }
 
+  /** Every conversation a post here goes to: the synced ones, and never a private one's or to one. */
   recipients(chatThreadKey: string): Array<string> {
     const binding = this.binding(chatThreadKey);
-    return binding !== undefined && this.synced(binding.threadId)
-      ? this.bindingsForThread(binding.threadId).map((each) => each.chatThreadKey)
+    return binding !== undefined && !isPrivateChat(chatThreadKey) && this.synced(binding.threadId)
+      ? this.bindingsForThread(binding.threadId)
+          .map((each) => each.chatThreadKey)
+          .filter((key) => !isPrivateChat(key))
       : [chatThreadKey];
+  }
+
+  /** The thread's conversations by who sees the same answers; more than one means audiences differ. */
+  audiences(threadId: string): Array<ReadonlyArray<string>> {
+    const groups = new Map<string, ReadonlyArray<string>>();
+    for (const { chatThreadKey } of this.bindingsForThread(threadId)) {
+      const group = this.recipients(chatThreadKey);
+      groups.set(group.join("\n"), group);
+    }
+    return [...groups.values()];
+  }
+
+  /**
+   * The conversations a run was started or joined for, saved when it was handed over. Empty for
+   * a run no conversation here asked for, or one the bridge doesn't know.
+   */
+  runAudience(runId: string): Array<string> {
+    const keys = this.db
+      .prepare("SELECT chat_thread_key FROM owed_reply WHERE run_id = ? ORDER BY rowid")
+      .all(runId)
+      .map((row) => String(row.chat_thread_key));
+    if (keys.length > 0) return keys;
+    const continued = this.meta(`run_continues:${runId}`);
+    return continued === undefined ? [] : this.runAudience(continued);
+  }
+
+  /** Every conversation a run in this thread was ever for, whether or not it is still bound. */
+  askedFrom(threadId: string): Array<string> {
+    return this.db
+      .prepare("SELECT DISTINCT chat_thread_key FROM owed_reply WHERE thread_id = ?")
+      .all(threadId)
+      .map((row) => String(row.chat_thread_key));
+  }
+
+  /** T3 continued a run in a new one after a restart; it has the same audience. */
+  continueRun(runId: string, continuedIn: string): void {
+    if (runId !== continuedIn) this.setMeta(`run_continues:${continuedIn}`, runId);
+  }
+
+  /** The private conversation this thread holds or once held, or whose work it was told. */
+  privateOwner(threadId: string): string | undefined {
+    return this.meta(privateThreadKey(threadId));
+  }
+
+  markPrivate(threadId: string, chatThreadKey: string): void {
+    this.setMeta(privateThreadKey(threadId), chatThreadKey);
   }
 
   /**
@@ -612,6 +676,8 @@ export class BridgeStore {
         this.now(),
       );
     if (Number(saved.changes) > 0) {
+      if (isPrivateChat(binding.chatThreadKey))
+        this.markPrivate(binding.threadId, binding.chatThreadKey);
       try {
         this.onBindingSaved?.();
       } catch {
@@ -683,7 +749,14 @@ export class BridgeStore {
     if (this.binding(to) !== undefined) return false;
     this.db.exec("BEGIN");
     try {
-      for (const table of ["binding", "thread_context", "owed_reply", "inbox", "question"]) {
+      for (const table of [
+        "binding",
+        "thread_context",
+        "owed_reply",
+        "inbox",
+        "question",
+        "outbound_send",
+      ]) {
         this.db
           .prepare(`UPDATE ${table} SET chat_thread_key = ? WHERE chat_thread_key = ?`)
           .run(to, from);
@@ -786,6 +859,13 @@ export class BridgeStore {
     return row === undefined ? undefined : String(row.value);
   }
 
+  metaKeys(prefix: string): Array<string> {
+    return this.db
+      .prepare("SELECT key FROM bridge_meta WHERE substr(key, 1, ?) = ?")
+      .all(prefix.length, prefix)
+      .map((row) => String(row.key));
+  }
+
   deleteMeta(key: string): void {
     this.db.prepare("DELETE FROM bridge_meta WHERE key = ?").run(key);
   }
@@ -857,41 +937,55 @@ export class BridgeStore {
     );
   }
 
-  /** True once the relayed Slack row was handled (or given up on). */
-  relayRowHandled(rowId: string): boolean {
-    return (
-      this.db
-        .prepare("SELECT 1 FROM slack_relay_row WHERE row_id = ? AND state = 'handled'")
-        .get(rowId) !== undefined
-    );
-  }
-
-  /** Records that a try of the relayed row is starting; true when an earlier try already started. */
-  beginRelayRow(rowId: string): boolean {
+  /**
+   * Records that this post is about to be sent. Returns what an earlier try left: nothing, or
+   * `sent`, `held`, or `sending` when that try never learned how it ended.
+   */
+  beginSend(eventId: string, chatThreadKey: string): "sending" | "sent" | "held" | undefined {
     return this.transaction(() => {
-      const earlier =
-        this.db.prepare("SELECT 1 FROM slack_relay_row WHERE row_id = ?").get(rowId) !== undefined;
-      this.db
-        .prepare(
-          `INSERT INTO slack_relay_row (row_id, state, at) VALUES (?, 'started', ?)
-            ON CONFLICT (row_id) DO NOTHING`,
-        )
-        .run(rowId, this.now());
-      return earlier;
+      const earlier = this.db
+        .prepare("SELECT state FROM outbound_send WHERE event_id = ? AND chat_thread_key = ?")
+        .get(eventId, chatThreadKey)?.state;
+      if (earlier === undefined)
+        this.db
+          .prepare(
+            "INSERT INTO outbound_send (event_id, chat_thread_key, state, at) VALUES (?, ?, 'sending', ?)",
+          )
+          .run(eventId, chatThreadKey, this.now());
+      return earlier as "sending" | "sent" | "held" | undefined;
     });
   }
 
-  /** Records the relayed row as handled, and forgets rows older than `keepMs`. */
-  finishRelayRow(rowId: string, keepMs: number): void {
-    this.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO slack_relay_row (row_id, state, at) VALUES (?, 'handled', ?)
-            ON CONFLICT (row_id) DO UPDATE SET state = 'handled', at = excluded.at`,
-        )
-        .run(rowId, this.now());
-      this.db.prepare("DELETE FROM slack_relay_row WHERE at < ?").run(this.now() - keepMs);
-    });
+  endSend(eventId: string, chatThreadKey: string, state: "sent" | "held"): void {
+    this.db
+      .prepare(
+        "UPDATE outbound_send SET state = ?, at = ? WHERE event_id = ? AND chat_thread_key = ?",
+      )
+      .run(state, this.now(), eventId, chatThreadKey);
+  }
+
+  /** The chat refused the post, so the next try is a first one. */
+  forgetSend(eventId: string, chatThreadKey: string): void {
+    this.db
+      .prepare("DELETE FROM outbound_send WHERE event_id = ? AND chat_thread_key = ?")
+      .run(eventId, chatThreadKey);
+  }
+
+  /** Posts that may not have arrived, oldest first. They are never sent again by themselves. */
+  heldSends(): Array<HeldSend> {
+    return this.db
+      .prepare("SELECT * FROM outbound_send WHERE state = 'held' ORDER BY at, rowid")
+      .all()
+      .map((row) => ({
+        eventId: String(row.event_id),
+        chatThreadKey: String(row.chat_thread_key),
+        at: Number(row.at),
+      }));
+  }
+
+  /** Forgets confirmed posts from before `before` (epoch ms); held ones stay. */
+  pruneSends(before: number): void {
+    this.db.prepare("DELETE FROM outbound_send WHERE state = 'sent' AND at < ?").run(before);
   }
 
   /**
@@ -903,6 +997,8 @@ export class BridgeStore {
       this.db.prepare("DELETE FROM handled_message WHERE event_id = ?").run(eventId);
       this.db.prepare("DELETE FROM inbox WHERE event_id = ?").run(eventId);
       this.db.prepare("DELETE FROM thread_context WHERE event_id = ?").run(eventId);
+      // Its notice may be posted again; what else it caused was never undone.
+      this.db.prepare("DELETE FROM outbound_send WHERE event_id = ?").run(`notice:${eventId}`);
     });
   }
 
@@ -1022,6 +1118,14 @@ export class BridgeStore {
     return this.db
       .prepare("SELECT * FROM question WHERE request_id = ?")
       .all(requestId)
+      .map(questionFromRow);
+  }
+
+  /** A run can end before all parts of a question have been delivered. */
+  unpostedQuestions(): Array<AskedRecord> {
+    return this.db
+      .prepare("SELECT * FROM question WHERE closed = 0 AND posted = 0 ORDER BY rowid")
+      .all()
       .map(questionFromRow);
   }
 
@@ -1337,64 +1441,6 @@ export class BridgeStore {
           "UPDATE owed_reply SET posted_at = NULL, claimed = 0 WHERE run_id = ? AND chat_thread_key = ?",
         )
         .run(runId, chatThreadKey);
-  }
-
-  /** Saves a receipt, due at once; false when one with its key is still waiting. */
-  addSlackReplyReceipt(receipt: SlackReplyReceipt): boolean {
-    const saved = this.db
-      .prepare(
-        `INSERT INTO slack_reply_receipt
-          (receipt_key, environment_id, thread_id, chat_thread_key, pull_requests, posted_at, retry_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (receipt_key) DO NOTHING`,
-      )
-      .run(
-        receipt.key,
-        receipt.environmentId,
-        receipt.threadId,
-        receipt.chatThreadKey,
-        JSON.stringify(receipt.pullRequests),
-        receipt.postedAt,
-        receipt.postedAt,
-      );
-    return Number(saved.changes) > 0;
-  }
-
-  /** Receipts due at `now`, oldest due first, with their failed tries. */
-  dueSlackReplyReceipts(
-    now: number,
-    limit: number,
-  ): Array<SlackReplyReceipt & { readonly attempts: number }> {
-    return this.db
-      .prepare(
-        "SELECT * FROM slack_reply_receipt WHERE retry_at <= ? ORDER BY retry_at, rowid LIMIT ?",
-      )
-      .all(now, limit)
-      .map((row) => ({
-        key: String(row.receipt_key),
-        environmentId: String(row.environment_id),
-        threadId: String(row.thread_id),
-        chatThreadKey: String(row.chat_thread_key),
-        pullRequests: JSON.parse(String(row.pull_requests)) as SlackReplyReceipt["pullRequests"],
-        postedAt: Number(row.posted_at),
-        attempts: Number(row.attempts),
-      }));
-  }
-
-  /** When the next receipt is due, if one is waiting. */
-  nextSlackReplyReceiptAt(): number | undefined {
-    const at = this.db.prepare("SELECT MIN(retry_at) AS at FROM slack_reply_receipt").get()?.at;
-    return at === null || at === undefined ? undefined : Number(at);
-  }
-
-  retrySlackReplyReceipt(key: string, attempts: number, retryAt: number): void {
-    this.db
-      .prepare("UPDATE slack_reply_receipt SET attempts = ?, retry_at = ? WHERE receipt_key = ?")
-      .run(attempts, retryAt, key);
-  }
-
-  finishSlackReplyReceipt(key: string): void {
-    this.db.prepare("DELETE FROM slack_reply_receipt WHERE receipt_key = ?").run(key);
   }
 }
 

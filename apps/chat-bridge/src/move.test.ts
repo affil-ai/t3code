@@ -5,7 +5,15 @@ import * as NodePath from "node:path";
 
 import { assert, it } from "vite-plus/test";
 
-import { importMoved, isMovedSeed, moveBindings, movedHistoryNote, oldThreadsToSave, saveTail, tailText } from "./move.ts";
+import {
+  importMoved,
+  isMovedSeed,
+  moveBindings,
+  movedHistoryNote,
+  oldThreadsToSave,
+  saveTail,
+  tailText,
+} from "./move.ts";
 import { BridgeStore, ensureSchema, openDatabase } from "./store.ts";
 
 function seeded() {
@@ -22,33 +30,34 @@ function seeded() {
       createdByUserId: "U1",
     });
   bind("slack:C1:100.000100", "t-slack");
-  bind("office:chat9", "t-office");
-  bind("slack:C2:200.000200", "t-office");
+  bind("peer:chat9", "t-peer");
+  bind("slack:C2:200.000200", "t-peer");
   bind("linear:issue1", "t-linear");
   return { db, store };
 }
 
-it("moves Slack and Office conversations to seeds and leaves other platforms bound", () => {
+it("moves Slack and Peer conversations to seeds and leaves other platforms bound", () => {
   const { db, store } = seeded();
-  assert.deepStrictEqual(moveBindings(db, true), {
+  assert.deepStrictEqual(moveBindings(db, true, undefined, "peer"), {
     conversations: 2,
     seeds: 3,
-    withOfficeChat: 1,
+    withPeerChat: 1,
     skipped: 1,
   });
   assert.notStrictEqual(store.binding("slack:C1:100.000100"), undefined);
 
-  moveBindings(db, false);
+  moveBindings(db, false, undefined, "peer");
   assert.strictEqual(store.binding("slack:C1:100.000100"), undefined);
   assert.notStrictEqual(store.binding("linear:issue1"), undefined);
   const alone = store.seed("slack:C1:100.000100")!;
   assert.strictEqual(isMovedSeed(alone), true);
   assert.strictEqual(alone.oldThreadId, "t-slack");
-  // A Slack thread tied to an Office chat keeps that chat, so Office supplies its history.
-  assert.strictEqual(store.seed("slack:C2:200.000200")!.chatId, "chat9");
-  assert.strictEqual(store.seeds("chat9").length, 2);
+  // A linked group shares one local history and cannot be split.
+  assert.strictEqual(store.seed("slack:C2:200.000200")!.chatId, "moved:t-peer");
+  assert.strictEqual(store.seeds("moved:t-peer").length, 2);
 
-  assert.deepStrictEqual(oldThreadsToSave(db), ["t-slack"]);
+  assert.deepStrictEqual(oldThreadsToSave(db).toSorted(), ["t-peer", "t-slack"]);
+  saveTail(db, "t-peer", "linked history");
   saveTail(
     db,
     "t-slack",
@@ -108,6 +117,14 @@ it("moveBindings with an environment moves only that machine's conversations", (
   assert.strictEqual(counts.conversations, 1);
   assert.strictEqual(store.binding("slack:C1:100.000100"), undefined);
   assert.strictEqual(store.seed("slack:C1:100.000100")!.oldThreadId, "t-slack");
-  // The Office conversation is on another machine and keeps its thread.
+  // The Peer conversation is on another machine and keeps its thread.
   assert.notStrictEqual(store.binding("slack:C2:200.000200"), undefined);
+});
+
+it("does not detach a Slack root from an unavailable peer", () => {
+  const { db, store } = seeded();
+  assert.strictEqual(moveBindings(db, false).skipped, 2);
+  assert.strictEqual(store.binding("slack:C2:200.000200")?.threadId, "t-peer");
+  assert.strictEqual(store.binding("peer:chat9")?.threadId, "t-peer");
+  db.close();
 });

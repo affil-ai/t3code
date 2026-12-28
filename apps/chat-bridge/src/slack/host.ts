@@ -1,15 +1,15 @@
-// @effect-diagnostics globalFetch:off globalTimers:off -- A plain Node app; it does not use Effect.
+// @effect-diagnostics globalFetch:off globalTimers:off nodeBuiltinImport:off -- A plain Node app; it does not use Effect.
 /**
- * Slack on the shared `Chat` (see `chatHost.ts`): the Slack adapter, in Socket
- * Mode or fed by Office's relay, Slack messages as `InboundEvent`s, and what Chat SDK has no API for,
- * such as agent session status, Block Kit questions and file uploads with a
- * comment. Nothing here touches T3.
+ * Slack on the shared `Chat` (see `chatHost.ts`): its adapter, fed by the bridge's own receiver
+ * (`ingress.ts`), its messages as `InboundEvent`s, and the calls Chat SDK has no API for.
+ * Nothing here touches T3.
  */
+import type * as NodeSqlite from "node:sqlite";
+
 import { createSlackAdapter, type SlackAdapter, SlackFormatConverter } from "@chat-adapter/slack";
 import type { Chat, Logger, Message, MessageContext, Thread } from "chat";
 
 import type {
-  BlockMessage,
   EarlierMessage,
   EventFile,
   InboundEvent,
@@ -18,6 +18,7 @@ import type {
   MissedRequest,
   SessionState,
 } from "../bridge.ts";
+import type { BlockMessage } from "../platform.ts";
 import type { Deliver, Route } from "../chatHost.ts";
 import {
   slackErrorCode,
@@ -30,7 +31,17 @@ import {
 export { splitMarkdown };
 import { slackPosts, type SlackPost } from "./tables.ts";
 import type { InboundFile } from "../threads.ts";
-import { relayedWebhookVerifier } from "./relay.ts";
+import {
+  createSlackIngress,
+  type OpenSlackSocket,
+  type SlackIngress,
+  type SlackIngressTimers,
+  type SlackObservationKind,
+  slackReplay,
+  type SlackSignedProof,
+  slackSocketMode,
+} from "./ingress.ts";
+import { slackHttp } from "./http.ts";
 
 /** The `users.info` fields that tell a full member from a guest, a bot or another company's person. */
 interface SlackMember {
@@ -47,8 +58,9 @@ const NOT_MEMBER_CACHE_MS = 60 * 1000;
 
 /**
  * How Slack's events and button clicks reach the bridge: over its own Socket
- * Mode connection, or relayed by Office, which keeps the app's Request URLs and
- * verifies each request before the bridge reads it (see `relay.ts`).
+ * Mode connection (see `ingress.ts`), as signed requests to a loopback port
+ * behind a reverse proxy (see `http.ts`), or not at all, for a command that only
+ * calls Slack, such as `resend-slack`. None decides who may use the bridge.
  */
 export type SlackTransport =
   | {
@@ -56,12 +68,37 @@ export type SlackTransport =
       /** The app-level token (`xapp-…`) Socket Mode connects with. */
       readonly appToken: string;
     }
-  | { readonly kind: "office-relay" };
+  | {
+      readonly kind: "http";
+      /** The loopback port Slack's Request URLs are forwarded to. */
+      readonly port: number;
+      /** The app's signing secret, which every request is checked against. */
+      readonly signingSecret: string;
+    }
+  | { readonly kind: "outbound" };
 
 export interface SlackChatHostOptions {
   readonly botToken: string;
   readonly transport: SlackTransport;
+  /** Where the receiver saves each event before acknowledging it; `ingress.start` needs it. */
+  readonly database?: NodeSqlite.DatabaseSync | undefined;
   readonly onEvent: (event: InboundEvent) => Promise<InboundOutcome>;
+  /**
+   * Shown each verified channel event and app interaction, at least once; see `observable` for
+   * what is withheld. It sees every channel the bot is in, so it must apply its own allowlist.
+   */
+  readonly onObservation?: ((kind: SlackObservationKind, payload: unknown) => void) | undefined;
+  /**
+   * HTTP only. Offered each verified interaction as Slack signed it, except answers to the
+   * bridge's own questions. Return true only once a peer has durably queued it for an action it
+   * was granted; then it is neither observed nor handled here. See `SlackIngressOptions`.
+   */
+  readonly onSignedInteraction?: ((proof: SlackSignedProof) => boolean) | undefined;
+  /** Takes interactions the Chat SDK doesn't know, as `payload=…`; true when it was its own. */
+  readonly onInteraction?: ((body: string) => Promise<boolean>) | undefined;
+  /** Tests stand in for Slack's socket and the receiver's timers. */
+  readonly openSocket?: OpenSlackSocket | undefined;
+  readonly ingressTimers?: SlackIngressTimers | undefined;
   /** Tests point the Web API at an address that refuses connections. */
   readonly apiUrl?: string | undefined;
   /**
@@ -96,12 +133,13 @@ export interface SlackReaction {
 }
 
 export interface SlackChatHost {
-  readonly feedbackTarget: NonNullable<import("../platform.ts").ChatPlatform["feedbackTarget"]>;
   /**
    * Posts text and files. `confirmed` is false only when the text rode on an upload Slack hadn't
    * shown in the thread by the end of the wait.
    */
-  readonly post: (message: SlackOutboundMessage) => Promise<{ readonly confirmed: boolean }>;
+  readonly post: (
+    message: SlackOutboundMessage,
+  ) => Promise<{ readonly confirmed: boolean; readonly messageTs?: string | undefined }>;
   /** Adds a reaction; reacting twice with the same emoji is not an error. */
   readonly react: (reaction: SlackReaction) => Promise<void>;
   /**
@@ -111,6 +149,8 @@ export interface SlackChatHost {
   readonly setState: (chatThreadKey: string, state: SessionState, text: string) => Promise<void>;
   /** Sets the thread's title with `agents.sessions.rename`; skipped where Slack has no titles. */
   readonly rename: (chatThreadKey: string, title: string) => Promise<void>;
+  /** The workspace's address, such as `https://example.slack.com/`. */
+  readonly workspaceUrl: () => Promise<string>;
   /** Whether someone is a full member of this workspace: not a guest, a bot, or another company's. */
   readonly isWorkspaceMember: (userId: string) => Promise<boolean>;
   /** Whether someone is a person: any user Slack knows, guests and Slack Connect included, except bots and deleted users. */
@@ -120,10 +160,8 @@ export interface SlackChatHost {
    * organization (Slack Connect). Unknown or unreadable channels are not.
    */
   readonly isMemberChannel: (channelId: string) => Promise<boolean>;
-  /** Posts a message with blocks, such as a question with buttons; returns its `ts`. */
+  /** Posts the link to the T3 thread and returns the Slack timestamp. */
   readonly postBlocks: (message: BlockMessage) => Promise<string>;
-  /** Replaces a message posted with `postBlocks`. */
-  readonly updateBlocks: (message: BlockMessage & { readonly messageId: string }) => Promise<void>;
   /** The thread's messages before `messageId`, oldest first; none when the message starts the thread. */
   readonly history: (chatThreadKey: string, messageId: string) => Promise<Array<EarlierMessage>>;
   /** One message of the thread: who wrote it, whether that was the bot, and its text. */
@@ -146,7 +184,7 @@ export interface SlackChatHost {
   /**
    * Messages since `since`, oldest first: replies in the bound threads, and new
    * mentions or direct messages in the channels. An unreadable thread or channel
-   * is logged and skipped. Absent with Office's relay, which keeps every event.
+   * is logged and skipped. Absent when nothing is received.
    */
   readonly missedEvents: ((request: MissedRequest) => Promise<Array<InboundEvent>>) | undefined;
   /** Resolve a permalink from the message Slack returns, including bot-authored replies. */
@@ -192,10 +230,6 @@ export function mentionedUserIds(rawText: unknown, excludeId: string | undefined
 
 /** The fields of a Slack `conversations.replies` message the bridge reads. */
 export interface SlackRawMessage {
-  readonly metadata?: {
-    readonly event_type?: string;
-    readonly event_payload?: Record<string, unknown>;
-  };
   readonly ts?: string | undefined;
   readonly user?: string | undefined;
   readonly bot_id?: string | undefined;
@@ -213,37 +247,6 @@ export interface SlackRawMessage {
         readonly url_private_download?: string | undefined;
       }>
     | undefined;
-}
-
-export function feedbackTargetFromMessages(
-  messages: ReadonlyArray<SlackRawMessage>,
-  identity: { userId: string; botId?: string | undefined },
-  before: string,
-  direct = false,
-): { threadId: string; threadTs: string } | undefined {
-  const own = messages
-    .filter(
-      (message) =>
-        tsBefore(message.ts, before) &&
-        message.bot_id &&
-        (message.user === identity.userId || message.bot_id === identity.botId),
-    )
-    .toSorted((a, b) => Number(b.ts) - Number(a.ts));
-  for (const message of own) {
-    const threadId = message.metadata?.event_payload?.t3_thread_id;
-    if (
-      message.metadata?.event_type === "office_feedback_thread" &&
-      typeof threadId === "string" &&
-      threadId.length > 0 &&
-      threadId.length <= 200
-    ) {
-      if (direct && (Number(before) - Number(message.ts)) * 1000 > 48 * 60 * 60 * 1000)
-        return undefined;
-      return { threadId, threadTs: message.ts! };
-    }
-    if (direct) return undefined;
-  }
-  return undefined;
 }
 
 function isSlackFileUrl(url: string): boolean {
@@ -435,29 +438,27 @@ export function createSlackHost(options: SlackChatHostOptions): {
   readonly adapter: SlackAdapter;
   readonly deliver: Deliver;
   readonly connect: (chat: Chat) => SlackChatHost;
+  /**
+   * Slack's receiver; undefined when nothing is received. Start it once the `Chat` runs
+   * and the core can take events, and close it before the database.
+   */
+  readonly ingress: SlackIngress | undefined;
 } {
   const transport = options.transport;
+  const logger = options.log ? redactingLogger(options.log) : quietLogger;
+  const replay = slackReplay();
   const slack: SlackAdapter = createSlackAdapter({
-    ...(transport.kind === "socket"
-      ? {
-          mode: "socket",
-          appToken: transport.appToken,
-          // Socket Mode does not use the HTTP signing secret.
-          signingSecret: "",
-        }
-      : {
-          // Webhook mode, but no HTTP route reaches it: rows come only from Office's
-          // relay, over the token-authenticated Office connection, after Office
-          // checked Slack's signature. So the body is taken as given.
-          mode: "webhook",
-          webhookVerifier: relayedWebhookVerifier,
-        }),
+    // The bridge receives Slack's events itself and hands them over once saved, so the adapter
+    // never opens a socket of its own, which would acknowledge them first.
+    mode: "webhook",
+    webhookVerifier: replay.verifier,
     botToken: options.botToken,
     ...(options.botUserId ? { botUserId: options.botUserId } : {}),
-    ...(options.apiUrl
-      ? { apiUrl: options.apiUrl, webClientOptions: { retryConfig: { retries: 0 } } }
-      : {}),
-    logger: options.log ? redactingLogger(options.log) : quietLogger,
+    ...(options.apiUrl ? { apiUrl: options.apiUrl } : {}),
+    // Only the bridge can tell a proven refusal from a lost acknowledgement.
+    // A transport retry below the delivery ledger could post the same text twice.
+    webClientOptions: { retryConfig: { retries: 0 }, rejectRateLimitedCalls: true },
+    logger,
     // Slack's agent experience: per-message DM threads, the stop button, session titles.
     agentView: true,
     // The T3 thread's title is the one title; the bridge sets it.
@@ -542,19 +543,35 @@ export function createSlackHost(options: SlackChatHostOptions): {
     return toEarlierMessages(raw, messageId, nameOf, download);
   };
 
-  let identity: Promise<{ userId: string; botId: string | undefined }> | undefined;
+  let identity:
+    | Promise<{ userId: string; botId: string | undefined; teamId: string; url: string }>
+    | undefined;
   const ownIdentity = () => {
     identity ??= slack.webClient.auth
       .test()
       .then((auth) => {
         if (!auth.user_id) throw new Error("Slack did not return the bot identity.");
-        return { userId: auth.user_id, botId: auth.bot_id };
+        return {
+          userId: auth.user_id,
+          botId: auth.bot_id,
+          teamId: auth.team_id ?? "",
+          url: auth.url ?? "",
+        };
       })
       .catch((error: unknown) => {
         identity = undefined;
         throw error;
       });
     return identity;
+  };
+  /** The workspace and app the bot token was issued for. */
+  const installation = async () => {
+    const own = await ownIdentity();
+    if (own.botId === undefined || own.teamId === "")
+      throw new Error("SLACK_BOT_TOKEN is not a workspace's bot token.");
+    const { bot } = await slack.webClient.bots.info({ bot: own.botId });
+    if (!bot?.app_id) throw new Error("Slack did not say which app the bot belongs to.");
+    return { teamId: own.teamId, appId: bot.app_id };
   };
   const message = async (chatThreadKey: string, messageId: string) => {
     const { channel } = slack.decodeThreadId(chatThreadKey);
@@ -597,65 +614,6 @@ export function createSlackHost(options: SlackChatHostOptions): {
         message.user === own.userId || (own.botId !== undefined && message.bot_id === own.botId),
     );
   };
-  const feedbackTarget: SlackChatHost["feedbackTarget"] = async (event) => {
-    const { channel, threadTs } = slack.decodeThreadId(event.chatThreadKey);
-    const threaded = Boolean(threadTs && tsBefore(threadTs, event.messageId));
-    if (!threaded && !channel.startsWith("D")) return undefined;
-    identity ??= slack.webClient.auth
-      .test()
-      .then((auth) => {
-        if (!auth.user_id) throw new Error("Slack did not return the bot identity.");
-        return { userId: auth.user_id, botId: auth.bot_id };
-      })
-      .catch((error: unknown) => {
-        identity = undefined;
-        throw error;
-      });
-    const own = await identity;
-    const messages: SlackRawMessage[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < HISTORY_PAGES; page++) {
-      const result = threaded
-        ? await slack.webClient.conversations.replies({
-            channel,
-            ts: threadTs!,
-            latest: event.messageId,
-            inclusive: false,
-            include_all_metadata: true,
-            limit: 200,
-            ...(cursor ? { cursor } : {}),
-          })
-        : await slack.webClient.conversations.history({
-            channel,
-            latest: event.messageId,
-            inclusive: false,
-            include_all_metadata: true,
-            limit: 200,
-            ...(cursor ? { cursor } : {}),
-          });
-      messages.push(...((result.messages ?? []) as SlackRawMessage[]));
-      cursor = result.response_metadata?.next_cursor || undefined;
-      if (!cursor) break;
-    }
-    // A partial ascending thread read could select an older agent, or miss a newer tagged post.
-    if (cursor) throw new Error("Slack feedback classification exceeded its page limit.");
-    const target = feedbackTargetFromMessages(messages, own, event.messageId, !threaded);
-    if (!target) return undefined;
-    const replyTs = threaded ? threadTs! : target.threadTs;
-    return {
-      threadId: target.threadId,
-      note: [
-        `Feedback source: Slack channel ${channel}, thread ${replyTs}, message ${event.messageId}.`,
-        "This is an agent feedback thread, not a bridge conversation. Your final answer is not posted automatically.",
-        "Reply as Office through Executor's Slack chatPostMessage tool, without a custom username, icon, or signature.",
-        threaded
-          ? `Post in channel ${channel} with thread_ts ${replyTs}.`
-          : `Post top-level in DM ${channel}, with metadata ${JSON.stringify({ event_type: "office_feedback_thread", event_payload: { t3_thread_id: target.threadId } })}.`,
-        `Include an Open in T3 footer for thread ${JSON.stringify(target.threadId)} using the environmentId from t3_environment_read.`,
-      ].join("\n"),
-    };
-  };
-
   const deliverBots = options.deliverBots ?? [];
   /**
    * One message as an inbound event, or nothing for the bot's own messages and those of bots
@@ -707,7 +665,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
     for (const each of [...(context?.skipped ?? []), message]) {
       // In a direct message every message is addressed and may start a thread. So may a
       // mention in a thread already followed, such as one whose first mention was cut short
-      // and relayed again: the core only reads the kind where nothing is bound yet.
+      // and handled again: the core only reads the kind where nothing is bound yet.
       const addressed = route === "mention" || route === "direct" || each.isMention === true;
       const kind = addressed ? "mention" : "follow_up";
       const event = await eventOf(thread.id, each, kind, addressed, botNames);
@@ -841,14 +799,13 @@ export function createSlackHost(options: SlackChatHostOptions): {
     const memberChannels = new Map<string, { member: boolean; until: number }>();
     const slackUser = async (userId: string) =>
       ((await slack.webClient.users.info({ user: userId })) as { user?: SlackMember }).user;
-    let ownTeam: string | undefined;
     /** Chat threads where Slack refused agent session calls; they use the legacy status. */
     const legacyThreads = new Set<string>();
     let legacyLogged = false;
     let legacyUnavailable = false;
     let stopWarned = false;
     /**
-     * The status text under the thread, as Office and Devin show it: Slack draws
+     * The status text under the thread, as Slack shows an assistant working: it draws
      * `loading_messages` beside the app's icon with a spinner. Empty clears it.
      */
     const setStatusText = async (channel: string, threadTs: string, text: string) => {
@@ -887,18 +844,25 @@ export function createSlackHost(options: SlackChatHostOptions): {
       post: async (message) => {
         const files = message.files ?? [];
         const { channel, threadTs } = slack.decodeThreadId(message.chatThreadKey);
+        // Keep the first accepted part as the stable receipt for this logical post.
+        let messageTs: string | undefined;
         const send = async (post: SlackPost) => {
           if ("markdown" in post) {
-            if (post.markdown !== "")
-              await chat.thread(message.chatThreadKey).post({ markdown: post.markdown });
+            if (post.markdown !== "") {
+              const posted = await chat
+                .thread(message.chatThreadKey)
+                .post({ markdown: post.markdown });
+              messageTs ??= posted?.id;
+            }
             return;
           }
-          await slack.webClient.chat.postMessage({
+          const posted = await slack.webClient.chat.postMessage({
             channel,
             ...(threadTs ? { thread_ts: threadTs } : {}),
             text: mrkdwn.toResponseUrlText({ markdown: post.fallback }),
             blocks: post.blocks as never,
           });
+          messageTs ??= posted.ts;
         };
         const posts = slackPosts(message.text);
         // With files, a last post in markdown goes on the upload as its comment; blocks can't.
@@ -906,7 +870,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
         const last = files.length > 0 && final && "markdown" in final ? final.markdown : "";
         if (last !== "") posts.pop();
         for (const post of posts) await send(post);
-        if (files.length === 0) return { confirmed: true };
+        if (files.length === 0) return { confirmed: true, messageTs };
         // The SDK uploads files and posts the text as two messages. Slack's
         // `initial_comment` puts the text on the file message itself, in mrkdwn.
         const comment = last.trim() === "" ? "" : mrkdwn.toResponseUrlText({ markdown: last });
@@ -932,7 +896,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
           { timeoutMs: FILE_SHARE_TIMEOUT_MS, intervalMs: FILE_SHARE_POLL_MS },
         );
         if (!waited) log("warn", `Slack hadn't shown ${ids.join(", ")} in ${channel} after 60 s.`);
-        return { confirmed: waited || comment === "" };
+        return { confirmed: waited || comment === "", messageTs };
       },
       react: async ({ chatThreadKey, messageId, emoji }) => {
         const { channel, threadTs } = slack.decodeThreadId(chatThreadKey);
@@ -999,17 +963,16 @@ export function createSlackHost(options: SlackChatHostOptions): {
         }
         await setStatusText(channel, threadTs, statusText);
       },
+      workspaceUrl: async () => (await ownIdentity()).url,
       isWorkspaceMember: async (userId) => {
         const cached = members.get(userId);
         if (cached !== undefined && cached.until > performance.now()) return cached.member;
-        ownTeam ??= String(
-          ((await slack.webClient.auth.test()) as { team_id?: string }).team_id ?? "",
-        );
+        const { teamId } = await ownIdentity();
         const user = await slackUser(userId);
         const member =
           user !== undefined &&
-          ownTeam !== "" &&
-          user.team_id === ownTeam &&
+          teamId !== "" &&
+          user.team_id === teamId &&
           user.deleted !== true &&
           user.is_bot !== true &&
           user.is_restricted !== true &&
@@ -1086,19 +1049,9 @@ export function createSlackHost(options: SlackChatHostOptions): {
         });
         return String(posted.ts ?? "");
       },
-      updateBlocks: async ({ chatThreadKey, messageId, text, blocks }) => {
-        const { channel } = slack.decodeThreadId(chatThreadKey);
-        await slack.webClient.chat.update({
-          channel,
-          ts: messageId,
-          text,
-          blocks: blocks as never,
-        });
-      },
       history,
       tookPart,
       message,
-      feedbackTarget,
       download,
       startThread: async (channel, text, replyTo) => {
         // A user id posts in the bot's DM with them, which needs only chat:write.
@@ -1118,7 +1071,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
         if (slack.decodeThreadId(chatThreadKey).channel.startsWith("D")) return;
         await chat.thread(chatThreadKey).subscribe();
       },
-      missedEvents: transport.kind === "office-relay" ? undefined : missedEvents,
+      missedEvents: transport.kind === "outbound" ? undefined : missedEvents,
       messageRoot: async (channel, ts, parent) => {
         const raw = await rawMessage(channel, ts, parent);
         return raw?.thread_ts ?? raw?.ts;
@@ -1126,7 +1079,35 @@ export function createSlackHost(options: SlackChatHostOptions): {
       messageEvent,
     };
   };
-  return { adapter: slack, deliver, connect };
+  const ingress =
+    transport.kind !== "outbound"
+      ? createSlackIngress({
+          database: options.database,
+          open:
+            transport.kind === "http"
+              ? slackHttp({
+                  port: transport.port,
+                  signingSecret: transport.signingSecret,
+                  log: logger,
+                  now: options.ingressTimers?.now,
+                })
+              : (options.openSocket ??
+                slackSocketMode({
+                  appToken: transport.appToken,
+                  apiUrl: options.apiUrl,
+                  log: logger,
+                })),
+          installation,
+          handler: (request, webhook) => slack.handleWebhook(request, webhook),
+          replay,
+          onInteraction: options.onInteraction,
+          onSignedInteraction: options.onSignedInteraction,
+          onObservation: options.onObservation,
+          log: logger,
+          timers: options.ingressTimers,
+        })
+      : undefined;
+  return { adapter: slack, deliver, connect, ingress };
 }
 
 const LOG_LINE_LIMIT = 500;

@@ -10,6 +10,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import type { ChannelRoute, PoolMachine, ThreadRoute } from "./platform.ts";
+import { parsePeerConfig, type PeerConfig } from "./peer/index.ts";
 import type { ReadOnlyBase } from "./readOnlyBase.ts";
 
 export interface BridgeConfig {
@@ -34,11 +35,7 @@ export interface BridgeConfig {
   readonly pools: Readonly<Record<string, ReadonlyArray<PoolMachine>>>;
   /** The pool direct messages without a `dmMachines` entry start on, in place of `dmEnvironmentId`. */
   readonly dmPool?: ReadonlyArray<PoolMachine> | undefined;
-  /**
-   * A file holding the thread id of the orchestrator on the bridge's T3 server. With it, chat
-   * threads get `orchestrator_ask`. Read on each call, so a new orchestrator needs no restart.
-   */
-  readonly orchestratorThreadFile?: string | undefined;
+  readonly peer?: PeerConfig | undefined;
   /**
    * Linked machines kept ready for direct messages, one person each. An entry with a `userId`
    * is that person's. Anyone else's first direct message takes a free unnamed one for good;
@@ -59,7 +56,7 @@ export interface BridgeConfig {
   readonly machines: Readonly<Record<string, MachineFiles>>;
   /**
    * Linked machines that keep a commit of links into a read-only checkout, by environment id. An
-   * Office job that only reads the repository starts its worktree from it there, while the
+   * read-only job that only reads the repository starts its worktree from it there, while the
    * machine confirms it; anywhere else it starts as its route says.
    */
   readonly readOnlyBases: Readonly<Record<string, ReadOnlyBase>>;
@@ -85,7 +82,7 @@ export interface BridgeConfig {
    * key, so every agent on the T3 server could call them.
    */
   readonly startTools: boolean;
-  /** Enable the signed-in Office fleet file and message relay. */
+  /** Enable the signed-in fleet file and message relay. */
   readonly threadMail?: boolean;
   /** For new threads; T3 caps it at what the login was granted. Omit for T3's default. */
   readonly runtimeMode?: string | undefined;
@@ -108,13 +105,11 @@ export interface BridgeConfig {
 }
 
 export interface SlackConfig {
-  /**
-   * `socket` (the default): the bridge's own Socket Mode connection, with
-   * SLACK_APP_TOKEN. `office-relay`: Office keeps the Slack app's Request URLs,
-   * verifies each request and stores it, and the bridge reads them over its
-   * Office connection; it needs no app token.
-   */
-  readonly transport: "socket" | "office-relay";
+  readonly transport: "socket" | "http";
+  readonly httpPort?: number;
+  /** Independent of the delivery mechanism. Default to full workspace members. */
+  readonly eligibility: "workspace" | "person";
+  readonly noReactionUserIds: ReadonlyArray<string>;
   /**
    * Other apps' bots whose messages reach the agent, by bot user id (U…) or bot id (B…).
    * Only in a Slack thread already bound to a T3 thread, as an aside: they never start a
@@ -136,7 +131,7 @@ export interface SlackConfig {
 }
 
 export interface LinearConfig {
-  /** The app's name in Linear, as people @mention it, such as "office". */
+  /** The app's name in Linear, as people @mention it, such as "assistant". */
   readonly botName: string;
   /** The loopback port of the webhook server; public ingress forwards `webhookPath` to it. */
   readonly webhookPort: number;
@@ -265,14 +260,14 @@ function parseRoute(entry: unknown, pools: Pools = {}): ChannelRoute {
   )
     return fail("Each channelProjects entry needs channelId and projectId (or pool).");
   const match = optionalText(entry, "match");
-  if (entry.routeOffice !== undefined && typeof entry.routeOffice !== "boolean")
-    return fail("routeOffice must be boolean.");
+  if (entry.routePeer !== undefined && typeof entry.routePeer !== "boolean")
+    return fail("routePeer must be boolean.");
   const worktreeFrom = optionalText(entry, "worktreeFrom");
   const note = optionalText(entry, "note");
   return {
     channelId: entry.channelId,
     ...routeTarget(entry, pools, `channelProjects ${entry.channelId}`),
-    ...(entry.routeOffice === true ? { routeOffice: true } : {}),
+    ...(entry.routePeer === true ? { routePeer: true } : {}),
     ...(match === undefined ? {} : { match }),
     ...(worktreeFrom === undefined ? {} : { worktreeFrom }),
     ...(note === undefined ? {} : { note }),
@@ -356,7 +351,7 @@ function parseLinear(raw: unknown): LinearConfig | undefined {
   const teams = raw.teams ?? [];
   if (!Array.isArray(teams)) fail("linear.teams must be a list.");
   return {
-    botName: typeof raw.botName === "string" && raw.botName !== "" ? raw.botName : "office",
+    botName: typeof raw.botName === "string" && raw.botName !== "" ? raw.botName : "assistant",
     webhookPort: port as number,
     webhookPath: path as string,
     defaultRoute: parseThreadRoute(raw, "linear"),
@@ -375,13 +370,36 @@ function parseLinear(raw: unknown): LinearConfig | undefined {
 }
 
 function parseSlack(raw: unknown, pools: Pools = {}): SlackConfig {
-  if (raw === undefined) return { transport: "socket", deliverBots: [], adoptOwnThreads: false };
+  if (raw === undefined) raw = {};
   if (!isRecord(raw)) return fail("slack must be an object.");
-  const transport = raw.transport ?? "socket";
-  if (transport !== "socket" && transport !== "office-relay")
-    fail('slack.transport must be "socket" or "office-relay".');
+  if (raw.transport !== undefined && raw.transport !== "socket" && raw.transport !== "http")
+    return fail(
+      'slack.transport must be "socket" or "http". Migrate webhook delivery before switching.',
+    );
+  if (
+    raw.httpPort !== undefined &&
+    (raw.transport !== "http" ||
+      typeof raw.httpPort !== "number" ||
+      !Number.isInteger(raw.httpPort) ||
+      raw.httpPort < 1 ||
+      raw.httpPort > 65535)
+  )
+    return fail("slack.httpPort requires HTTP mode and a port number.");
+  if (
+    raw.eligibility !== undefined &&
+    raw.eligibility !== "workspace" &&
+    raw.eligibility !== "person"
+  )
+    return fail('slack.eligibility must be "workspace" or "person".');
   return {
-    transport: transport as SlackConfig["transport"],
+    ...(raw.transport === "http"
+      ? { transport: "http" as const, httpPort: Number(raw.httpPort ?? 3940) }
+      : { transport: "socket" as const }),
+    eligibility: raw.eligibility === "person" ? "person" : "workspace",
+    noReactionUserIds:
+      raw.noReactionUserIds === undefined
+        ? []
+        : stringList(raw.noReactionUserIds, "slack.noReactionUserIds"),
     deliverBots:
       raw.deliverBots === undefined ? [] : stringList(raw.deliverBots, "slack.deliverBots"),
     adoptOwnThreads: raw.adoptOwnThreads === true,
@@ -470,6 +488,10 @@ export function parseConfig(raw: unknown): BridgeConfig {
     fail("formerModelSelections must be a list of model selections.");
   }
   const machines = parseMachines(raw.machines);
+  const peer = parsePeerConfig(raw.peer);
+  const slack = parseSlack(raw.slack, pools);
+  if (peer?.observe.signedActionIds?.length && slack.transport !== "http")
+    fail("Signed peer actions require slack.transport set to http.");
   return {
     t3Url,
     t3EnvironmentId: optionalText(raw, "t3EnvironmentId"),
@@ -479,7 +501,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     dmEnvironmentId: optionalText(raw, "dmEnvironmentId") ?? dmPool?.[0]!.environmentId,
     pools,
     ...(dmPool === undefined ? {} : { dmPool }),
-    orchestratorThreadFile: optionalText(raw, "orchestratorThreadFile"),
+    peer,
     dmMachines: parseDmMachines(raw.dmMachines),
     machines,
     readOnlyBases: parseReadOnlyBases(raw.readOnlyBases),
@@ -497,7 +519,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     formerModelSelections: raw.formerModelSelections as ReadonlyArray<ModelSelection> | undefined,
     imessage: parseImessage(raw.imessage),
     linear: parseLinear(raw.linear),
-    slack: parseSlack(raw.slack, pools),
+    slack,
   };
 }
 
@@ -545,13 +567,24 @@ export interface DmMachine {
 function parseDmMachines(raw: unknown): ReadonlyArray<DmMachine> {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) return fail("dmMachines must be a list.");
+  const people = new Set<string>();
+  const environments = new Set<string>();
   return raw.map((entry: unknown) => {
     const each = entry as { environmentId?: unknown; projectId?: unknown; userId?: unknown };
     if (typeof each?.environmentId !== "string" || typeof each.projectId !== "string") {
       return fail("Each dmMachines entry needs an environmentId and a projectId.");
     }
-    if (each.userId !== undefined && typeof each.userId !== "string") {
-      return fail("A dmMachines userId must be a Slack user id.");
+    if (
+      !each.environmentId.trim() ||
+      !each.projectId.trim() ||
+      environments.has(each.environmentId)
+    )
+      return fail("Each dmMachines entry needs a unique environment and a project.");
+    environments.add(each.environmentId);
+    if (each.userId !== undefined) {
+      if (typeof each.userId !== "string" || !each.userId.trim() || people.has(each.userId))
+        return fail("A dmMachines userId must be a unique Slack user id.");
+      people.add(each.userId);
     }
     return {
       environmentId: each.environmentId,
