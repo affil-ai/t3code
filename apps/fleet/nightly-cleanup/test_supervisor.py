@@ -143,7 +143,7 @@ if (action === 'machine') {
         self.cfg.update(mode="live", first=midnight - 3600)
         claims = []
 
-        def claim(cfg, job, lock):
+        def claim(cfg, job, lock, pressure):
             claims.append(job)
             s.write(s.jobs(cfg) / job / "status.json", {"status": "complete"})
 
@@ -152,6 +152,23 @@ if (action === 'machine') {
                 with patch.object(s.time, "time", return_value=midnight + offset):
                     s.tick(self.cfg, self.lock)
         self.assertEqual(claims, [str(midnight + offset) for offset in (-3600, 0, 3600)])
+
+    def test_crossing_during_cleanup_gets_one_extra_pass(self):
+        initial = fs(79, 20)
+        high = fs(81, 20)
+        with patch.object(s.os, "statvfs", side_effect=lambda _: initial):
+            def fill_disk(*args, **kwargs):
+                nonlocal initial
+                initial = high
+                return spawn(*args, **kwargs)
+
+            spawn = s.subprocess.Popen
+            with patch.object(s.subprocess, "Popen", fill_disk):
+                self.run_job()
+            s.tick(self.cfg, self.lock)
+            s.tick(self.cfg, self.lock)
+        self.assertEqual(len(Path("invocations").read_text().splitlines()), 2)
+        self.assertTrue((s.jobs(self.cfg) / (self.job + "-pressure80") / "report.z").exists())
 
     def test_tick_pressure_and_replay(self):
         self.run_job()
