@@ -9,15 +9,17 @@ Everything about a particular fleet lives in one private `fleet.json`. Start fro
 
 ## What runs
 
-| Loop              | Host      | Every | Does                                                                                               |
-| ----------------- | --------- | ----- | -------------------------------------------------------------------------------------------------- |
-| `nightly-tick`    | all       | 60 s  | Heartbeat. One pass per 6-hour slot (03, 09, 15, 21 UTC), plus guarded 70% and 80% pressure passes |
-| `nightly-collect` | collector | 240 s | Pulls reports, runs the read-only fleet-wide pass, writes `report.md` and `health.json`            |
-| `fleet-watch`     | collector | 120 s | Alerts. Installed separately with `install_watch.py`                                               |
+| Loop              | Host      | Every | Does                                                                                    |
+| ----------------- | --------- | ----- | --------------------------------------------------------------------------------------- |
+| `nightly-tick`    | all       | 60 s  | Heartbeat. One pass per UTC hour, plus guarded 70% and 80% pressure passes              |
+| `nightly-collect` | collector | 240 s | Pulls reports, runs the read-only fleet-wide pass, writes `report.md` and `health.json` |
+| `fleet-watch`     | collector | 120 s | Alerts. Installed separately with `install_watch.py`                                    |
 
-A slot is claimed once. A failed or interrupted live pass is never replayed. Each six-hour slot
-allows at most one early pass on a 70% disk or inode rising edge and another guarded pass when 80%
-is detected (including hosts already over 80%), using the same safe cleanup criteria. Touch
+Each UTC hour is claimed once under the same host lock. A failed or interrupted live pass is never
+replayed. Within each hour, pressure can trigger at most one additional pass on crossing 70% disk or
+inode use and another on reaching 80%, using the same safety checks. Sustained 80%+ use at the
+scheduled run is covered by that scheduled pass with no immediate duplicate while it stays high.
+Resuming while pressure is still high can trigger a guarded pass. Touch
 `~/.local/state/nightly-cleanup/paused` on a host to stop new passes there.
 
 `supervisor.py placement` reports advisory disk and inode pressure and exits 0 for valid readings:
@@ -103,8 +105,8 @@ the public commit it pins, then from this folder:
 
 1. `./deploy.py FLEET_JSON PRIVATE_SHA dry-run`. Wait for every host and read the report.
 2. Turn off any older cleanup schedule and let running passes finish.
-3. `./deploy.py FLEET_JSON PRIVATE_SHA live --legacy-drained` in the same slot as the dry run. Live
-   passes start at the next slot, so check that each host has room until then.
+3. `./deploy.py FLEET_JSON PRIVATE_SHA live --legacy-drained` in the same UTC hour as the dry run.
+   Live passes start at the next UTC hour, so check that each host has room until then.
 4. `./install_watch.py FLEET_JSON PRIVATE_SHA --stage`, then `--enable` within 30 minutes, once
    the collector has confirmed live cleanup.
 

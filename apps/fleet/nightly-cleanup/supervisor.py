@@ -33,7 +33,7 @@ IDENTITY = re.compile(r"[a-f0-9-]{36}")
 SERVICES = ("nightly-tick", "nightly-collect")
 KEYS = {"version", "source", "deployment", "collector", "hosts", "profiles", "registry", "transport",
         "runner", "resources", "jobs", "global", "render", "cleanup", "unsetEnv", "artifacts", "watch"}
-PERIOD = 6 * 3600
+PERIOD = 3600
 JOB = re.compile(r"[0-9]{10}(?:-pressure(?:80)?)?")
 GRACE = 2 * 3600
 CHUNK = 4096
@@ -46,8 +46,7 @@ def require(condition, error):
 
 
 def slot(now):
-    # Match the 03, 09, 15 and 21 UTC schedule.
-    return int(now - (now - 10800) % PERIOD)
+    return int(now // PERIOD) * PERIOD
 
 
 def stamp(start):
@@ -278,9 +277,11 @@ def validate(report, label, job, cfg):
         require(key in report["pressure"], "missing pressure")
 
 
-def heartbeat(cfg, job=None):
+def heartbeat(cfg, job=None, *, tick_pressure=None):
     pressure = usage(os.statvfs(HOME))
+    # Keep live telemetry fresh without losing threshold crossings during a pass.
     pulse = dict(**cfg, at=int(time.time()), job=job, pressure=pressure,
+                 tickPressure=tick_pressure or pressure,
                  paused=(ROOT / "paused").exists())
     write(ROOT / "heartbeat.json", pulse)
     return pressure
@@ -314,12 +315,12 @@ def runner(key, action):
     return expand(hook["command"]) if hook else ["node", str(HERE / "machine.mjs"), action]
 
 
-def machine(cfg, job, lock):
+def machine(cfg, job, lock, pressure):
     directory = jobs(cfg) / job
     directory.mkdir(parents=True)  # Exclusive claim survives a supervisor restart.
     state = dict(**cfg, job=job, started=int(time.time()), status="running")
     write(directory / "status.json", state)
-    heartbeat(cfg, job)
+    heartbeat(cfg, job, tick_pressure=pressure)
     command = [*runner("runner", "machine"), "--label", cfg["label"]]
     if cfg["mode"] == "live":
         command.append("--live")
@@ -334,7 +335,7 @@ def machine(cfg, job, lock):
                     state["exit"] = child.wait(timeout=45)
                     break
                 except subprocess.TimeoutExpired:
-                    heartbeat(cfg, job)
+                    heartbeat(cfg, job, tick_pressure=pressure)
         require(state["exit"] == 0, "runner failed")
         # Checkpoint the child outcome before packaging the report. If the
         # parent dies now, the next tick only needs to finish publication.
@@ -346,7 +347,11 @@ def machine(cfg, job, lock):
     finally:
         if state["status"] != "complete":
             write(directory / "status.json", dict(state, finished=int(time.time())))
-        heartbeat(cfg)
+        heartbeat(cfg, tick_pressure=pressure)
+
+
+def high_pressure(pressure):
+    return max(pressure.get("diskPercent") or 0, pressure.get("inodePercent") or 0) >= 80
 
 
 def tick(cfg, lock):
@@ -356,15 +361,18 @@ def tick(cfg, lock):
     if start < cfg["first"] or (ROOT / "paused").exists():
         return
     # Claims and collector cursors advance in this order, even after a restart.
-    high = max(pressure["diskPercent"] or 0, pressure["inodePercent"] or 0) >= 80
-    rising = pressure["reclaim"] and not previous.get("pressure", {}).get("reclaim")
+    last = previous.get("tickPressure", previous.get("pressure", {}))
+    high = high_pressure(pressure)
+    rising = pressure["reclaim"] and not last.get("reclaim")
+    # The scheduled pass already handles sustained pressure.
+    escalated = high and (previous.get("paused") or not high_pressure(last))
     urgent = str(start) + "-pressure80"
     early = rising and not high and not (jobs(cfg) / urgent).exists()
-    for job, due in ((str(start), True), (str(start) + "-pressure", early), (urgent, high)):
+    for job, due in ((str(start), True), (str(start) + "-pressure", early), (urgent, escalated)):
         status_file = jobs(cfg) / job / "status.json"
         if not status_file.parent.exists():
             if due:
-                machine(cfg, job, lock)
+                machine(cfg, job, lock, pressure)
                 return
             continue
         status = read(status_file, {})
