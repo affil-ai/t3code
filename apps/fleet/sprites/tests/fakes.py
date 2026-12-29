@@ -62,6 +62,8 @@ def services():
         def start():
             entry = state[name]; entry["desired_state"] = "running"; entry["home"] = str(home)
             if name == "t3": entry["pid"] = start_t3()
+            elif name == "memguard" and (home / ".lease-ram-gb").exists():
+                (home / ".guard-at-start").write_text((home / ".sprite-name").read_text().strip() + ":" + (home / ".lease-ram-gb").read_text().strip())
             elif name in ("base", "install") or name.startswith("check-"):
                 env = {"PATH": f"{home}/.local/bin:/usr/bin:/bin", **entry["process"]["env"]}
                 entry["pid"] = subprocess.Popen(entry["process"]["argv"], env=env, cwd=home, stdin=-3, stdout=-3, stderr=-3, start_new_session=True).pid

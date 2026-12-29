@@ -64,44 +64,66 @@ if [ "$path" = existing ] && ! is_lease "$name"; then
   fi
 fi
 # Its own label and the standard size, always on (a fork copies the template's). A new size needs a
-# cold restart.
+# cold restart. Reuse the machine record from step 1.
+if [ "$path" != existing ]; then
+  json="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
+fi
 if can configure; then
-  # Read the state instead of the path, so a run after an interruption still sets it.
-  if [ "$name" != "$GOLDEN" ] && [ "$(sprite_value "$name" label)" != "$label" ]; then
-    api configure "$name" "{\"label\":\"$label\"}" || die "cannot set the Sprite label"
-  fi
+  cur_label="$(jq -r '.label // "" | tostring' <<< "$json")"
+  cur_always="$(jq -r '.alwaysOn // "" | tostring' <<< "$json")"
+  cur_cpus="$(jq -r '.cpus // "" | tostring' <<< "$json")"
+  cur_ram="$(jq -r '.ramGiB // "" | tostring' <<< "$json")"
   cpus="${SPRITE_CPUS:-$FLEET_CPUS}"; ram="${SPRITE_RAM_GB:-$FLEET_RAM_GIB}"
-  # The template stays idle: it keeps its own size and sleeps, so it costs storage only.
-  if [ "$name" = "$GOLDEN" ]; then :
-  elif [ "$(sprite_value "$name" alwaysOn)" != true ] || [ "$(sprite_value "$name" cpus)" != "$cpus" ] || [ "$(sprite_value "$name" ramGiB)" != "$ram" ]; then
+  if [ "$name" != "$GOLDEN" ] && [ "$cur_label" != "$label" ]; then
+    api configure "$name" "$(jq -nc --arg l "$label" '{"label":$l}')" || die "cannot set the Sprite label"
+  fi
+  if [ "$name" != "$GOLDEN" ] && { [ "$cur_always" != true ] || [ "$cur_cpus" != "$cpus" ] || [ "$cur_ram" != "$ram" ]; }; then
     log "setting $cpus CPUs, $ram GB, always on (cold restart)"
-    api configure "$name" "{\"cpus\":$cpus,\"ramGiB\":$ram,\"alwaysOn\":true}"
+    api configure "$name" "{\"cpus\":$cpus,\"ramGiB\":$ram,\"alwaysOn\":true}" || die "cannot resize $name"
   fi
 fi
-host="$(retry sprite_host "$name")"; [ -n "$host" ] || die "no URL for $name"
+host="$(jq -r '.url // ""' <<< "$json" | sed -E 's#^https://##; s#/+$##')"
+[ -n "$host" ] || host="$(retry sprite_host "$name")"
+[ -n "$host" ] || die "no URL for $name"
 [[ "$host" =~ ^[a-zA-Z0-9.-]+$ && "$host" == "$name"[-.]* && "$host" == *"$FLEET_HOST_SUFFIX" ]] || die "unexpected host $host; check hostSuffix"
 printf '%s\n' "$host" > "$SPRITES_CFG/$name.host"
 log "$name is https://$host ($path)"
 
 # 2. Awake, and what is already there.
-retry on "$name" 'echo awake' >/dev/null || die "$name does not answer exec"
-state="$(on "$name" 'echo "name=$(cat ~/.sprite-name 2>/dev/null)"; test -x ~/t3-serve.sh && test -f ~/t3-front.mjs && echo base=yes; echo "baselog=$(tail -1 ~/base.log 2>/dev/null)"; echo "install=$(tail -1 ~/install.log 2>/dev/null)"')"
+state="$(retry on "$name" '
+  echo "name=$(cat ~/.sprite-name 2>/dev/null)"
+  test -x ~/t3-serve.sh && test -f ~/t3-front.mjs && echo base=yes
+  echo "baselog=$(tail -1 ~/base.log 2>/dev/null)"
+  echo "install=$(tail -1 ~/install.log 2>/dev/null)"
+  node_pin="$(~/.local/bin/node -v 2>/dev/null || true)"
+  if [ -n "$node_pin" ] && [ "$(node -v 2>/dev/null)" = "$node_pin" ] &&
+     [ "$(bash -lc "node -v" 2>/dev/null)" = "$node_pin" ]; then echo "node=$node_pin"; fi
+  echo "memguard=$(sha256sum ~/.local/bin/sprite-memguard 2>/dev/null | cut -d" " -f1 || true)"
+')" || die "$name does not answer exec"
 had_name="$(printf '%s\n' "$state" | sed -n 's/^name=//p')"
 has_base="$(printf '%s\n' "$state" | grep -c '^base=yes' || true)"
 install_last="$(printf '%s\n' "$state" | sed -n 's/^install=//p')"
 base_last="$(printf '%s\n' "$state" | sed -n 's/^baselog=//p')"
+has_node="$(printf '%s\n' "$state" | sed -n 's/^node=//p')"
+has_memguard="$(printf '%s\n' "$state" | sed -n 's/^memguard=//p')"
 
 # The guest scripts below read these settings.
 retry push_guest "$name" || die "cannot send the guest settings"
 
 # 3. Base (T3, front proxy, install service) or, on a fork, a new identity.
-if [ "$path" != existing ] || [ "$has_base" = 0 ] || { [ -n "$had_name" ] && [ "$had_name" != "$name" ]; }; then
+want_node="$(sed -n 's/^version=//p' "$SPRITES_HERE/sprite-node.sh" | head -1)"
+if { [ "$path" != existing ] || [ "$has_base" = 0 ] || { [ -n "$had_name" ] && [ "$had_name" != "$name" ]; }; } &&
+   { [ -z "$want_node" ] || [ "$has_node" != "v$want_node" ]; }; then
   retry api script "$name" "$SPRITES_HERE/sprite-node.sh" || die "Node pin failed"
 fi
 # A lease is a fork of the template. Only a platform that cannot fork installs one from nothing.
 if is_lease "$name" && [ -z "${SPRITE_LEASE_INSTALL:-}" ]; then
   [[ "$has_base" == 1 && ( "$had_name" == "$GOLDEN" || "$had_name" == "$name" ) ]] || die "Not an installed fork"
 fi
+reidentified=0
+cred_done=0
+reid_env=""
+reid_t3=""
 if [ "$has_base" = 0 ] || { [ -n "$base_last" ] && [ "$base_last" != "base exit 0" ]; }; then
  if [ -n "$base_last" ] && [ "${base_last#base exit}" = "$base_last" ]; then
   log "base install already running; waiting for it"
@@ -127,16 +149,35 @@ timeout 20 sprite-env services delete base >/dev/null 2>&1; timeout 20 sprite-en
   on "$name" "timeout 20 sprite-env services delete base >/dev/null 2>&1; printf '%s\n' '$name' > ~/.sprite-name" >/dev/null
 elif [ -n "$had_name" ] && [ "$had_name" != "$name" ]; then
   log "fork of $had_name: new T3 identity, hold key, label and public host"
-  SPRITE_RUN_SECONDS=110 api script "$name" "$SPRITES_HERE/sprite-reidentify.sh" "$name" "$host" "$label" | tail -1 >&2 || die "reidentify failed"
+  if is_lease "$name"; then
+    # Reidentification clears the T3 secret store. Only compatible hooks may run early.
+    if [[ ${SPRITE_LEASE_EARLY_CREDENTIAL:-} == 1 && -z ${SPRITE_LEASE_INSTALL:-} ]]; then
+      retry own_credential "$name" "$label" no-restart || die "credential"
+      cred_done=1
+    fi
+    want_memguard="$(sha256sum "$SPRITES_HERE/sprite-memguard.sh" | cut -d' ' -f1)"
+    if [ "$has_memguard" != "$want_memguard" ]; then
+      api put "$name" .local/bin/sprite-memguard "$SPRITES_HERE/sprite-memguard.sh" 755 >/dev/null
+    fi
+  fi
+  reid_out="$(SPRITE_RUN_SECONDS=110 api script "$name" "$SPRITES_HERE/sprite-reidentify.sh" "$name" "$host" "$label" \
+    "$(is_lease "$name" && printf %s "$SPRITE_RAM_GB" || true)" \
+    "$(is_lease "$name" && printf %s "$SPRITE_CPUS" || true)")" || die "reidentify failed"
+  printf '%s\n' "$reid_out" | tail -1 >&2
+  reid_env="$(printf '%s\n' "$reid_out" | sed -n 's/^environment //p' | tail -1 | tr -dc 'a-f0-9-')"
+  reid_t3="$(printf '%s\n' "$reid_out" | sed -n 's/^t3version //p' | tail -1)"
   install_last="exit 0"
+  reidentified=1
 elif [ -z "$had_name" ]; then
   on "$name" "printf '%s\n' '$name' > ~/.sprite-name" >/dev/null
 fi
 # Even a resumed or historic fork must run the current nightly before handoff.
-"$SPRITES_HERE/sprite-nightly" --provision "$name"
+SPRITE_PROVISION_ENV="$reid_env" SPRITE_PROVISION_T3="$reid_t3" "$SPRITES_HERE/sprite-nightly" --provision "$name"
 # A label change on an existing Sprite.
-on "$name" "[ \"\$(cat ~/.t3-label 2>/dev/null)\" = '$label' ] || { printf '%s\n' '$label' > ~/.t3-label; echo changed; }" | grep -q changed \
-  && { log "label changed; restarting T3"; restart_guest_t3 "$name"; }
+if [ "$reidentified" = 0 ]; then
+  on "$name" "[ \"\$(cat ~/.t3-label 2>/dev/null)\" = '$label' ] || { printf '%s\n' '$label' > ~/.t3-label; echo changed; }" | grep -q changed \
+    && { log "label changed; restarting T3"; restart_guest_t3 "$name"; }
+fi
 # The Sprite has its own identity now, so its address may open. A lease opens later, once checked.
 if { ! is_lease "$name" || [ -n "${SPRITE_LEASE_INSTALL:-}" ]; } &&
    [ "$(sprite_value "$name" public)" != true ] && can expose; then
@@ -170,12 +211,16 @@ fi
 retry bash "$SPRITES_HERE/sprite-rules" "$name" || die "rules update failed"
 
 # 5. Its own credential. Runs every time: the bundle and a fork both bring a shared one.
-retry own_credential "$name" "$label" || die "credential"
+if [ "$cred_done" = 0 ]; then
+  retry own_credential "$name" "$label" || die "credential"
+fi
 if is_lease "$name"; then
-  # Size the memory guard for this lease. A small fork must not inherit 32 GB thresholds.
-  api put "$name" .local/bin/sprite-memguard "$SPRITES_HERE/sprite-memguard.sh" 755 >/dev/null
-  on "$name" "printf '%s\n' '$SPRITE_RAM_GB' > ~/.lease-ram-gb; timeout 25 sprite-env services restart memguard >/dev/null && echo guard-ready" | grep -qx guard-ready || die "memory guard"
-  on "$name" "test \$(nproc) = $SPRITE_CPUS && echo size-ready" | grep -qx size-ready || die "Lease not ready"
+  if [ "$reidentified" = 0 ]; then
+    # Size the memory guard for this lease. A small fork must not inherit 32 GB thresholds.
+    api put "$name" .local/bin/sprite-memguard "$SPRITES_HERE/sprite-memguard.sh" 755 >/dev/null
+    on "$name" "printf '%s\n' '$SPRITE_RAM_GB' > ~/.lease-ram-gb; timeout 25 sprite-env services restart memguard >/dev/null && echo guard-ready" | grep -qx guard-ready || die "memory guard"
+    on "$name" "test \$(nproc) = $SPRITE_CPUS && echo size-ready" | grep -qx size-ready || die "Lease not ready"
+  fi
   # Open only the authenticated T3 front after reidentifying the fork. No dev URLs.
   if can expose; then api expose "$name"; fi
 elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ]; then
@@ -184,16 +229,19 @@ elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ]; then
 fi
 
 # 6. T3 answering on the public URL.
-for _ in $(seq 1 40); do
+for _ in $(seq 1 240); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' -m 20 "https://$host/health")" = 200 ] && break
-  sleep 6
+  sleep 1
 done
-sprite_env="$(on "$name" 'cat ~/.t3/userdata/environment-id 2>/dev/null' | tr -dc 'a-f0-9-')"
+sprite_env="$reid_env"
+[ -n "$sprite_env" ] || sprite_env="$(on "$name" 'cat ~/.t3/userdata/environment-id 2>/dev/null' | tr -dc 'a-f0-9-')"
 [ -n "$sprite_env" ] || die "T3 in $name has no environment id"
 
 # 7. Link from this machine, and the project.
+link_mode=""
+if is_lease "$name" && [ "$reidentified" = 1 ]; then link_mode=fast; fi
 env=""
-for _ in 1 2 3 4 5 6; do env="$(link_sprite "$name" "$host" "$sprite_env" || true)"; [ "$env" = "$sprite_env" ] && break; sleep 15; done
+for _ in 1 2 3 4 5 6; do env="$(link_sprite "$name" "$host" "$sprite_env" "$link_mode" || true)"; [ "$env" = "$sprite_env" ] && break; link_mode=""; sleep 15; done
 [ "$env" = "$sprite_env" ] || die "link failed (Sprite is $sprite_env, link is '${env:-none}')"
 project=""
 for _ in 1 2 3 4; do

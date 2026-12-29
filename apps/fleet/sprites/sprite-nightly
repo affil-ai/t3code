@@ -52,12 +52,19 @@ update() {
   else
     [[ "$mode" == --provision ]] || die "unregistered Sprite $name"
     host=$(<"$SPRITES_CFG/$name.host")
-    identity=$(on "$name" 'cat ~/.t3/userdata/environment-id')
+    if [[ -n "${SPRITE_PROVISION_ENV:-}" ]]; then
+      identity="$SPRITE_PROVISION_ENV"
+    else
+      identity=$(on "$name" 'cat ~/.t3/userdata/environment-id')
+    fi
   fi
   [[ "$identity" =~ ^[a-f0-9-]{36}$ && "$host" =~ ^[a-zA-Z0-9.-]+$ && "$host" == *"$FLEET_HOST_SUFFIX" ]] || die "invalid registry record for $name"
   if [[ "$mode" == --all && "$name" == "$GOLDEN" && -s "$SPRITES_CFG/$name.nightly" &&
         "$(cat "$SPRITES_CFG/$name.nightly")" == "$(cat "$SPRITES_CFG/$name.checkpoint") $want" ]]; then
     return 0 # Don't keep the template awake.
+  fi
+  if [[ "$mode" == --provision && -n "${SPRITE_PROVISION_T3:-}" && "$SPRITE_PROVISION_T3" == "$want" ]]; then
+    return 0
   fi
   if [[ "$mode" == --provision && -n "$registered" ]]; then
     idle

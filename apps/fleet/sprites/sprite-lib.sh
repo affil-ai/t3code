@@ -101,14 +101,25 @@ for e in json.load(sys.stdin):
 }
 
 # Links this machine to the Sprite with full access, replacing a link to an earlier identity.
+# Passing "fast" skips redundant `t3 environment list` probes for a brand-new lease whose link
+# is immediately exercised by project lookup and verified by verify_sprite.
 link_sprite() {
-  local name="$1" host="$2" want="$3" have code line
-  have="$(linked_env "$host")"
-  if [ -n "$have" ] && [ "$have" = "$want" ]; then echo "$have"; return 0; fi
-  if [ -n "$have" ]; then log "unlinking stale environment $have for $host"; "$T3_BIN" environment unlink --base-dir "$T3_BASE" "$have" >/dev/null 2>&1 || true; fi
+  local name="$1" host="$2" want="$3" fast="${4:-}" have="" code line
+  if [ "$fast" != fast ]; then
+    have="$(linked_env "$host")"
+    if [ -n "$have" ] && [ "$have" = "$want" ]; then echo "$have"; return 0; fi
+    if [ -n "$have" ]; then log "unlinking stale environment $have for $host"; "$T3_BIN" environment unlink --base-dir "$T3_BASE" "$have" >/dev/null 2>&1 || true; fi
+  fi
   code="$(curl -fsS -m 60 "https://$host/__pair/$(cat "$SPRITES_CFG/$name.hold")")" || return 1
   case "$code" in *[!A-Za-z0-9_-]*|"") return 1 ;; esac
-  line="$(printf 'https://%s %s\n' "$host" "$code" | "$T3_BIN" environment link --base-dir "$T3_BASE" --from - --access full-access 2>&1)"
+  if ! line="$(printf 'https://%s %s\n' "$host" "$code" | "$T3_BIN" environment link --base-dir "$T3_BASE" --from - --access full-access 2>&1)"; then
+    log "link said: $(printf '%s' "$line" | tail -1)"
+    return 1
+  fi
+  if [ "$fast" = fast ]; then
+    echo "$want"
+    return 0
+  fi
   have="$(linked_env "$host")"
   [ -n "$have" ] || { log "link said: $(printf '%s' "$line" | tail -1)"; return 1; }
   echo "$have"
@@ -121,14 +132,21 @@ restart_guest_t3() {
 }
 
 # Gives the Sprite its own credential through the credential-issue hook, whose last output line is
-# "current" or "changed". T3 reads credentials at start, so a change restarts it.
+# "current" or "changed". T3 reads credentials at start, so a change restarts it unless the caller
+# passes "no-restart" (because reidentification is about to restart T3 immediately afterwards).
 own_credential() {
-  local result
+  local result stop=0
   has_hook credential-issue || return 0
-  result="$(run_hook credential-issue "$1" "$2")" || return
+  if [ "${3:-}" = no-restart ]; then stop=1; fi
+  result="$(SPRITE_STOP_T3="$stop" run_hook credential-issue "$1" "$2")" || return
   case "${result##*$'\n'}" in
     current) ;;
-    changed) restart_guest_t3 "$1"; log "own credential installed; T3 restarted" ;;
+    changed)
+      if [ "${3:-}" != no-restart ]; then
+        restart_guest_t3 "$1"
+        log "own credential installed; T3 restarted"
+      fi
+      ;;
     *) log "credential-issue must end with 'current' or 'changed'"; return 1 ;;
   esac
 }
@@ -202,35 +220,74 @@ wait_install() {
 }
 
 # Runs the verification inside the Sprite plus the checks only this machine can make. Prints one
-# line per item; returns non-zero when any failed.
+# line per item; returns non-zero when any failed. Independent read-only probes run in parallel
+# while keeping deterministic output order.
 verify_sprite() {
-  local name="$1" host="$2" label="$3" mode="${4:-quick}" rc=0 env sprite_env project="" out code always ram want_ram row
-  out="$(SPRITE_RUN_SECONDS=280 api script "$name" "$SPRITES_HERE/sprite-verify.sh" "$host" "$label" "$mode")" || rc=1
+  local name="$1" host="$2" label="$3" mode="${4:-quick}" rc=0 env sprite_env project="" out code always ram cpus want_ram row
+  local vdir p_guest p_health p_env p_hook="" p_cfg="" cfg_json=""
+  vdir="$(mktemp -d)" || return 1
+  ( SPRITE_RUN_SECONDS=280 api script "$name" "$SPRITES_HERE/sprite-verify.sh" "$host" "$label" "$mode" > "$vdir/guest.out" ) & p_guest=$!
+  ( curl -s -o /dev/null -w '%{http_code}' -m 30 "https://$host/health" > "$vdir/health" ) & p_health=$!
+  ( linked_env "$host" > "$vdir/env" ) & p_env=$!
+  if has_hook verify; then
+    ( run_hook verify "$name" "$host" "$label" "$mode" > "$vdir/hook.out" ) & p_hook=$!
+  fi
+  if can configure; then
+    ( sprite_json "$name" > "$vdir/json" ) & p_cfg=$!
+  fi
+
+  wait "$p_guest" || rc=1
+  out="$(cat "$vdir/guest.out" 2>/dev/null || true)"
   printf '%s\n' "$out"
   sprite_env="$(printf '%s\n' "$out" | sed -n 's/^ok t3 environment: //p')"
-  code="$(curl -s -o /dev/null -w '%{http_code}' -m 30 "https://$host/health")"
+
+  # Start project lookup as soon as the guest reports its environment id, overlapping with linked_env.
+  local p_proj=""
+  if [ -n "$sprite_env" ]; then
+    ( project_of "$sprite_env" > "$vdir/project" ) & p_proj=$!
+  fi
+
+  wait "$p_health" || true
+  code="$(cat "$vdir/health" 2>/dev/null || true)"
   if [ "$code" = 200 ]; then echo "ok public url: https://$host/health"; else echo "FAIL public url: https://$host/health answered $code"; rc=1; fi
-  env="$(linked_env "$host")"
+
+  wait "$p_env" || true
+  env="$(cat "$vdir/env" 2>/dev/null || true)"
   if [ -n "$env" ] && [ "$env" = "$sprite_env" ]; then echo "ok linked from main machine: $env (full access)"
   else echo "FAIL linked from main machine: link is '${env:-none}', Sprite is '${sprite_env:-unknown}'"; rc=1; fi
   if [ -n "$env" ]; then
-    project="$(project_of "$env")"
+    if [ -n "$p_proj" ] && [ "$env" = "$sprite_env" ]; then
+      wait "$p_proj" || true
+      project="$(cat "$vdir/project" 2>/dev/null || true)"
+    else
+      [ -z "$p_proj" ] || wait "$p_proj" || true
+      project="$(project_of "$env")"
+    fi
     case "$project" in ""|NONE) echo "FAIL project: none on $env"; rc=1 ;; *) echo "ok project: $project" ;; esac
+  elif [ -n "$p_proj" ]; then
+    wait "$p_proj" || true
   fi
-  if has_hook verify; then run_hook verify "$name" "$host" "$label" "$mode" || rc=1; fi
-  if can configure; then
-    always="$(sprite_value "$name" alwaysOn)"
-    ram="$(sprite_value "$name" ramGiB)"
+  if [ -n "$p_hook" ]; then
+    wait "$p_hook" || rc=1
+    cat "$vdir/hook.out" 2>/dev/null || true
+  fi
+  if [ -n "$p_cfg" ]; then
+    wait "$p_cfg" || true
+    cfg_json="$(cat "$vdir/json" 2>/dev/null || true)"
+    always="$(jq -r '.alwaysOn // "" | tostring' <<< "$cfg_json" 2>/dev/null || true)"
+    ram="$(jq -r '.ramGiB // "" | tostring' <<< "$cfg_json" 2>/dev/null || true)"
+    cpus="$(jq -r '.cpus // "" | tostring' <<< "$cfg_json" 2>/dev/null || true)"
     want_ram="${SPRITE_RAM_GB:-$FLEET_RAM_GIB}"
     if [ "$name" = "$GOLDEN" ]; then echo "ok idle mode: template, ${ram:-?} GB"
     elif is_lease "$name"; then
-      if [[ "$always" == true && "$ram" == "${SPRITE_RAM_GB:-}" && "$(sprite_value "$name" cpus)" == "${SPRITE_CPUS:-}" ]]; then
+      if [[ "$always" == true && "$ram" == "${SPRITE_RAM_GB:-}" && "$cpus" == "${SPRITE_CPUS:-}" ]]; then
         echo "ok lease size: $SPRITE_CPUS CPUs, $ram GB"
       else echo "FAIL lease size: requested capacity missing"; rc=1; fi
     elif [ "$always" = true ] && [ "${ram:-0}" -ge "$want_ram" ]; then echo "ok idle mode: always on, $ram GB"
     elif [ "$always" = true ]; then echo "FAIL size: always on but $ram GB, want $want_ram"; rc=1
     else echo "FAIL idle mode: it may sleep, want always on (run sprite-new again to set it)"; rc=1; fi
   fi
+  rm -rf -- "$vdir"
   [ -s "$SPRITES_CFG/$name.hold" ] && echo "ok hold key: $SPRITES_CFG/$name.hold" || { echo "FAIL hold key: missing"; rc=1; }
   # Exactly one row, with the values verified above. Routes are made from it, so an old project fails.
   row="$(awk -F'\t' -v n="$name" '$1==n' "$SPRITES_REGISTRY" 2>/dev/null)"

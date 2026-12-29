@@ -235,8 +235,14 @@ class Leases(unittest.TestCase):
 
     def test_lease(self):
         f = self.fleet
+        for hook in ("credential-absent", "credential-revoke"):
+            f.hook(hook, "exit 0")
+        # Hooks that persist in the T3 secret store must run after the fork has a new identity.
+        f.hook("credential-issue", 'cat "$FAKE_FLEET/machines/$1/home/.t3/userdata/environment-id" > "$SPRITES_CFG/issued-to"; echo current')
         lease = f.lease("acquire", "check")
         name = lease["name"]
+        self.assertEqual(f.guest(name, ".guard-at-start"), f"{name}:8")
+        self.assertEqual((f.cfg / "issued-to").read_text().strip(), lease["environmentId"])
         self.assertEqual((lease["phase"], lease["cpus"], lease["ramGiB"]), ("ready", 4, 8))
         self.assertEqual(f.lease("acquire", "check")["name"], name)
         self.assertEqual(f.lease("status", "check", T3CODE_THREAD_ID="thread-2")["lease"], None)

@@ -133,6 +133,20 @@ class Job(unittest.TestCase):
         self.assertEqual(result[:2], ("command", 1))
         self.assertIn("No space left on device", self.log)
 
+    def test_pre_job_install_hook_controls_install_step(self):
+        hook = self.home / ".config/sprite-fleet/hooks/pre-job-install"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/bash\nexit 10\n")
+        hook.chmod(0o755)
+        self.assertEqual(self.job(self.ROOM), ("complete", 0, 3, [True, False, True]))
+
+        hook.write_text("#!/bin/bash\nexit 0\n")
+        self.assertEqual(self.job(self.ROOM), ("complete", 0, 3, [True, True, True]))
+
+        hook.write_text("#!/bin/bash\nexit 2\n")
+        self.assertEqual(self.job(self.ROOM)[:2], ("dependencies", 2))
+        hook.unlink()
+
 
 class Lease(unittest.TestCase):
     def setUp(self):
