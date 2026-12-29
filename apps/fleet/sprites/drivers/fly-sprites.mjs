@@ -213,18 +213,16 @@ export default async function open({ config, fleet }) {
         approved,
       );
     driver.configure = async ({ name, label, cpus, ramGiB, alwaysOn, approved }) => {
-      const body = {};
-      if (label !== undefined) body.labels = [label];
-      if (cpus !== undefined)
-        body.config = { max_cpus: cpus, max_ram_gb: ramGiB, auto_idle: !alwaysOn };
-      if (Object.keys(body).length > 0) await write("PUT", path(name), body, name, approved);
+      const put = (body) => write("PUT", path(name), body, name, approved);
+      if (label !== undefined) await put({ labels: [label] });
       if (cpus === undefined) return;
+      await put({ config: { max_cpus: cpus, max_ram_gb: ramGiB, auto_idle: !alwaysOn } });
       // A new size needs a cold restart. The Sprite may already be stopped.
-      for (const [verb, payload] of [
+      for (const [verb, body] of [
         ["stop", { cold: true }],
         ["start", {}],
       ])
-        await write("POST", `${path(name)}/${verb}`, payload, name, approved).catch(() => {});
+        await write("POST", `${path(name)}/${verb}`, body, name, approved).catch(() => {});
     };
     driver.expose = ({ name, dev, approved }) => {
       const auth = "public";

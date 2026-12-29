@@ -64,7 +64,7 @@ if [ "$path" = existing ] && ! is_lease "$name"; then
   fi
 fi
 # Its own label and the standard size, always on (a fork copies the template's). A new size needs a
-# cold restart. Reuse the machine record from step 1 and combine label + size into one configure call.
+# cold restart. Reuse the machine record from step 1.
 if [ "$path" != existing ]; then
   json="$(retry sprite_json "$name")" || die "cannot read Sprite $name"
 fi
@@ -74,17 +74,10 @@ if can configure; then
   cur_cpus="$(jq -r '.cpus // "" | tostring' <<< "$json")"
   cur_ram="$(jq -r '.ramGiB // "" | tostring' <<< "$json")"
   cpus="${SPRITE_CPUS:-$FLEET_CPUS}"; ram="${SPRITE_RAM_GB:-$FLEET_RAM_GIB}"
-  need_label=0; need_size=0
-  if [ "$name" != "$GOLDEN" ] && [ "$cur_label" != "$label" ]; then need_label=1; fi
-  if [ "$name" != "$GOLDEN" ] && { [ "$cur_always" != true ] || [ "$cur_cpus" != "$cpus" ] || [ "$cur_ram" != "$ram" ]; }; then
-    need_size=1
-  fi
-  if [ "$need_label" = 1 ] && [ "$need_size" = 1 ]; then
-    log "setting label, $cpus CPUs, $ram GB, always on (cold restart)"
-    api configure "$name" "$(jq -nc --arg l "$label" --argjson cpus "$cpus" --argjson ram "$ram" '{"label":$l,"cpus":$cpus,"ramGiB":$ram,"alwaysOn":true}')" || die "cannot configure $name"
-  elif [ "$need_label" = 1 ]; then
+  if [ "$name" != "$GOLDEN" ] && [ "$cur_label" != "$label" ]; then
     api configure "$name" "$(jq -nc --arg l "$label" '{"label":$l}')" || die "cannot set the Sprite label"
-  elif [ "$need_size" = 1 ]; then
+  fi
+  if [ "$name" != "$GOLDEN" ] && { [ "$cur_always" != true ] || [ "$cur_cpus" != "$cpus" ] || [ "$cur_ram" != "$ram" ]; }; then
     log "setting $cpus CPUs, $ram GB, always on (cold restart)"
     api configure "$name" "{\"cpus\":$cpus,\"ramGiB\":$ram,\"alwaysOn\":true}" || die "cannot resize $name"
   fi
@@ -97,7 +90,16 @@ printf '%s\n' "$host" > "$SPRITES_CFG/$name.host"
 log "$name is https://$host ($path)"
 
 # 2. Awake, and what is already there.
-state="$(retry on "$name" 'echo "name=$(cat ~/.sprite-name 2>/dev/null)"; test -x ~/t3-serve.sh && test -f ~/t3-front.mjs && echo base=yes; echo "baselog=$(tail -1 ~/base.log 2>/dev/null)"; echo "install=$(tail -1 ~/install.log 2>/dev/null)"; echo "node=$(~/.local/bin/node -v 2>/dev/null || true)"; echo "memguard=$(sha256sum ~/.local/bin/sprite-memguard 2>/dev/null | cut -d" " -f1 || true)"')" || die "$name does not answer exec"
+state="$(retry on "$name" '
+  echo "name=$(cat ~/.sprite-name 2>/dev/null)"
+  test -x ~/t3-serve.sh && test -f ~/t3-front.mjs && echo base=yes
+  echo "baselog=$(tail -1 ~/base.log 2>/dev/null)"
+  echo "install=$(tail -1 ~/install.log 2>/dev/null)"
+  node_pin="$(~/.local/bin/node -v 2>/dev/null || true)"
+  if [ -n "$node_pin" ] && [ "$(node -v 2>/dev/null)" = "$node_pin" ] &&
+     [ "$(bash -lc "node -v" 2>/dev/null)" = "$node_pin" ]; then echo "node=$node_pin"; fi
+  echo "memguard=$(sha256sum ~/.local/bin/sprite-memguard 2>/dev/null | cut -d" " -f1 || true)"
+')" || die "$name does not answer exec"
 had_name="$(printf '%s\n' "$state" | sed -n 's/^name=//p')"
 has_base="$(printf '%s\n' "$state" | grep -c '^base=yes' || true)"
 install_last="$(printf '%s\n' "$state" | sed -n 's/^install=//p')"
@@ -148,9 +150,11 @@ timeout 20 sprite-env services delete base >/dev/null 2>&1; timeout 20 sprite-en
 elif [ -n "$had_name" ] && [ "$had_name" != "$name" ]; then
   log "fork of $had_name: new T3 identity, hold key, label and public host"
   if is_lease "$name"; then
-    # Only a disposable fork boots with its new credential before installing a bundle.
-    retry own_credential "$name" "$label" no-restart || die "credential"
-    cred_done=1
+    # Reidentification clears the T3 secret store. Only compatible hooks may run early.
+    if [[ ${SPRITE_LEASE_EARLY_CREDENTIAL:-} == 1 && -z ${SPRITE_LEASE_INSTALL:-} ]]; then
+      retry own_credential "$name" "$label" no-restart || die "credential"
+      cred_done=1
+    fi
     want_memguard="$(sha256sum "$SPRITES_HERE/sprite-memguard.sh" | cut -d' ' -f1)"
     if [ "$has_memguard" != "$want_memguard" ]; then
       api put "$name" .local/bin/sprite-memguard "$SPRITES_HERE/sprite-memguard.sh" 755 >/dev/null

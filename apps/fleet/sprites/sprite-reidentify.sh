@@ -42,10 +42,6 @@ rm -f "$HOME/memguard.log"
 
 (umask 077; openssl rand -hex 24 > "$HOME/.hold-key"; openssl rand -hex 24 > "$HOME/.oneshot-nonce")
 printf '%s\n' "$label" > "$HOME/.t3-label"
-if [ -n "$lease_ram" ]; then
-  printf '%s\n' "$lease_ram" > "$HOME/.lease-ram-gb"
-  timeout 25 sprite-env services restart memguard >/dev/null 2>&1 || { echo "memory guard restart failed"; exit 1; }
-fi
 if [ -n "$lease_cpus" ]; then
   [ "$(nproc)" = "$lease_cpus" ] || { echo "unexpected cpu count $(nproc), want $lease_cpus"; exit 1; }
 fi
@@ -66,6 +62,11 @@ for _ in $(seq 1 120); do
 done
 [ -s "$u/environment-id" ] || { echo "T3 made no environment id"; exit 1; }
 printf '%s\n' "$name" > "$HOME/.sprite-name"
+# The guard reads the lease name and capacity only at startup.
+if [ -n "$lease_ram" ]; then
+  printf '%s\n' "$lease_ram" > "$HOME/.lease-ram-gb"
+  timeout 25 sprite-env services restart memguard >/dev/null 2>&1 || { echo "memory guard restart failed"; exit 1; }
+fi
 live_t3="$(jq -r '.serverVersion // empty' "$u/server-runtime.json" 2>/dev/null || true)"
 cli_t3="$(t3 --version 2>/dev/null | sed -n 's/^t3 v//p' || true)"
 if [ -n "$live_t3" ] && [ "$live_t3" = "$cli_t3" ]; then echo "t3version $live_t3"; fi

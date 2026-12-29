@@ -89,6 +89,10 @@ Keep company-specific steps and credentials here, outside this folder. Hooks are
 
 `hooksDir/guest/` is copied to `~/.config/sprite-fleet/hooks/` in every sandbox, so put no secrets in it. `serve-env` and `job-env` are sourced before T3 and before a job; `pre-install`, `post-install`, `verify` and `autosync` are executables.
 
+A disposable fork can set `SPRITE_LEASE_EARLY_CREDENTIAL=1` when its `credential-issue` hook supports `SPRITE_STOP_T3=1`. The hook must stop T3 and write the new credential outside the T3 secret store, which reidentification clears. Otherwise credential issuance runs after reidentification.
+
+An optional `guest/pre-job-install` executable receives the new checkout path. Exit 10 only when its dependencies are fully prepared. Exit 0 to run the configured install. Other exits fail the job.
+
 `gate` checks before and after the hook that the checkout is clean and that both it and GitHub's `refs/pull/<PR>/head` are at the commit.
 
 ## With the worker broker

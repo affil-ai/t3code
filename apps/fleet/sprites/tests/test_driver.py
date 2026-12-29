@@ -183,15 +183,6 @@ class Fly(Base):
             (path, {"url_settings": {"auth": "public"}})])
         self.assertEqual([p for p, _ in self.bodies("POST")], [path + "/stop", path + "/start"])
         self.assertEqual(self.cli("fork", "ok-a", "c1", "ok-b", SPRITE_AUTO_APPROVE="ok-b").returncode, 0)
-        self.calls.clear()
-        self.assertEqual(
-            self.cli("configure", "ok-a", '{"label":"b","cpus":4,"ramGiB":8,"alwaysOn":true}').returncode,
-            0,
-        )
-        self.assertEqual(self.bodies("PUT"), [
-            (path, {"labels": ["b"], "config": {"max_cpus": 4, "max_ram_gb": 8, "auto_idle": False}}),
-        ])
-        self.assertEqual([p for p, _ in self.bodies("POST")], [path + "/stop", path + "/start"])
         self.answer("POST", path + "/fork", (200, '{"type":"error","error":"no"}\n'))
         self.assertEqual(self.cli("fork", "ok-a", "c1", "ok-b").returncode, 2)
 
