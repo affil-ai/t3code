@@ -33,7 +33,7 @@ IDENTITY = re.compile(r"[a-f0-9-]{36}")
 SERVICES = ("nightly-tick", "nightly-collect")
 KEYS = {"version", "source", "deployment", "collector", "hosts", "profiles", "registry", "transport",
         "runner", "resources", "jobs", "global", "render", "cleanup", "unsetEnv", "artifacts", "watch"}
-PERIOD = 6 * 3600
+PERIOD = 3600
 JOB = re.compile(r"[0-9]{10}(?:-pressure(?:80)?)?")
 GRACE = 2 * 3600
 CHUNK = 4096
@@ -46,8 +46,7 @@ def require(condition, error):
 
 
 def slot(now):
-    # Match the 03, 09, 15 and 21 UTC schedule.
-    return int(now - (now - 10800) % PERIOD)
+    return int(now // PERIOD) * PERIOD
 
 
 def stamp(start):
@@ -349,6 +348,10 @@ def machine(cfg, job, lock):
         heartbeat(cfg)
 
 
+def high_pressure(pressure):
+    return max(pressure.get("diskPercent") or 0, pressure.get("inodePercent") or 0) >= 80
+
+
 def tick(cfg, lock):
     previous = read(ROOT / "heartbeat.json", {})
     pressure = heartbeat(cfg)
@@ -356,11 +359,14 @@ def tick(cfg, lock):
     if start < cfg["first"] or (ROOT / "paused").exists():
         return
     # Claims and collector cursors advance in this order, even after a restart.
-    high = max(pressure["diskPercent"] or 0, pressure["inodePercent"] or 0) >= 80
-    rising = pressure["reclaim"] and not previous.get("pressure", {}).get("reclaim")
+    last = previous.get("pressure", {})
+    high = high_pressure(pressure)
+    rising = pressure["reclaim"] and not last.get("reclaim")
+    # The scheduled pass already handles sustained pressure.
+    escalated = high and (previous.get("paused") or not high_pressure(last))
     urgent = str(start) + "-pressure80"
     early = rising and not high and not (jobs(cfg) / urgent).exists()
-    for job, due in ((str(start), True), (str(start) + "-pressure", early), (urgent, high)):
+    for job, due in ((str(start), True), (str(start) + "-pressure", early), (urgent, escalated)):
         status_file = jobs(cfg) / job / "status.json"
         if not status_file.parent.exists():
             if due:

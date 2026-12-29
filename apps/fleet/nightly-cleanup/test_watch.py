@@ -116,7 +116,8 @@ class WatchTest(unittest.TestCase):
         self.rows['at'] = now
         for row in self.rows['hosts'].values():
             row.update(at=now, status='complete')
-        self.assertEqual(len(w.fleet(self.rows, self.cfg, now)), 1)
+        self.assertFalse(w.fleet(self.rows, self.cfg, now - 1))
+        self.assertIn('slot/'+str(self.start), w.fleet(self.rows, self.cfg, now))
         root = self.home / self.cfg['sha'] / 'live' / s.stamp(self.start)
         w.write(root / 'summary.json', dict(complete=True, actionFailures=1))
         self.assertIn('actions/'+str(self.start), w.fleet(self.rows, self.cfg, now))

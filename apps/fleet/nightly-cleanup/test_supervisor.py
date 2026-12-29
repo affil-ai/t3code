@@ -138,6 +138,21 @@ if (action === 'machine') {
         self.assertEqual(snapshot["ready"], [])
         self.assertIsNone(snapshot["started"])
 
+    def test_hourly_claims_across_midnight_under_sustained_pressure(self):
+        midnight = 1798588800  # 2026-12-30 00:00 UTC
+        self.cfg.update(mode="live", first=midnight - 3600)
+        claims = []
+
+        def claim(cfg, job, lock):
+            claims.append(job)
+            s.write(s.jobs(cfg) / job / "status.json", {"status": "complete"})
+
+        with patch.object(s, "machine", claim), patch.object(s.os, "statvfs", return_value=fs(94, 20)):
+            for offset in (-3600, -1, 0, 60, 3599, 3600):
+                with patch.object(s.time, "time", return_value=midnight + offset):
+                    s.tick(self.cfg, self.lock)
+        self.assertEqual(claims, [str(midnight + offset) for offset in (-3600, 0, 3600)])
+
     def test_tick_pressure_and_replay(self):
         self.run_job()
         s.tick(self.cfg, self.lock)
@@ -248,10 +263,11 @@ if (action === 'machine') {
             s.collect(cfg)
         alerts = s.read(s.ARTIFACTS / "health.json")["alerts"]
         self.assertTrue(any("main-host: collection-failed" in line for line in alerts))
-        for start in range(cfg["first"], self.start, s.PERIOD):
-            run = s.series(cfg) / s.stamp(start)
-            self.assertEqual(s.read(run / "missed.json")["missing"], list(s.HOSTS))
-            self.assertFalse((run / "inventory.json").exists())
+        previous = s.series(cfg) / s.stamp(self.start - s.PERIOD)
+        self.assertFalse((previous / "missed.json").exists())
+        run = s.series(cfg) / s.stamp(cfg["first"])
+        self.assertEqual(s.read(run / "missed.json")["missing"], list(s.HOSTS))
+        self.assertFalse((run / "inventory.json").exists())
         with patch.object(s, "verify_reports"):
             s.summarize(run, cfg, True)
         self.assertNotIn("--live", Path("invocations").read_text())

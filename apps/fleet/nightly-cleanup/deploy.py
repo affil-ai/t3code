@@ -11,8 +11,8 @@ public revision.
 
 Start with dry-run. Inspect health.json and the latest report under the
 configured artifacts directory. After approval, disable any older cleanup
-schedule and drain every host. Then run live in the same UTC slot as the dry
-run. Hosts switch at the next 03, 09, 15 or 21 UTC boundary. A failed rollout can
+schedule and drain every host. Then run live in the same UTC hour as the dry
+run. Hosts switch at the next UTC hour. A failed rollout can
 leave hosts individually armed. Pause them before that boundary or reapply
 dry-run to the fleet. Keep the older schedule disabled.
 

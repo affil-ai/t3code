@@ -71,9 +71,8 @@ def fleet(health, cfg, now, pressure=None, prior=None):
     if any("summary failed" in item for item in health["alerts"]):
         problems["summary"] = "Cleanup summary failed"
     if cfg["mode"] == "live":
-        for start in (due-PERIOD, due):
-            if start < cfg["first"]:
-                continue
+        # Keep the oldest report in view for a full slot after its grace expires.
+        for start in range(max(cfg["first"], due - SUP.GRACE), due + PERIOD, PERIOD):
             directory = SUP.ARTIFACTS / cfg["sha"] / "live" / SUP.stamp(start)
             summary = read(directory / "summary.json", {})
             if now - start >= SUP.GRACE and not summary.get("complete"):
