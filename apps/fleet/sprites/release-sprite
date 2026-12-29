@@ -445,6 +445,7 @@ def job(path, lease, sha=None, cmd=None, once=False):
             *cmd,
         )
     check("job" in lease, "No current job. Check status for the last result.")
+    started = time.monotonic()
     while True:
         status = api(
             "script",
@@ -457,7 +458,8 @@ def job(path, lease, sha=None, cmd=None, once=False):
         if status == "running":
             if once:
                 return None
-            time.sleep(8)
+            age = time.monotonic() - started
+            time.sleep(2 if age < 30 else 4 if age < 120 else 8)
             continue
         check(
             re.fullmatch(r"[a-z]+ [0-9]{1,3}( [0-9]{1,8}){4}", status),

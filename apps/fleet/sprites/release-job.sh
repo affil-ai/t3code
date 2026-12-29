@@ -74,8 +74,7 @@ shift
 fleet="$HOME/.config/sprite-fleet"
 . "$fleet/guest.env"
 cd "$HOME/$FLEET_PROJECT_DIR"
-timeout 120 git fetch -q origin "$FLEET_PROJECT_BRANCH"
-timeout 120 git fetch -q origin "$sha"
+timeout 120 git fetch -q origin "$sha" "+refs/heads/$FLEET_PROJECT_BRANCH:refs/remotes/origin/$FLEET_PROJECT_BRANCH"
 [[ "$(git rev-parse FETCH_HEAD)" == "$sha" ]]
 stage=checkout
 git worktree add -q --detach "$dir/src" "$sha"
@@ -83,7 +82,19 @@ cd "$dir/src"
 stage=dependencies
 warn_capacity
 before=$SECONDS
-[[ -z "$FLEET_PROJECT_INSTALL" ]] || timeout -k 15 600 bash -c "$FLEET_PROJECT_INSTALL"
+skip_install=0
+if [[ -x "$fleet/hooks/pre-job-install" ]]; then
+  pre_rc=0
+  "$fleet/hooks/pre-job-install" "$dir/src" || pre_rc=$?
+  if [[ "$pre_rc" -eq 10 ]]; then
+    skip_install=1
+  elif [[ "$pre_rc" -ne 0 ]]; then
+    exit "$pre_rc"
+  fi
+fi
+if [[ "$skip_install" -eq 0 && -n "$FLEET_PROJECT_INSTALL" ]]; then
+  timeout -k 15 600 bash -c "$FLEET_PROJECT_INSTALL"
+fi
 install=$((SECONDS-before))
 verify() {
   local head changes
