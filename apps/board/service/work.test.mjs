@@ -358,6 +358,64 @@ NodeTest.test(
   },
 );
 
+NodeTest.test(
+  "a verified follower returns before a slow chain and cancels remaining lookups",
+  async (t) => {
+    let moved = false;
+    const started = Promise.withResolvers();
+    const canceled = Promise.withResolvers();
+    const { call } = setup(t, async ({ env, thread }, signal) => {
+      if (moved && env === "old") {
+        await started.promise;
+        return { env: "new", thread: "import", active: true };
+      }
+      if (moved && env === "slow") {
+        started.resolve();
+        await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        canceled.resolve();
+      }
+      return { env, thread, active: true };
+    });
+    const {
+      item: { id },
+    } = await call("home", "begin", { ...calendar, private: true });
+    await call("old", "join", { id });
+    await call("slow", "join", { id });
+    moved = true;
+    const found = await call("new", "search", { id }, undefined, "import");
+    NodeAssert.equal(found.items[0].state, "active");
+    NodeAssert.equal(found.items[0].note, undefined);
+    await canceled.promise;
+  },
+);
+
+NodeTest.test("a follower deadline preserves redaction even if a peer answers late", async (t) => {
+  const deadline = new AbortController();
+  const started = Promise.withResolvers(),
+    late = Promise.withResolvers();
+  let delayed = false;
+  const { call } = setup(t, async ({ env, thread }) => {
+    if (delayed && env === "old") {
+      started.resolve();
+      await late.promise;
+      return { env: "new", thread: "import", active: true };
+    }
+    return { env, thread, active: true };
+  });
+  const {
+    item: { id },
+  } = await call("home", "begin", { ...calendar, private: true });
+  await call("old", "join", { id });
+  delayed = true;
+  t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+  const search = call("new", "search", { id }, undefined, "import");
+  await started.promise;
+  deadline.abort();
+  NodeAssert.deepEqual((await search).items, []);
+  late.resolve();
+  NodeAssert.equal((await call("home", "search", { id })).items[0].followers, 1);
+});
+
 NodeTest.test("a failed peer lookup cannot hide another moved private follower", async (t) => {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "lookup-"));
   t.after(() => NodeFS.rmSync(dir, { recursive: true }));

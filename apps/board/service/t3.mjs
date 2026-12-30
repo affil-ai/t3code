@@ -30,9 +30,10 @@ export function decodeResult(name, result) {
 // Only T3's completed handoff on the source proves continuity. Neither a matching
 // title nor an imported thread id by itself establishes who may resume work.
 export function threadLocator(call, environments) {
-  return async ({ env, thread }) => {
+  return async ({ env, thread }, signal = AbortSignal.timeout(12000)) => {
     const route = [];
     for (;;) {
+      signal.throwIfAborted();
       if (
         !environments.has(env) ||
         typeof thread !== "string" ||
@@ -42,15 +43,19 @@ export function threadLocator(call, environments) {
       )
         throw Error("Cannot verify T3 handoff");
       route.push({ env, thread });
-      const result = await call("t3_thread_read", {
-        environmentId: env,
-        threadId: thread,
-        // Request the first page for metadata, without reading the latest reply.
-        afterPosition: -1,
-        limit: 1,
-        maxCharsPerItem: 1,
-        runLimit: 1,
-      });
+      const result = await call(
+        "t3_thread_read",
+        {
+          environmentId: env,
+          threadId: thread,
+          // Request the first page for metadata, without reading the latest reply.
+          afterPosition: -1,
+          limit: 1,
+          maxCharsPerItem: 1,
+          runLimit: 1,
+        },
+        signal,
+      );
       if (result === missingThread) return { env, thread, route, active: false };
       const detail = result.thread;
       if (
@@ -87,16 +92,16 @@ export function t3({ t3Url, login, environmentId, machines }) {
     );
     return client;
   }
-  async function call(name, args) {
+  async function call(name, args, signal) {
     const session = (connection ??= { client: connect(), inFlight: 0 });
     session.inFlight++;
     let result;
     try {
       result = await (
         await session.client
-      ).callTool({ name, arguments: args }, undefined, { timeout: 12000 });
+      ).callTool({ name, arguments: args }, undefined, { timeout: 12000, signal });
     } catch {
-      if (connection === session) connection = undefined;
+      if (!signal?.aborted && connection === session) connection = undefined;
       throw Error("Could not verify T3 connection");
     } finally {
       // Retire a failed client immediately, but let its other peer reads finish.

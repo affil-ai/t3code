@@ -219,12 +219,21 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
   // keeps its original address and can still receive a retried close notice.
   async function refreshFollower(w, who) {
     if (w.followers.some((f) => owner(f, who))) return true;
-    // Slow peers must share one wait instead of consuming the caller's
-    // deadline one follower at a time.
-    const current = await Promise.allSettled(w.followers.map((f) => locate(f)));
-    const index = current.findIndex(
-      (result) => result.status === "fulfilled" && owner(result.value, who),
-    );
+    if (!w.followers.length) return false;
+    // Bound the entire search, including repeated moves and connection setup.
+    // A matched address must not wait for an unrelated slow peer.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(12000)]);
+    const expired = new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(-1), { once: true });
+    });
+    const checks = w.followers.map(async (follower, index) => {
+      const current = await locate(follower, signal);
+      if (!owner(current, who)) throw Error("Different follower");
+      return index;
+    });
+    const index = await Promise.race([Promise.any(checks).catch(() => -1), expired]);
+    stop.abort();
     if (index === -1) return false;
     w.followers[index] = who;
     return true;
