@@ -43,6 +43,8 @@ Only enroll trusted teammates. The coordinator checks active T3 runs and derives
 
 ## Recovery
 
+After moving a thread, call `board_begin` from the destination with the existing scopes. Board checks the completed T3 move on the original host and follows it across enrolled machines. The destination resumes the same reservation immediately, including private work. It needs no reverse link or `takeover`. A fork or a matching title does not transfer ownership. If a host cannot verify the move, the reservation stays in place. Retry after connectivity returns.
+
 The coordinator stores Vercel Board locally and keeps an adjacent SQLite scope index. Back up the directory while stopped, excluding the socket and lock. Maintenance renews Board leases every minute and retries interrupted transitions after restart. Lost connectivity preserves reservations. After five minutes without an update, an inactive owner becomes interrupted. Waiting items retain their reservations. Resume with the same scopes. To transfer interrupted team work, check prior changes, confirm the former run stopped and pass its ID in `takeover` with the full matching scopes. Private work must be resumed by its owner. Follow-up runs need their own authorization.
 
 ## Optional writable Inspector

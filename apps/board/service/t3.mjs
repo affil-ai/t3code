@@ -2,7 +2,77 @@ import * as NodeFS from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-export function t3({ t3Url, login, environmentId }) {
+const missingThread = Symbol("missing thread");
+const activeStates = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const inactiveStates = new Set([
+  "idle",
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+
+export function decodeResult(name, result) {
+  const data = result.structuredContent ?? JSON.parse(result.content[0].text);
+  if (!result.isError) return data;
+  // Only a typed response from the thread service proves absence. An unavailable
+  // machine or an unreadable reply must never open up a reservation to takeover.
+  if (
+    name === "t3_thread_read" &&
+    data?._tag === "OrchestratorMcpFailure" &&
+    data.code === "thread_not_found"
+  )
+    return missingThread;
+  throw Error("T3 call failed");
+}
+
+// Only T3's completed handoff on the source proves continuity. Neither a matching
+// title nor an imported thread id by itself establishes who may resume work.
+export function threadLocator(call, environments) {
+  return async ({ env, thread }, signal = AbortSignal.timeout(12000)) => {
+    const route = [];
+    for (;;) {
+      signal.throwIfAborted();
+      if (
+        !environments.has(env) ||
+        typeof thread !== "string" ||
+        !thread ||
+        route.some((hop) => hop.env === env && hop.thread === thread) ||
+        route.length >= 12
+      )
+        throw Error("Cannot verify T3 handoff");
+      route.push({ env, thread });
+      const result = await call(
+        "t3_thread_read",
+        {
+          environmentId: env,
+          threadId: thread,
+          // Request the first page for metadata, without reading the latest reply.
+          afterPosition: -1,
+          limit: 1,
+          maxCharsPerItem: 1,
+          runLimit: 1,
+        },
+        signal,
+      );
+      if (result === missingThread) return { env, thread, route, active: false };
+      const detail = result.thread;
+      if (
+        detail?.threadId !== thread ||
+        (!activeStates.has(detail.status) && !inactiveStates.has(detail.status))
+      )
+        throw Error("Incomplete T3 thread lookup");
+      if (detail.movedTo == null) {
+        return { env, thread, route, active: !detail.archived && activeStates.has(detail.status) };
+      }
+      env = detail.movedTo.environmentId;
+      thread = detail.movedTo.threadId;
+    }
+  };
+}
+
+export function t3({ t3Url, login, environmentId, machines }) {
   const url = new URL(t3Url);
   if (url.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
     throw Error("Use a local T3 server");
@@ -22,37 +92,30 @@ export function t3({ t3Url, login, environmentId }) {
     );
     return client;
   }
-  async function call(name, args) {
-    const pending = (connection ??= connect());
+  async function call(name, args, signal) {
+    const session = (connection ??= { client: connect(), inFlight: 0 });
+    session.inFlight++;
+    let result;
     try {
-      const result = await (
-        await pending
-      ).callTool({ name, arguments: args }, undefined, { timeout: 12000 });
-      if (result.isError) throw Error("T3 call failed");
-      return result.structuredContent ?? JSON.parse(result.content[0].text);
+      result = await (
+        await session.client
+      ).callTool({ name, arguments: args }, undefined, { timeout: 12000, signal });
     } catch {
-      if (connection === pending) connection = undefined;
-      void pending.then((c) => c.close()).catch(() => {});
+      if (!signal?.aborted && connection === session) connection = undefined;
       throw Error("Could not verify T3 connection");
+    } finally {
+      // Retire a failed client immediately, but let its other peer reads finish.
+      session.inFlight--;
+      if (!session.inFlight && connection !== session)
+        void session.client.then((c) => c.close()).catch(() => {});
     }
+    // A tool refusal does not invalidate the shared transport.
+    return decodeResult(name, result);
   }
-  async function active({ env, thread }) {
-    let cursor;
-    for (let page = 0; page < 20; page++) {
-      const data = await call("t3_thread_list", {
-        environmentId: env,
-        allProjects: true,
-        includeSubagents: true,
-        statuses: ["preparing", "queued", "starting", "running", "waiting"],
-        limit: 100,
-        cursor,
-      });
-      if (data.threads.some((t) => t.threadId === thread)) return true;
-      if (data.nextCursor == null) return false;
-      cursor = data.nextCursor;
-    }
-    throw Error("Incomplete T3 activity check");
-  }
+  const locate = threadLocator(
+    call,
+    new Set([environmentId, ...machines.map((m) => m.environmentId)]),
+  );
   async function notify({ env, thread }, id, delivery) {
     await call("t3_thread_send", {
       environmentId: env,
@@ -66,7 +129,7 @@ export function t3({ t3Url, login, environmentId }) {
     });
   }
   return {
-    active,
+    locate,
     notify,
     async verify() {
       if ((await call("t3_environment_read", {})).environmentId !== environmentId)

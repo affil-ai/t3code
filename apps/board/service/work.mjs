@@ -67,7 +67,7 @@ function line(value, max) {
 
 // A single writer serializes all requests. Commit scope reservations before crossing
 // into the Board SDK. A restart retries pending transitions with the same operation id.
-export function coordinator(dir, active, notify, clock = Date.now, config) {
+export function coordinator(dir, locate, notify, clock = Date.now, config) {
   const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "index.sqlite"));
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS work(id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -88,6 +88,16 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
       .map((r) => JSON.parse(r.body));
   const save = (w) =>
     db.prepare("INSERT OR REPLACE INTO work VALUES(?,?)").run(w.id, JSON.stringify(w));
+  function transaction(write) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      write();
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   const view = (w, who) => {
     const mine = owner(w, who);
     const base = {
@@ -171,8 +181,7 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     if (w.state !== "active") delete w.claim;
     delete w.importing;
     delete w.pending;
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    transaction(() => {
       save(w);
       if (op && !open(w)) {
         for (const follower of w.followers)
@@ -182,11 +191,75 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
             JSON.stringify(follower),
           );
       }
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
+    });
+  }
+
+  // A move continues the same reservation, even for waiting or private work.
+  // Persist the new owner before touching the SDK so reconciliation can retry.
+  async function refreshOwner(w) {
+    // Keep the stored conflict available to callers when its host is offline.
+    // Only a verified inactive owner permits takeover. SDK write errors still propagate.
+    const current = await locate(w).catch(() => null);
+    if (!current) return "unknown";
+    if (!owner(w, current)) {
+      w.env = current.env;
+      w.thread = current.thread;
+      w.followers = w.followers.filter((f) => !owner(f, current));
+      if (w.state === "interrupted") w.state = "active";
+      w.at = clock();
+      w.pending = crypto.randomUUID();
+      save(w);
+      await sync(w);
+      return "moved";
     }
+    return current.active ? "active" : "inactive";
+  }
+
+  // Only verified moves confer membership. A temporarily unreachable subscriber
+  // keeps its original address and can still receive a retried close notice.
+  async function refreshFollower(w, who) {
+    if (w.followers.some((f) => owner(f, who))) return true;
+    if (!w.followers.length) return false;
+    // Bound the entire search, including repeated moves and connection setup.
+    // A matched address must not wait for an unrelated slow peer.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(12000)]);
+    const expired = new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(-1), { once: true });
+    });
+    const checks = w.followers.map(async (follower, index) => {
+      const current = await locate(follower, signal);
+      if (!owner(current, who)) throw Error("Different follower");
+      return index;
+    });
+    const index = await Promise.race([Promise.any(checks).catch(() => -1), expired]);
+    stop.abort();
+    if (index === -1) return false;
+    w.followers[index] = who;
+    return true;
+  }
+
+  async function deliver(wake) {
+    const from = JSON.parse(wake.who);
+    const { env, thread, route } = await locate(from);
+    const to = { env, thread };
+    const w = JSON.parse(db.prepare("SELECT body FROM work WHERE id=?").get(wake.work).body);
+    if (owner(w, to)) return;
+    if (!owner(from, to)) {
+      w.followers = w.followers.filter((f) => !owner(f, from));
+      // A later address on this path owns the notice, even if it has already
+      // received it and moved again while the earlier address was offline.
+      if (w.followers.some((f) => (route ?? [to]).some((hop) => owner(f, hop)))) {
+        save(w);
+        return;
+      }
+      w.followers.push(to);
+      transaction(() => {
+        save(w);
+        db.prepare("UPDATE wakes SET who=? WHERE id=?").run(JSON.stringify(to), wake.id);
+      });
+    }
+    await notify(to, wake.work, wake.id);
   }
 
   async function run(env, req) {
@@ -204,7 +277,8 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
       key = JSON.stringify(who),
       request = JSON.stringify(req);
     if (request.length > 12000) throw Error("Request too large");
-    if (!(await active(who))) throw Error("No active T3 run for this thread");
+    const caller = await locate(who);
+    if (!caller.active || !owner(caller, who)) throw Error("No active T3 run for this thread");
     const receipt = db.prepare("SELECT * FROM receipts WHERE id=?").get(id);
     if (receipt) {
       if (receipt.who !== key || receipt.request !== request) throw Error("Request id reused");
@@ -227,8 +301,18 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     const get = () => all.find((w) => w.id === a.id);
     let w = get(),
       decision;
+    if (
+      w &&
+      open(w) &&
+      !w.pending &&
+      !owner(w, who) &&
+      ["board_update", "board_finish", "board_join"].includes(tool)
+    ) {
+      await refreshOwner(w);
+    }
     if (tool === "board_search") {
       const terms = words(String(a.query ?? ""));
+      if (w?.private && !a.mine && !owner(w, who)) await refreshFollower(w, who);
       const matches = (a.id || a.history ? all : list).filter(
         (item) =>
           (!a.id || item.id === a.id) &&
@@ -270,6 +354,8 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
         targets = scopes(a.scopes);
       const conflicts = list.filter((x) => intersects(x.scopes, targets));
       const exact = conflicts.find((x) => targets.every((s) => x.scopes.some((t) => prefix(s, t))));
+      const ownerStatus =
+        exact && !exact.pending && !owner(exact, who) ? await refreshOwner(exact) : undefined;
       if (
         exact &&
         (owner(exact, who) || a.takeover === exact.id) &&
@@ -288,7 +374,7 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
         targets.length === exact.scopes.length &&
         targets.every((x) => exact.scopes.includes(x)) &&
         !exact.private &&
-        !(await active(exact))
+        ownerStatus === "inactive"
       ) {
         w = exact;
         w.followers = w.followers.filter((f) => !owner(f, who));
@@ -317,9 +403,11 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     } else {
       if (!w || !open(w) || w.pending) throw Error("No open work available for that id");
       if (tool === "board_join") {
-        if (!owner(w, who) && !w.followers.some((f) => owner(f, who))) {
-          if (w.followers.length >= 100) throw Error("Too many followers");
-          w.followers.push(who);
+        if (!owner(w, who)) {
+          if (!(await refreshFollower(w, who))) {
+            if (w.followers.length >= 100) throw Error("Too many followers");
+            w.followers.push(who);
+          }
           save(w);
         }
         return { decision: "joined", item: show(w) };
@@ -366,8 +454,10 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     for (const w of rows()) {
       try {
         if (w.pending || (shared && !w.private && (!w.generation || w.importing))) await sync(w);
-        else if (w.state === "active") {
-          if (clock() - w.at > 300000 && !(await active(w))) {
+        else if (open(w)) {
+          const status = await refreshOwner(w);
+          if (status === "moved" || w.state !== "active") continue;
+          if (status === "inactive" && clock() - w.at > 300000) {
             w.state = "interrupted";
             w.pending = crypto.randomUUID();
             save(w);
@@ -380,7 +470,7 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     }
     for (const wake of db.prepare("SELECT * FROM wakes ORDER BY attempts LIMIT 12").all()) {
       try {
-        await notify(JSON.parse(wake.who), wake.work, wake.id);
+        await deliver(wake);
         db.prepare("DELETE FROM wakes WHERE id=?").run(wake.id);
       } catch {
         db.prepare("UPDATE wakes SET attempts=attempts+1 WHERE id=?").run(wake.id);
