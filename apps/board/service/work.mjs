@@ -1,5 +1,6 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodePath from "node:path";
+import { sharedBoard } from "./inspector.mjs";
 import { board } from "@vercel/board";
 import { local } from "@vercel/board/backend-local";
 
@@ -66,14 +67,20 @@ function line(value, max) {
 
 // A single writer serializes all requests. Commit scope reservations before crossing
 // into the Board SDK. A restart retries pending transitions with the same operation id.
-export function coordinator(dir, active, notify, clock = Date.now) {
+export function coordinator(dir, active, notify, clock = Date.now, config) {
   const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "index.sqlite"));
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS work(id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, who TEXT, request TEXT, result TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS wakes(id TEXT PRIMARY KEY, work TEXT, who TEXT, attempts INTEGER DEFAULT 0);`);
   const backend = local({ dir });
-  const team = board({ backend });
+  const internal = board({ backend });
+  const shared = config?.inspector && sharedBoard(dir, config);
+  if (
+    !shared &&
+    db.prepare("SELECT 1 FROM work WHERE json_extract(body, '$.generation') IS NOT NULL").get()
+  )
+    throw Error("Shared board configuration required");
   const rows = () =>
     db
       .prepare("SELECT body FROM work")
@@ -94,6 +101,7 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       ...base,
       private: w.private,
       title: w.title,
+      ...(w.machine ? { machine: w.machine, channel: w.channel } : {}),
       scopes: w.scopes,
       ...(w.note ? { note: w.note } : {}),
       owner: `t3-thread://v2/${w.env}/${w.thread}`,
@@ -103,7 +111,27 @@ export function coordinator(dir, active, notify, clock = Date.now) {
 
   async function sync(w) {
     const op = w.pending;
-    if (!w.task) {
+    const publish = shared && !w.private;
+    const machine = publish && shared.routes.machine(w.env);
+    if (publish && w.machine !== machine) {
+      if (w.generation && w.task) {
+        const previous = await shared.team.thread(w.task);
+        if (previous.message.task.state !== "canceled")
+          await shared.team.tasks.cancel(w.task, "Transferred to " + machine);
+      }
+      w.machine = machine;
+      w.channel ??= shared.routes.channel(w);
+      w.generation = crypto.randomUUID();
+      w.importing = !op;
+      delete w.task;
+      delete w.claim;
+      save(w);
+    }
+    const team = publish ? shared.team.as(machine) : internal;
+    if (publish && !w.task) {
+      w.task = await shared.create(w);
+      save(w);
+    } else if (!w.task) {
       const { task } = await team.tasks.create("work", { id: w.id, text: w.title, noSync: true });
       w.task = task.id;
       save(w);
@@ -115,9 +143,9 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       task.state === "claimed" && Date.parse(task.claim.until) <= Date.now()
         ? "expired"
         : task.state;
-    if (op)
+    if (op || w.importing)
       await team.reply(w.task, {
-        id: op,
+        id: op ?? "import-" + w.generation,
         text: w.state + " · " + (w.note || w.title),
         noSync: true,
       });
@@ -141,11 +169,12 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       if (w.state === "done") await held.complete(w.note);
     } else if (w.state !== "done") throw Error("Unexpected terminal task");
     if (w.state !== "active") delete w.claim;
+    delete w.importing;
     delete w.pending;
     db.exec("BEGIN IMMEDIATE");
     try {
       save(w);
-      if (!open(w)) {
+      if (op && !open(w)) {
         for (const follower of w.followers)
           db.prepare("INSERT OR IGNORE INTO wakes(id,work,who) VALUES(?,?,?)").run(
             w.id + "-" + w.followers.indexOf(follower),
@@ -208,8 +237,29 @@ export function coordinator(dir, active, notify, clock = Date.now) {
           [...terms].every((t) => JSON.stringify(show(item)).toLowerCase().includes(t)),
       );
       const start = Number.isSafeInteger(a.offset) && a.offset > 0 ? a.offset : 0;
+      const items = matches.slice(start, start + 10).map(show);
+      if (shared) {
+        for (const item of items) {
+          const work = all.find((x) => x.id === item.id);
+          if (!work.generation || !work.task) continue;
+          const { replies } = await shared.team.thread(work.task);
+          const comments = replies.filter(
+            (r) => r.by.principal === "t3:user:inspector" && !r.deleted,
+          );
+          if (comments.length) item.comments = comments.slice(-3).map((r) => r.text.slice(0, 500));
+        }
+      }
       return {
-        items: matches.slice(start, start + 10).map(show),
+        items,
+        ...(shared && !a.id && !a.mine && !start
+          ? {
+              inspectorTasks: (await shared.inbox())
+                .filter((task) =>
+                  [...terms].every((term) => JSON.stringify(task).toLowerCase().includes(term)),
+                )
+                .slice(0, 10),
+            }
+          : {}),
         next: matches.length > start + 10 ? start + 10 : null,
       };
     }
@@ -315,7 +365,7 @@ export function coordinator(dir, active, notify, clock = Date.now) {
     db.prepare("DELETE FROM receipts WHERE at<?").run(clock() - 86400000);
     for (const w of rows()) {
       try {
-        if (w.pending) await sync(w);
+        if (w.pending || (shared && !w.private && (!w.generation || w.importing))) await sync(w);
         else if (w.state === "active") {
           if (clock() - w.at > 300000 && !(await active(w))) {
             w.state = "interrupted";
@@ -347,9 +397,18 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       return result;
     };
   return {
+    inspect: shared?.inspect,
+    seed: serial(async () => {
+      if (!shared) return;
+      await shared.seed();
+      for (const w of rows()) {
+        if (!w.private && (!w.generation || w.importing)) await sync(w);
+      }
+    }),
     run: serial(run),
     maintain: serial(maintain),
     close: serial(async () => {
+      await shared?.close();
       await backend.close();
       db.close();
     }),

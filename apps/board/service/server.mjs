@@ -6,6 +6,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import { startRemote } from "../remote.mjs";
+import { serveInspector } from "./inspector.mjs";
 import { coordinator } from "./work.mjs";
 import { t3 } from "./t3.mjs";
 
@@ -15,7 +16,9 @@ NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
 const cfg = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, "config.json"), "utf8"));
 const api = t3(cfg);
 await api.verify();
-const service = coordinator(dir, api.active, api.notify);
+const service = coordinator(dir, api.active, api.notify, Date.now, cfg);
+await service.seed();
+const web = cfg.inspector && serveInspector(cfg.inspector, service.inspect);
 async function handle(env, request) {
   try {
     return await service.run(env, request);
@@ -78,6 +81,8 @@ async function upkeep() {
 }
 void upkeep();
 process.once("SIGTERM", async () => {
+  web?.close();
+  web?.closeAllConnections();
   server.close();
   await stop();
   await service.close();

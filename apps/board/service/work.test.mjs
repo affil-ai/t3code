@@ -1,3 +1,6 @@
+import * as NodeEvents from "node:events";
+import * as NodeSqlite from "node:sqlite";
+import { routing, serveInspector } from "./inspector.mjs";
 import * as NodeTest from "node:test";
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
@@ -204,3 +207,171 @@ NodeTest.test(
     );
   },
 );
+
+NodeTest.test(
+  "Inspector preserves owners, isolates private work and shares replies across restart",
+  async (t) => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "board-web-"));
+    const cfg = {
+      environmentId: "home",
+      machines: [{ name: "worker-2", environmentId: "peer" }],
+      inspector: {
+        machine: "home-1",
+        channels: { C1: "engineering", C2: "support" },
+        fallback: "general",
+        routes: { "affil/product": "support" },
+      },
+    };
+    const offline = new Set();
+    let time = 1700000000000;
+    const start = (config) =>
+      coordinator(
+        dir,
+        async (w) => !offline.has(w.env),
+        async () => {},
+        () => time,
+        config,
+      );
+    let service = start();
+    t.after(async () => {
+      await service.close();
+      NodeFS.rmSync(dir, { recursive: true });
+    });
+    const run = (env, tool, args) =>
+      service.run(env, { threadId: "test", tool: "board_" + tool, args, id: crypto.randomUUID() });
+    const { item } = await run("peer", "begin", calendar);
+    await run("home", "begin", { private: true, title: "hidden record", scopes: ["test/private"] });
+    await service.close();
+    service = start(cfg);
+    await service.seed();
+    const origin = "https://example.org";
+    const call = async (path, body, from = origin) => {
+      const res = await service.inspect(
+        new Request(origin + "/board" + path, {
+          method: body ? "POST" : "GET",
+          headers: {
+            "x-inspect-token": "page",
+            "x-board-profile": "alex",
+            "content-type": "application/json",
+            origin: from,
+            "x-actor": "worker-2",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+      return { status: res.status, ...(await res.json()) };
+    };
+    NodeAssert.deepEqual((await call("/channels")).channels.map((c) => c.path).sort(), [
+      "engineering",
+      "general",
+      "support",
+    ]);
+    const { tasks } = await call("/tasks?state=all");
+    NodeAssert.equal(tasks.length, 1);
+    const { message } = tasks[0];
+    NodeAssert.equal(message.channel, "support");
+    NodeAssert.equal(message.task.owner, "t3:user:worker-2");
+    NodeAssert.equal(
+      (await call("/actors")).actors.find((a) => a.id === message.task.owner).name,
+      "worker-2",
+    );
+    NodeAssert.equal(
+      (await call("/tasks/" + message.id + "/cancel", { reason: "no" })).status,
+      403,
+    );
+    NodeAssert.equal((await call("/messages/" + message.id + "/edit", { text: "no" })).status, 403);
+    NodeAssert.equal(
+      (await call("/messages", { re: message.id, text: "no" }, "https://evil.example")).status,
+      403,
+    );
+    NodeAssert.equal((await call("/messages", { re: message.id, text: "reviewed" })).status, 201);
+    const manual = await call("/tasks", { channel: "engineering", text: "A human task" });
+    NodeAssert.equal(manual.task.task.owner, "t3:user:inspector");
+    NodeAssert.equal((await run("peer", "search", {})).inspectorTasks[0].title, "A human task");
+    NodeAssert.equal(
+      (await call("/tasks/" + manual.task.id + "/cancel", { reason: "own task" })).status,
+      200,
+    );
+    await service.close();
+    service = start(cfg);
+    await service.seed();
+    const result = (await run("home", "search", { id: item.id })).items[0];
+    NodeAssert.deepEqual(result.comments, ["reviewed"]);
+    NodeAssert.equal(result.machine, "worker-2");
+    NodeAssert.equal((await run("home", "begin", calendar)).decision, "existing");
+    await run("peer", "update", { id: item.id, note: "check", waiting: true });
+    await run("peer", "finish", { id: item.id, note: "verified" });
+    NodeAssert.equal((await call("/tasks?state=all")).tasks.length, 2);
+    const next = await run("peer", "begin", calendar);
+    offline.add("peer");
+    time += 310000;
+    await service.maintain();
+    const transfer = await run("home", "begin", { ...calendar, takeover: next.item.id });
+    NodeAssert.equal(transfer.item.machine, "home-1");
+    const open = (await call("/tasks?state=open")).tasks;
+    NodeAssert.equal(open.length, 1);
+    NodeAssert.equal(open[0].message.task.owner, "t3:user:home-1");
+    NodeAssert.equal(open[0].message.task.claim.token, undefined);
+  },
+);
+
+NodeTest.test("channel routing respects the bridge environment and the public directory", (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "board-route-"));
+  const bridge = NodePath.join(dir, "fixture.db");
+  const db = new NodeSqlite.DatabaseSync(bridge);
+  db.exec(`CREATE TABLE binding(thread_id TEXT,channel_id TEXT,muted INTEGER);
+    CREATE TABLE thread_environment(thread_id TEXT,environment_id TEXT);
+    INSERT INTO binding VALUES ('local','C1',0), ('linked','C2',0), ('private','C3',0), ('muted','C1',1), ('many','C1',0), ('many','C2',0);
+    INSERT INTO thread_environment VALUES ('linked','remote');`);
+  db.close();
+  const r = routing({
+    environmentId: "home",
+    machines: [],
+    inspector: {
+      machine: "home-1",
+      channels: { C1: "design", C2: "engineering" },
+      fallback: "general",
+      bridge,
+    },
+  });
+  t.after(() => {
+    r.close();
+    NodeFS.rmSync(dir, { recursive: true });
+  });
+  const name = (thread, env = "home") => r.channel({ thread, env, scopes: [] });
+  NodeAssert.equal(name("local"), "design");
+  NodeAssert.equal(name("linked", "remote"), "engineering");
+  for (const thread of ["linked", "muted", "many", "private", "unknown"])
+    NodeAssert.equal(name(thread), "general");
+});
+
+NodeTest.test("Inspector authenticates the page and API and strips the password", async (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "board-http-"));
+  const passwordFile = NodePath.join(dir, "password");
+  const password = crypto.randomUUID();
+  NodeFS.writeFileSync(passwordFile, password);
+  const server = serveInspector(
+    { host: "127.0.0.1", port: 0, origin: "https://example.org", passwordFile },
+    async (req) =>
+      Response.json({
+        url: req.url,
+        credentials: req.headers.has("authorization"),
+        body: await req.text(),
+      }),
+  );
+  await NodeEvents.once(server, "listening");
+  t.after(() => {
+    server.close();
+    NodeFS.rmSync(dir, { recursive: true });
+  });
+  const url = "http://127.0.0.1:" + server.address().port;
+  for (const path of ["/", "/tasks", "/board/tasks", "/app.js"])
+    NodeAssert.equal((await fetch(url + path)).status, 401);
+  const headers = { authorization: "Basic " + Buffer.from("board:" + password).toString("base64") };
+  const res = await fetch(url + "/board/messages", { method: "POST", headers, body: "hello" });
+  NodeAssert.deepEqual(await res.json(), {
+    url: "https://example.org/board/messages",
+    credentials: false,
+    body: "hello",
+  });
+});
