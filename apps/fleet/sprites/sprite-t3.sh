@@ -19,6 +19,59 @@ live() {
   curl -fsS -o /dev/null -m 5 http://127.0.0.1:8081/health || return 1
   printf '%s\n' "$version"
 }
+# T3 caches its headless browser after the last tab closes. Check all threads,
+# including archived ones, against one stable revision of the preview manager.
+no_tabs() {
+  timeout 25 node --input-type=module - "$u/statev2.sqlite" "$HOME/.t3/runtime/versions/$current/t3" <<'JS'
+import { execFileSync } from "node:child_process";
+
+const run = (bin, ...args) =>
+  execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
+const threads = () => JSON.parse(run("sqlite3", "-readonly", "-json", process.argv[2],
+  "select thread_id from orchestration_v2_projection_threads order by thread_id"));
+const busy = () => process.exit(1);
+
+async function check() {
+  const ids = threads();
+  if (!ids.length) busy();
+  const token = run(process.argv[3], "auth", "session", "issue", "--scope", "orchestration:read",
+    "--ttl", "90s", "--label", "Sprite idle check", "--token-only");
+  const response = await fetch("http://127.0.0.1:8081/api/auth/websocket-ticket/rpc", {
+    method: "POST", headers: { authorization: "Bearer " + token }, redirect: "error",
+  });
+  if (!response.ok) busy();
+  const { ticket } = await response.json();
+  if (!ticket) busy();
+  const ws = new WebSocket("ws://127.0.0.1:8081/ws?orchestrationProtocol=2&wsTicket=" + encodeURIComponent(ticket));
+  let next = 0, epoch, revision;
+  const pending = new Set();
+  function send() {
+    while (next < ids.length && pending.size < 8) {
+      const id = String(next);
+      pending.add(id);
+      ws.send(JSON.stringify({ _tag: "Request", id, tag: "preview.list",
+        payload: { threadId: ids[next++].thread_id }, headers: [] }));
+    }
+  }
+  ws.onopen = send;
+  ws.onerror = ws.onclose = busy;
+  ws.onmessage = ({ data }) => {
+    for (const reply of [JSON.parse(data)].flat()) {
+      if (reply._tag !== "Exit" || !pending.delete(reply.requestId) || reply.exit._tag !== "Success") busy();
+      const { sessions, serverEpoch, revision: rev } = reply.exit.value;
+      if (!Array.isArray(sessions) || sessions.length || !serverEpoch || !Number.isSafeInteger(rev)) busy();
+      epoch ??= serverEpoch;
+      revision ??= rev;
+      if (epoch !== serverEpoch || revision !== rev) busy();
+    }
+    send();
+    if (pending.size) return;
+    process.exit(JSON.stringify(ids) === JSON.stringify(threads()) ? 0 : 1);
+  };
+}
+check().catch(busy);
+JS
+}
 idle() {
   # Fail closed on unfamiliar schemas, unfinished turns (including queued/approval),
   # workflows, terminal jobs and other subprocesses. Repeat behind the closed front before restarting.
@@ -28,7 +81,8 @@ idle() {
        or exists(select 1 from orchestration_v2_projection_runtime_requests where resolved_at is null)
        or exists(select 1 from workflow_runs where ended_at is null);') || return 1
   [[ "$count" == 0 ]] || return 1
-  python3 -I - "$(jq -er .pid "$runtime")" <<'PY'
+  local browser
+  browser=$(python3 -I - "$(jq -er .pid "$runtime")" <<'PY'
 import pathlib, sys
 children = {}
 for path in pathlib.Path('/proc').glob('[0-9]*/stat'):
@@ -38,21 +92,38 @@ for path in pathlib.Path('/proc').glob('[0-9]*/stat'):
         continue
     children.setdefault(fields[1], []).append((path.parent.name, fields[4]))
 root = pathlib.Path('/proc', sys.argv[1], 'exe').resolve(strict=True).parent
+home = pathlib.Path.home()
+tools = home / '.t3/tools/chrome-headless-shell/linux64'
+profiles = home / '.t3/userdata/server-browser/profiles'
+browsers = {}
 todo = [sys.argv[1]]
 while todo:
-    for child, tty in children.get(todo.pop(), []):
+    parent = todo.pop()
+    for child, tty in children.get(parent, []):
         if tty != '0':
             sys.exit(1)
         try:
             exe = pathlib.Path('/proc', child, 'exe').resolve(strict=True)
         except (FileNotFoundError, ProcessLookupError):
             continue
-        # Only the runtime's own helpers may go down with it. Independent
-        # build services outside this process tree are never restarted.
-        if not exe.is_relative_to(root) or exe.name not in ('t3', 't3-resource-monitor'):
+        if parent in browsers:
+            if exe != browsers[parent]:
+                sys.exit(1)
+            browsers[child] = exe
+        elif parent == sys.argv[1] and exe.parent.parent == tools and exe.name == 'chrome-headless-shell':
+            args = pathlib.Path('/proc', child, 'cmdline').read_bytes().decode().split(chr(0))
+            dirs = [pathlib.Path(a.split('=', 1)[1]) for a in args if a.startswith('--user-data-dir=')]
+            if (len(dirs) != 1 or dirs[0].resolve().parent != profiles or
+                    '--headless' not in args or '--remote-debugging-pipe' not in args):
+                sys.exit(1)
+            browsers[child] = exe
+        elif not exe.is_relative_to(root) or exe.name not in ('t3', 't3-resource-monitor'):
             sys.exit(1)
         todo.append(child)
+print('check' if browsers else 'none')
 PY
+  ) || return 1
+  [[ "$browser" == none ]] || { [[ "$browser" == check ]] && no_tabs; }
 }
 verify() {
   [[ "$(live)" == "$want" && "$(cli)" == "$want" && "$(<"$u/environment-id")" == "$identity" ]] &&

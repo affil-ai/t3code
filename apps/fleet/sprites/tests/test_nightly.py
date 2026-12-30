@@ -118,6 +118,65 @@ class Nightly(unittest.TestCase):
             self.assertEqual(self.nightly("--all"), (1, ""), file)
             started.unlink()
 
+    def test_only_idle_t3_browser_allows_a_restart(self):
+        # Keep the browser a real child of a fake server. The updater inspects /proc.
+        import shutil
+        import sqlite3
+        u = self.home / ".t3/userdata"
+        u.mkdir(parents=True)
+        with sqlite3.connect(u / "statev2.sqlite") as db:
+            db.executescript("""
+                create table orchestration_v2_projection_runs(completed_at);
+                create table orchestration_v2_projection_runtime_requests(resolved_at);
+                create table workflow_runs(ended_at);
+                create table orchestration_v2_projection_threads(thread_id);
+                insert into orchestration_v2_projection_threads values ('first'), ('last');
+            """)
+        program(self.home / ".t3/runtime/versions/live/t3", "#!/bin/sh\necho fixture\n")
+        chrome = self.home / ".t3/tools/chrome-headless-shell/linux64/1/chrome-headless-shell"
+        chrome.parent.mkdir(parents=True)
+        shutil.copy("/bin/bash", chrome)
+        stub = self.home / "mock.cjs"
+        stub.write_text("""
+global.fetch = async () => ({ok: true, json: async () => ({ticket: "test"})});
+global.WebSocket = class {
+  constructor() { queueMicrotask(() => this.onopen()); }
+  send(data) {
+    const {id, tag, payload} = JSON.parse(data);
+    if (tag !== "preview.list") process.exit(2);
+    const last = payload.threadId === "last";
+    const mode = process.env.PREVIEW;
+    const value = {serverEpoch: "test", revision: last && mode === "race" ? 4 : 3,
+      sessions: last && mode === "open" ? [{}] : []};
+    const exit = { _tag: mode === "error" ? "Failure" : "Success", value };
+    queueMicrotask(() => this.onmessage({data: JSON.stringify({_tag: "Exit", requestId: id, exit})}));
+  }
+};
+""")
+        script = (HERE / "sprite-t3.sh").read_text().split('if [[ "$mode" == verify ]]')[0]
+        (self.home / ".sprite-name").write_text("test")
+        (u / "environment-id").write_text("env")
+        version = "0.1.2-nightly.20260101.1234"
+        for managed in (True, False):
+            profile = u / "server-browser/profiles/default" if managed else self.home / "another"
+            with subprocess.Popen(
+                ["bash", "-c", '"$@"; :', "server", chrome, "-c", "echo ready; read -r _",
+                 "chrome", "--headless", "--remote-debugging-pipe", f"--user-data-dir={profile}"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
+            ) as server:
+                self.assertEqual(server.stdout.readline(), b"ready\n")
+                (u / "server-runtime.json").write_text(json.dumps({"pid": server.pid}))
+                for mode in ("empty", "open", "race", "error"):
+                    with self.subTest(managed=managed, mode=mode):
+                        result = subprocess.run(
+                            ["bash", "-c", script + "\ncurrent=live; idle", "check", "stage",
+                             "test", version, "env"], timeout=10,
+                            env={**os.environ, "HOME": str(self.home), "PREVIEW": mode,
+                                 "NODE_OPTIONS": f"--require={stub}"},
+                        )
+                        self.assertEqual(result.returncode == 0, managed and mode == "empty")
+                server.stdin.close()
+
     def test_busy_locked_and_leased(self):
         code, calls = self.nightly("team-a", STAGE="staged", ACTIVITY="busy")
         self.assertNotEqual(code, 0)
