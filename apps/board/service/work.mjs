@@ -67,7 +67,7 @@ function line(value, max) {
 
 // A single writer serializes all requests. Commit scope reservations before crossing
 // into the Board SDK. A restart retries pending transitions with the same operation id.
-export function coordinator(dir, active, notify, clock = Date.now, config) {
+export function coordinator(dir, locate, notify, clock = Date.now, config) {
   const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "index.sqlite"));
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS work(id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -189,6 +189,24 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     }
   }
 
+  // A move continues the same reservation, even for waiting or private work.
+  // Persist the new owner before touching the SDK so reconciliation can retry.
+  async function refreshOwner(w) {
+    const current = await locate(w);
+    if (!owner(w, current)) {
+      w.env = current.env;
+      w.thread = current.thread;
+      w.followers = w.followers.filter((f) => !owner(f, current));
+      if (w.state === "interrupted") w.state = "active";
+      w.at = clock();
+      w.pending = crypto.randomUUID();
+      save(w);
+      await sync(w);
+      return "moved";
+    }
+    return current.active ? "active" : "inactive";
+  }
+
   async function run(env, req) {
     const { id, threadId: thread, tool, args: a } = req;
     if (
@@ -204,7 +222,8 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
       key = JSON.stringify(who),
       request = JSON.stringify(req);
     if (request.length > 12000) throw Error("Request too large");
-    if (!(await active(who))) throw Error("No active T3 run for this thread");
+    const caller = await locate(who);
+    if (!caller.active || !owner(caller, who)) throw Error("No active T3 run for this thread");
     const receipt = db.prepare("SELECT * FROM receipts WHERE id=?").get(id);
     if (receipt) {
       if (receipt.who !== key || receipt.request !== request) throw Error("Request id reused");
@@ -227,6 +246,15 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     const get = () => all.find((w) => w.id === a.id);
     let w = get(),
       decision;
+    if (
+      w &&
+      open(w) &&
+      !w.pending &&
+      !owner(w, who) &&
+      ["board_update", "board_finish", "board_join"].includes(tool)
+    ) {
+      await refreshOwner(w);
+    }
     if (tool === "board_search") {
       const terms = words(String(a.query ?? ""));
       const matches = (a.id || a.history ? all : list).filter(
@@ -270,6 +298,8 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
         targets = scopes(a.scopes);
       const conflicts = list.filter((x) => intersects(x.scopes, targets));
       const exact = conflicts.find((x) => targets.every((s) => x.scopes.some((t) => prefix(s, t))));
+      const ownerStatus =
+        exact && !exact.pending && !owner(exact, who) ? await refreshOwner(exact) : undefined;
       if (
         exact &&
         (owner(exact, who) || a.takeover === exact.id) &&
@@ -288,7 +318,7 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
         targets.length === exact.scopes.length &&
         targets.every((x) => exact.scopes.includes(x)) &&
         !exact.private &&
-        !(await active(exact))
+        ownerStatus === "inactive"
       ) {
         w = exact;
         w.followers = w.followers.filter((f) => !owner(f, who));
@@ -366,8 +396,10 @@ export function coordinator(dir, active, notify, clock = Date.now, config) {
     for (const w of rows()) {
       try {
         if (w.pending || (shared && !w.private && (!w.generation || w.importing))) await sync(w);
-        else if (w.state === "active") {
-          if (clock() - w.at > 300000 && !(await active(w))) {
+        else if (open(w)) {
+          const status = await refreshOwner(w);
+          if (status === "moved" || w.state !== "active") continue;
+          if (status === "inactive" && clock() - w.at > 300000) {
             w.state = "interrupted";
             w.pending = crypto.randomUUID();
             save(w);

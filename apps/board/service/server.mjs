@@ -16,7 +16,7 @@ NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
 const cfg = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, "config.json"), "utf8"));
 const api = t3(cfg);
 await api.verify();
-const service = coordinator(dir, api.active, api.notify, Date.now, cfg);
+const service = coordinator(dir, api.locate, api.notify, Date.now, cfg);
 await service.seed();
 const web = cfg.inspector && serveInspector(cfg.inspector, service.inspect);
 async function handle(env, request) {

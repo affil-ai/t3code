@@ -2,7 +2,45 @@ import * as NodeFS from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
-export function t3({ t3Url, login, environmentId }) {
+// Only T3's completed handoff on the source proves continuity. Neither a matching
+// title nor an imported thread id by itself establishes who may resume work.
+export function threadLocator(call, environments) {
+  return async ({ env, thread }) => {
+    const seen = new Set();
+    for (;;) {
+      const key = JSON.stringify([env, thread]);
+      if (
+        !environments.has(env) ||
+        typeof thread !== "string" ||
+        !thread ||
+        seen.has(key) ||
+        seen.size >= 12
+      )
+        throw Error("Cannot verify T3 handoff");
+      seen.add(key);
+      const { thread: detail } = await call("t3_thread_read", {
+        environmentId: env,
+        threadId: thread,
+        // Request the first page for metadata, without reading the latest reply.
+        afterPosition: -1,
+        limit: 1,
+        maxCharsPerItem: 1,
+        runLimit: 1,
+      });
+      if (detail?.threadId !== thread || !detail.status) throw Error("Incomplete T3 thread lookup");
+      if (!detail.movedTo) {
+        const active =
+          !detail.archived &&
+          ["preparing", "queued", "starting", "running", "waiting"].includes(detail.status);
+        return { env, thread, active };
+      }
+      env = detail.movedTo.environmentId;
+      thread = detail.movedTo.threadId;
+    }
+  };
+}
+
+export function t3({ t3Url, login, environmentId, machines }) {
   const url = new URL(t3Url);
   if (url.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
     throw Error("Use a local T3 server");
@@ -36,24 +74,12 @@ export function t3({ t3Url, login, environmentId }) {
       throw Error("Could not verify T3 connection");
     }
   }
-  async function active({ env, thread }) {
-    let cursor;
-    for (let page = 0; page < 20; page++) {
-      const data = await call("t3_thread_list", {
-        environmentId: env,
-        allProjects: true,
-        includeSubagents: true,
-        statuses: ["preparing", "queued", "starting", "running", "waiting"],
-        limit: 100,
-        cursor,
-      });
-      if (data.threads.some((t) => t.threadId === thread)) return true;
-      if (data.nextCursor == null) return false;
-      cursor = data.nextCursor;
-    }
-    throw Error("Incomplete T3 activity check");
-  }
-  async function notify({ env, thread }, id, delivery) {
+  const locate = threadLocator(
+    call,
+    new Set([environmentId, ...machines.map((m) => m.environmentId)]),
+  );
+  async function notify(follower, id, delivery) {
+    const { env, thread } = await locate(follower);
     await call("t3_thread_send", {
       environmentId: env,
       threadId: thread,
@@ -66,7 +92,7 @@ export function t3({ t3Url, login, environmentId }) {
     });
   }
   return {
-    active,
+    locate,
     notify,
     async verify() {
       if ((await call("t3_environment_read", {})).environmentId !== environmentId)

@@ -6,13 +6,14 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import { threadLocator } from "./t3.mjs";
 import { coordinator } from "./work.mjs";
 
 const calendar = {
   title: "Update calendar reward multipliers",
   scopes: ["affil/product/42/reward-calendar"],
 };
-function setup(t) {
+function setup(t, lookup) {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "board-"));
   let time = 1700000000000;
   const notifications = [],
@@ -20,7 +21,7 @@ function setup(t) {
   const start = () =>
     coordinator(
       dir,
-      async (w) => !offline.has(w.env),
+      lookup ?? (async ({ env, thread }) => ({ env, thread, active: !offline.has(env) })),
       async (w, id) => notifications.push([w.env, id]),
       () => time,
     );
@@ -29,8 +30,8 @@ function setup(t) {
     await service.close();
     NodeFS.rmSync(dir, { recursive: true });
   });
-  const call = (env, tool, args = {}, id = crypto.randomUUID()) =>
-    service.run(env, { threadId: "thread", tool: "board_" + tool, args, id });
+  const call = (env, tool, args = {}, id = crypto.randomUUID(), threadId = "thread") =>
+    service.run(env, { threadId, tool: "board_" + tool, args, id });
   return {
     call,
     notifications,
@@ -132,6 +133,134 @@ NodeTest.test(
     await NodeAssert.rejects(call("a", "finish", { id, note: "late" }), /owner/);
   },
 );
+function handoffs(t) {
+  const moves = new Map(),
+    stopped = new Set();
+  const locate = threadLocator(
+    async (name, input) => {
+      NodeAssert.equal(name, "t3_thread_read");
+      const { environmentId: env, threadId } = input;
+      const movedTo = moves.get(env + "/" + threadId);
+      if (movedTo === "offline") throw Error("Unavailable");
+      // A departed copy can still have an apparently running status.
+      return {
+        thread: { threadId, status: stopped.has(env) ? "interrupted" : "running", movedTo },
+      };
+    },
+    new Set(["a", "b", "c"]),
+  );
+  const fixture = setup(t, locate);
+  const move = (source, environmentId, threadId) => moves.set(source, { environmentId, threadId });
+  return { ...fixture, move, moves, stopped };
+}
+
+NodeTest.test("a completed move immediately resumes only the exact imported thread", async (t) => {
+  const { call, move, restart, maintain, notifications } = handoffs(t);
+  const requestId = crypto.randomUUID();
+  const { item } = await call("a", "begin", calendar, requestId);
+  const id = item.id;
+  await call("b", "join", { id }, undefined, "thread:import:one");
+  await call("c", "join", { id });
+  move("a/thread", "b", "thread:import:one");
+  const [resumed, wrong] = await Promise.all([
+    call("b", "begin", calendar, undefined, "thread:import:one"),
+    call("b", "begin", { ...calendar, takeover: id }, undefined, "thread:import:two"),
+  ]);
+  NodeAssert.equal(resumed.decision, "acquired");
+  NodeAssert.equal(resumed.item.id, id);
+  NodeAssert.equal(resumed.item.followers, 1);
+  NodeAssert.equal(wrong.decision, "existing");
+  await NodeAssert.rejects(call("a", "begin", calendar, requestId), /No active/);
+  await NodeAssert.rejects(call("a", "finish", { id, note: "late" }), /No active/);
+  await restart();
+  const updated = await call(
+    "b",
+    "update",
+    { id, note: "after restart" },
+    undefined,
+    "thread:import:one",
+  );
+  NodeAssert.equal(updated.item.owner, "t3-thread://v2/b/thread:import:one");
+  move("b/thread:import:one", "a", "back");
+  await maintain();
+  NodeAssert.equal((await call("c", "search", { id })).items[0].owner, "t3-thread://v2/a/back");
+  await call("a", "finish", { id, note: "verified" }, undefined, "back");
+  await maintain();
+  NodeAssert.deepEqual(notifications, [["c", id]]);
+});
+
+NodeTest.test(
+  "waiting private work follows repeated moves without exposing its details",
+  async (t) => {
+    const { call, move, maintain } = handoffs(t);
+    const {
+      item: { id },
+    } = await call("a", "begin", { ...calendar, private: true });
+    await call("a", "update", { id, waiting: true, note: "on hold" });
+    move("a/thread", "b", "middle");
+    move("b/middle", "c", "final");
+    await maintain();
+    const mine = await call("c", "search", { mine: true }, undefined, "final");
+    NodeAssert.equal(mine.items[0].id, id);
+    NodeAssert.equal(mine.items[0].state, "waiting");
+    const unrelated = await call("c", "begin", { ...calendar, takeover: id });
+    NodeAssert.equal(unrelated.decision, "existing");
+    NodeAssert.equal(unrelated.items[0].title, undefined);
+    NodeAssert.equal(unrelated.items[0].state, "waiting");
+    await NodeAssert.rejects(
+      call("c", "begin", { ...calendar, private: false }, undefined, "final"),
+      /Visibility/,
+    );
+    const resumed = await call("c", "begin", calendar, undefined, "final");
+    NodeAssert.equal(resumed.item.id, id);
+    NodeAssert.equal(resumed.item.private, true);
+    NodeAssert.equal(resumed.item.note, "on hold");
+    NodeAssert.equal((await call("b", "search", { id })).items.length, 0);
+  },
+);
+
+NodeTest.test(
+  "an interrupted source cannot be taken over while its destination runs",
+  async (t) => {
+    const { call, move, maintain, stopped } = handoffs(t);
+    const {
+      item: { id },
+    } = await call("a", "begin", calendar);
+    stopped.add("a");
+    await maintain();
+    move("a/thread", "b", "imported");
+    const other = await call("c", "begin", { ...calendar, takeover: id });
+    NodeAssert.equal(other.decision, "existing");
+    NodeAssert.equal(other.items[0].owner, "t3-thread://v2/b/imported");
+    NodeAssert.equal(other.items[0].state, "active");
+    NodeAssert.equal((await call("b", "begin", calendar, undefined, "imported")).item.id, id);
+  },
+);
+
+NodeTest.test(
+  "unverified destinations cannot release, redirect or take over a claim",
+  async (t) => {
+    const { call, move, moves, maintain } = handoffs(t);
+    const {
+      item: { id },
+    } = await call("a", "begin", calendar);
+    move("a/thread", "unknown", "thread");
+    await NodeAssert.rejects(call("b", "begin", { ...calendar, takeover: id }), /verify/);
+    move("a/thread", "b", "middle");
+    move("b/middle", "a", "thread");
+    await NodeAssert.rejects(call("c", "begin", calendar), /verify/);
+    moves.set("b/middle", "offline");
+    await NodeAssert.rejects(call("c", "finish", { id, note: "stale" }), /Unavailable/);
+    await maintain();
+    const result = await call("c", "search", { id });
+    NodeAssert.equal(result.items[0].owner, "t3-thread://v2/a/thread");
+    NodeAssert.equal(result.items[0].state, "active");
+    moves.delete("b/middle");
+    const update = await call("b", "update", { id, note: "continued" }, undefined, "middle");
+    NodeAssert.equal(update.item.owner, "t3-thread://v2/b/middle");
+  },
+);
+
 NodeTest.test("private claims hide details, including from followers", async (t) => {
   const { call } = setup(t);
   const {
@@ -223,11 +352,16 @@ NodeTest.test(
       },
     };
     const offline = new Set();
+    let moved = false;
     let time = 1700000000000;
     const start = (config) =>
       coordinator(
         dir,
-        async (w) => !offline.has(w.env),
+        async ({ env, thread }) => ({
+          env: moved && env === "home" ? "peer" : env,
+          thread,
+          active: !offline.has(env),
+        }),
         async () => {},
         () => time,
         config,
@@ -312,6 +446,14 @@ NodeTest.test(
     NodeAssert.equal(open.length, 1);
     NodeAssert.equal(open[0].message.task.owner, "t3:user:home-1");
     NodeAssert.equal(open[0].message.task.claim.token, undefined);
+    offline.delete("peer");
+    moved = true;
+    const resumed = await run("peer", "begin", calendar);
+    NodeAssert.equal(resumed.item.id, next.item.id);
+    NodeAssert.equal(resumed.item.machine, "worker-2");
+    const cards = (await call("/tasks?state=open")).tasks;
+    NodeAssert.equal(cards.length, 1);
+    NodeAssert.equal(cards[0].message.task.owner, "t3:user:worker-2");
   },
 );
 
