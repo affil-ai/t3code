@@ -88,16 +88,21 @@ export function t3({ t3Url, login, environmentId, machines }) {
     return client;
   }
   async function call(name, args) {
-    const pending = (connection ??= connect());
+    const session = (connection ??= { client: connect(), inFlight: 0 });
+    session.inFlight++;
     let result;
     try {
       result = await (
-        await pending
+        await session.client
       ).callTool({ name, arguments: args }, undefined, { timeout: 12000 });
     } catch {
-      if (connection === pending) connection = undefined;
-      void pending.then((c) => c.close()).catch(() => {});
+      if (connection === session) connection = undefined;
       throw Error("Could not verify T3 connection");
+    } finally {
+      // Retire a failed client immediately, but let its other peer reads finish.
+      session.inFlight--;
+      if (!session.inFlight && connection !== session)
+        void session.client.then((c) => c.close()).catch(() => {});
     }
     // A tool refusal does not invalidate the shared transport.
     return decodeResult(name, result);

@@ -219,16 +219,15 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
   // keeps its original address and can still receive a retried close notice.
   async function refreshFollower(w, who) {
     if (w.followers.some((f) => owner(f, who))) return true;
-    // A failed transport is replaced on the next lookup. Don't leave other
-    // followers in flight on the connection being closed.
-    for (const [index, follower] of w.followers.entries()) {
-      const current = await locate(follower).catch(() => null);
-      if (current && owner(current, who)) {
-        w.followers[index] = who;
-        return true;
-      }
-    }
-    return false;
+    // Slow peers must share one wait instead of consuming the caller's
+    // deadline one follower at a time.
+    const current = await Promise.allSettled(w.followers.map((f) => locate(f)));
+    const index = current.findIndex(
+      (result) => result.status === "fulfilled" && owner(result.value, who),
+    );
+    if (index === -1) return false;
+    w.followers[index] = who;
+    return true;
   }
 
   async function deliver(wake) {

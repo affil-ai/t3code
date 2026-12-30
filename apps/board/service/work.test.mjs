@@ -365,6 +365,7 @@ NodeTest.test("a failed peer lookup cannot hide another moved private follower",
     t3Url = "http://127.0.0.1:3773";
   NodeFS.writeFileSync(login, JSON.stringify({ t3Url, accessToken: crypto.randomUUID() }));
   let failure,
+    delayed,
     moved = false,
     closed = 0;
   t.mock.method(Client.prototype, "connect", async () => {});
@@ -375,6 +376,10 @@ NodeTest.test("a failed peer lookup cannot hide another moved private follower",
     Client.prototype,
     "callTool",
     async ({ arguments: { environmentId, threadId } }) => {
+      if (delayed && (environmentId === "bad" || environmentId === "old")) {
+        delayed.started.push(threadId);
+        if (threadId !== "slow-0") await delayed.resume.promise;
+      }
       if (environmentId === "bad" && failure) {
         if (failure === "transport") throw Error("disconnected");
         return {
@@ -393,21 +398,38 @@ NodeTest.test("a failed peer lookup cannot hide another moved private follower",
     environmentId: "home",
     machines: ["bad", "old", "new"].map((environmentId) => ({ environmentId })),
   });
-  const { call } = setup(t, api.locate);
+  const { call } = setup(t, async (who) => {
+    try {
+      return await api.locate(who);
+    } finally {
+      if (who.thread === "slow-0") delayed?.firstDone.resolve();
+    }
+  });
   const {
     item: { id },
   } = await call("home", "begin", { ...calendar, private: true });
-  await call("bad", "join", { id });
+  for (let i = 0; i < 5; i++) await call("bad", "join", { id }, undefined, "slow-" + i);
   await call("old", "join", { id });
   moved = true;
   for (failure of ["tool", "transport"]) {
-    const { items } = await call("new", "search", { id }, undefined, "import");
+    delayed = { started: [], resume: Promise.withResolvers(), firstDone: Promise.withResolvers() };
+    const search = call("new", "search", { id }, undefined, "import");
+    // The first peer has failed. All other peers should be in flight, and
+    // the failed client must stay open until those requests have settled.
+    await delayed.firstDone.promise;
+    const started = [...delayed.started];
+    const earlyCloses = closed;
+    delayed.resume.resolve();
+    const { items } = await search;
+    delayed = undefined;
+    NodeAssert.deepEqual(started, ["slow-0", "slow-1", "slow-2", "slow-3", "slow-4", "thread"]);
+    NodeAssert.equal(earlyCloses, 0);
     NodeAssert.equal(items[0].state, "active");
     NodeAssert.equal(items[0].title, undefined);
     NodeAssert.equal(closed, failure === "tool" ? 0 : 1);
   }
   await call("new", "join", { id }, undefined, "import");
-  NodeAssert.equal((await call("home", "search", { id })).items[0].followers, 2);
+  NodeAssert.equal((await call("home", "search", { id })).items[0].followers, 6);
 });
 
 NodeTest.test(
