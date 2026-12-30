@@ -66,6 +66,8 @@ const stop = startRemote(cfg.machines, handle, put);
 async function upkeep() {
   try {
     await service.maintain();
+  } catch {
+    console.warn("Board maintenance failed. Will retry.");
   } finally {
     setTimeout(upkeep, 60000).unref();
   }

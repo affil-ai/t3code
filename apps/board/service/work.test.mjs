@@ -160,3 +160,32 @@ test("reusing a parent scope cannot silently discard a privacy request", async (
   );
   assert.equal((await call("b", "search", { id: item.id })).items[0].state, "interrupted");
 });
+
+test("restart past the SDK lease recovers holds, progress, completion and abandoned work", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { call, restart, maintain, offline } = setup(t);
+  const ids = {};
+  for (const name of ["finish", "wait", "update", "interrupt"]) {
+    ids[name] = (await call(name, "begin", { title: name, scopes: ["repo/" + name] })).item.id;
+  }
+  await restart();
+  t.mock.timers.setTime(Date.now() + 3600000);
+  assert.equal(
+    (await call("finish", "finish", { id: ids.finish, note: "verified" })).decision,
+    "done",
+  );
+  assert.equal(
+    (await call("wait", "update", { id: ids.wait, note: "waiting", waiting: true })).item.state,
+    "waiting",
+  );
+  assert.equal(
+    (await call("update", "update", { id: ids.update, note: "progress" })).item.state,
+    "active",
+  );
+  offline.add("interrupt");
+  await maintain();
+  assert.equal(
+    (await call("other", "search", { id: ids.interrupt })).items[0].state,
+    "interrupted",
+  );
+});

@@ -108,7 +108,13 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       w.task = task.id;
       save(w);
     }
-    const state = (await team.thread(w.task)).message.task.state;
+    // The local SDK loses its expiry timer during downtime. A stored "claimed"
+    // task can already be reclaimable, even while its old token cannot renew.
+    const task = (await team.thread(w.task)).message.task;
+    const state =
+      task.state === "claimed" && Date.parse(task.claim.until) <= Date.now()
+        ? "expired"
+        : task.state;
     if (op)
       await team.reply(w.task, {
         id: op,
@@ -120,6 +126,8 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       if (state !== "canceled") await team.tasks.cancel(w.task, w.note);
     } else if (w.state === "waiting" || w.state === "interrupted") {
       if (state === "claimed" && claim) await claim.block(w.state);
+      else if (state === "expired")
+        await (await team.tasks.claim(w.task, { lease: 300 })).block(w.state);
       else if (state === "ready") await team.tasks.block(w.task, w.state);
       else if (state !== "blocked") throw Error("Lease transition pending");
     } else if (state !== "completed") {
