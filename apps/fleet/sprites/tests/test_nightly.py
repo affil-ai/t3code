@@ -157,6 +157,7 @@ global.WebSocket = class {
     queueMicrotask(() => {
       reply(this, {_tag: "Exit", requestId: id, exit});
       if (!watching) return;
+      reply(this, {_tag: "Pong"});
       const event = (type, revision) => ({type, revision, serverEpoch: "test", threadId: "unsent", tabId: "tab"});
       const values = mode === "resume" ? [] : [event("opened", 1)];
       if (mode !== "open") values.push(event("closed", mode === "gap" ? 3 : 2));

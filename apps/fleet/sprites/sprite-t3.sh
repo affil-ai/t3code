@@ -99,6 +99,7 @@ async function connect() {
   };
   ws.onmessage = ({ data }) => {
     for (const r of [JSON.parse(data)].flat()) {
+      if (r._tag === "Pong") continue;
       if (r._tag === "Exit" && r.requestId === "list" && r.exit._tag === "Success") {
         const value = r.exit.value;
         if (!Array.isArray(value.sessions) || !valid(value)) fail();
