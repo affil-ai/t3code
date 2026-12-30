@@ -144,3 +144,19 @@ test("retries survive restart and never authorize a different sender", async (t)
   offline.add("b");
   await assert.rejects(call("b", "search"), /active/);
 });
+
+test("reusing a parent scope cannot silently discard a privacy request", async (t) => {
+  const { call, offline, maintain } = setup(t);
+  const { item } = await call("a", "begin", calendar);
+  await assert.rejects(
+    call("a", "begin", { ...calendar, private: true, scopes: [calendar.scopes[0] + "/q1"] }),
+    /Visibility mismatch/,
+  );
+  offline.add("a");
+  await maintain();
+  await assert.rejects(
+    call("b", "begin", { ...calendar, private: true, takeover: item.id }),
+    /Visibility mismatch/,
+  );
+  assert.equal((await call("b", "search", { id: item.id })).items[0].state, "interrupted");
+});

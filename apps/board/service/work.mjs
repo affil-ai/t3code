@@ -92,6 +92,7 @@ export function coordinator(dir, active, notify, clock = Date.now) {
     if (w.private && !mine) return { ...base, private: true };
     return {
       ...base,
+      private: w.private,
       title: w.title,
       scopes: w.scopes,
       ...(w.note ? { note: w.note } : {}),
@@ -211,6 +212,14 @@ export function coordinator(dir, active, notify, clock = Date.now) {
         targets = scopes(a.scopes);
       const conflicts = list.filter((x) => intersects(x.scopes, targets));
       const exact = conflicts.find((x) => targets.every((s) => x.scopes.some((t) => prefix(s, t))));
+      if (
+        exact &&
+        (owner(exact, who) || a.takeover === exact.id) &&
+        a.private !== undefined &&
+        a.private !== exact.private
+      ) {
+        throw Error("Visibility mismatch. Existing work keeps its original visibility.");
+      }
       if (exact && owner(exact, who) && !exact.pending) {
         w = exact;
       } else if (
