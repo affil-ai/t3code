@@ -152,13 +152,13 @@ global.WebSocket = class {
     }
     const watching = process.argv[2] === "watch";
     const value = {serverEpoch: mode === "restart" ? "new" : "test",
-      revision: watching ? 0 : Number(process.env.REVISION), sessions: []};
+      revision: watching ? (mode === "resume" ? 1 : 0) : Number(process.env.REVISION), sessions: []};
     const exit = { _tag: mode === "error" ? "Failure" : "Success", value };
     queueMicrotask(() => {
       reply(this, {_tag: "Exit", requestId: id, exit});
       if (!watching) return;
       const event = (type, revision) => ({type, revision, serverEpoch: "test", threadId: "unsent", tabId: "tab"});
-      const values = [event("opened", 1)];
+      const values = mode === "resume" ? [] : [event("opened", 1)];
       if (mode !== "open") values.push(event("closed", mode === "gap" ? 3 : 2));
       reply(this, {_tag: "Chunk", requestId: "events", values});
       process.exit(0);
@@ -173,7 +173,7 @@ global.WebSocket = class {
         (u / "environment-id").write_text("env")
         version = "0.1.2-nightly.20260101.1234"
         observer = self.home / ".local/bin/sprite-preview"
-        proof = self.home / ".t3/empty-preview.json"
+        proof = self.home / ".t3/sprite-preview.json"
         browser = 'echo ready; read -r _'
         for kind in ("managed", "temporary", "unmanaged"):
             profile = u / "server-browser/profiles/default"
@@ -198,12 +198,13 @@ global.WebSocket = class {
                     ).returncode
                 self.assertEqual(probe("install_observer", "empty", 0), 0)
                 if kind == "managed":
-                    for mode, revision in (("open", 1), ("gap", 3), ("closed", 2)):
-                        proof.unlink(missing_ok=True)
+                    for mode, revision in (("open", 1), ("resume", 2), ("gap", 3), ("closed", 2)):
+                        if mode != "resume":
+                            proof.unlink(missing_ok=True)
                         # One observer connection, without the service's reconnect loop.
                         js = observer.read_text().split("<<'JS'\n")[1].split("\nJS\n")[0]
                         self.assertEqual(probe("node --input-type=module - watch <<'JS'\n" + js + "\nJS", mode, 0), 0)
-                        self.assertEqual(probe("idle", mode, revision) == 0, mode == "closed")
+                        self.assertEqual(probe("idle", mode, revision) == 0, mode in ("closed", "resume"))
                     for mode in ("restart", "error"):
                         self.assertNotEqual(probe("idle", mode, 2), 0)
                     self.assertNotEqual(probe("idle", "new-open", 3), 0)

@@ -32,19 +32,26 @@ set -u
 while true; do
   node --input-type=module - "${1:-watch}" <<'JS'
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const home = process.env.HOME;
-const receipt = home + "/.t3/empty-preview.json";
+const receipt = home + "/.t3/sprite-preview.json";
 const watch = process.argv[2] === "watch";
 const fail = () => process.exit(1);
-const stamp = ({ serverEpoch, revision }) => JSON.stringify([serverEpoch, revision]);
 const valid = (v) => typeof v.serverEpoch === "string" && v.serverEpoch.length > 0 &&
   Number.isSafeInteger(v.revision) && v.revision >= 0;
-function empty(value) {
-  if (!valid(value)) return false;
-  if (value.revision === 0) return true;
-  try { return readFileSync(receipt, "utf8") === stamp(value); } catch { return false; }
+function resume(value) {
+  if (!valid(value)) return;
+  const { serverEpoch, revision } = value;
+  if (!revision) return { serverEpoch, revision, tabs: new Set() };
+  try {
+    const saved = JSON.parse(readFileSync(receipt, "utf8"));
+    if (saved.serverEpoch === serverEpoch && saved.revision === revision &&
+        Array.isArray(saved.tabs) && saved.tabs.every((key) => /^[a-f0-9]{64}$/.test(key))) {
+      return { serverEpoch, revision, tabs: new Set(saved.tabs) };
+    }
+  } catch { /* No matching history. */ }
 }
 
 // Revisions cover the whole server, including tabs opened from unsent drafts.
@@ -52,7 +59,7 @@ function empty(value) {
 function observe(event, state) {
   if (!valid(event) || !event.tabId || !event.threadId ||
       event.serverEpoch !== state.serverEpoch || event.revision !== state.revision + 1) return false;
-  const key = JSON.stringify([event.threadId, event.tabId]);
+  const key = createHash("sha256").update(JSON.stringify([event.threadId, event.tabId])).digest("hex");
   if (event.type === "opened") {
     if (state.tabs.has(key)) return false;
     state.tabs.add(key);
@@ -62,10 +69,10 @@ function observe(event, state) {
     return false;
   }
   state.revision = event.revision;
-  if (state.tabs.size === 0) {
-    writeFileSync(receipt + ".tmp", stamp(state), { mode: 0o600 });
-    renameSync(receipt + ".tmp", receipt);
-  }
+  // Resume after credential renewal without storing thread IDs, URLs or page content.
+  const saved = JSON.stringify({ ...state, tabs: [...state.tabs] });
+  writeFileSync(receipt + ".tmp", saved, { mode: 0o600 });
+  renameSync(receipt + ".tmp", receipt);
   return true;
 }
 
@@ -73,7 +80,7 @@ async function connect() {
   const runtime = JSON.parse(readFileSync(home + "/.t3/userdata/server-runtime.json", "utf8"));
   if (runtime.port !== 8081 || !/^[a-zA-Z0-9.-]+$/.test(runtime.serverVersion)) fail();
   const token = execFileSync(home + "/.t3/runtime/versions/" + runtime.serverVersion + "/t3",
-    ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "90s",
+    ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", watch ? "12h" : "90s",
      "--label", "Sprite idle check", "--token-only"],
     { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
   const response = await fetch("http://127.0.0.1:8081/api/auth/websocket-ticket/rpc", {
@@ -94,10 +101,13 @@ async function connect() {
     for (const r of [JSON.parse(data)].flat()) {
       if (r._tag === "Exit" && r.requestId === "list" && r.exit._tag === "Success") {
         const value = r.exit.value;
-        const clear = Array.isArray(value.sessions) && !value.sessions.length && empty(value);
-        if (!watch) process.exit(clear ? 0 : 1);
-        // If attached too late, wait for a fresh server. Never infer past closes.
-        if (clear) state = { serverEpoch: value.serverEpoch, revision: value.revision, tabs: new Set() };
+        if (!Array.isArray(value.sessions) || !valid(value)) fail();
+        state = resume(value);
+        if (!watch) {
+          if (!state) console.error("Preview history incomplete. Defer until a verified idle maintenance restart.");
+          else if (state.tabs.size) console.error("Preview tabs still open. Deferring update.");
+          process.exit(state && !value.sessions.length && !state.tabs.size ? 0 : 1);
+        }
         clearTimeout(deadline);
       } else if (watch && r._tag === "Chunk" && r.requestId === "events") {
         for (const event of r.values) if (state && !observe(event, state)) state = undefined;
@@ -111,22 +121,24 @@ connect().catch(fail);
 JS
   rc=$?
   [[ "${1:-watch}" == watch ]] || exit "$rc"
-  sleep 10
+  sleep 2
 done
 OBS
-  changed=no
   if ! cmp -s "$tmp" "$observer"; then
     chmod 700 "$tmp"
     mv "$tmp" "$observer"
-    changed=yes
+    rm -f "$observer.active"
   fi
   services=$(timeout 10 sprite-env services list)
   if ! grep -Fq '"sprite-preview"' <<< "$services"; then
     timeout 15 sprite-env services create sprite-preview --cmd "$observer" --dir "$HOME" \
       --env "HOME=$HOME,PATH=$PATH" >/dev/null
-  elif [[ "$changed" == yes ]]; then
+  elif ! cmp -s "$observer" "$observer.active"; then
     timeout 15 sprite-env services restart sprite-preview >/dev/null
+  else
+    return 0
   fi
+  cp "$observer" "$observer.active"
 )
 activity() {
   # Fail closed on unfamiliar schemas, unfinished turns (including queued/approval),
