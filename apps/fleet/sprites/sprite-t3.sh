@@ -19,7 +19,128 @@ live() {
   curl -fsS -o /dev/null -m 5 http://127.0.0.1:8081/health || return 1
   printf '%s\n' "$version"
 }
-idle() {
+# Keep the observer outside T3 so its proof survives the front stopping for an update.
+observer="$HOME/.local/bin/preview-watch"
+install_observer() (
+  umask 077
+  mkdir -p "$HOME/.local/bin"
+  tmp=$(mktemp "$observer.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cat > "$tmp" <<'OBS'
+#!/bin/bash
+set -u
+while true; do
+  node --input-type=module - "${1:-watch}" <<'JS'
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+
+const home = process.env.HOME;
+const receipt = home + "/.t3/preview-watch.json";
+const watch = process.argv[2] === "watch";
+const fail = () => process.exit(1);
+const valid = (v) => typeof v.serverEpoch === "string" && v.serverEpoch.length > 0 &&
+  Number.isSafeInteger(v.revision) && v.revision >= 0;
+function resume(value) {
+  if (!valid(value)) return;
+  const { serverEpoch, revision } = value;
+  if (!revision) return { serverEpoch, revision, tabs: new Set() };
+  try {
+    const saved = JSON.parse(readFileSync(receipt, "utf8"));
+    if (saved.serverEpoch === serverEpoch && saved.revision === revision &&
+        Array.isArray(saved.tabs) && saved.tabs.every((key) => /^[a-f0-9]{64}$/.test(key))) {
+      return { serverEpoch, revision, tabs: new Set(saved.tabs) };
+    }
+  } catch { /* No matching history. */ }
+}
+
+// Revisions cover the whole server, including tabs opened from unsent drafts.
+// Only an unbroken event sequence from an empty state can certify the next empty state.
+function observe(event, state) {
+  if (!valid(event) || !event.tabId || !event.threadId ||
+      event.serverEpoch !== state.serverEpoch || event.revision !== state.revision + 1) return false;
+  const key = createHash("sha256").update(JSON.stringify([event.threadId, event.tabId])).digest("hex");
+  if (event.type === "opened") {
+    if (state.tabs.has(key)) return false;
+    state.tabs.add(key);
+  } else if (event.type === "closed") {
+    if (!state.tabs.delete(key)) return false;
+  } else if (!state.tabs.has(key) || !["navigated", "resized", "failed"].includes(event.type)) {
+    return false;
+  }
+  state.revision = event.revision;
+  // Resume after credential renewal without storing thread IDs, URLs or page content.
+  const saved = JSON.stringify({ ...state, tabs: [...state.tabs] });
+  writeFileSync(receipt + ".tmp", saved, { mode: 0o600 });
+  renameSync(receipt + ".tmp", receipt);
+  return true;
+}
+
+async function connect() {
+  const runtime = JSON.parse(readFileSync(home + "/.t3/userdata/server-runtime.json", "utf8"));
+  if (runtime.port !== 8081 || !/^[a-zA-Z0-9.-]+$/.test(runtime.serverVersion)) fail();
+  const token = execFileSync(home + "/.t3/runtime/versions/" + runtime.serverVersion + "/t3",
+    ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", watch ? "12h" : "90s",
+     "--label", "Sprite idle check", "--token-only"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
+  const response = await fetch("http://127.0.0.1:8081/api/auth/websocket-ticket/rpc", {
+    method: "POST", headers: { authorization: "Bearer " + token }, redirect: "error",
+  });
+  if (!response.ok) fail();
+  const { ticket } = await response.json();
+  if (!ticket) fail();
+  const ws = new WebSocket("ws://127.0.0.1:8081/ws?orchestrationProtocol=2&wsTicket=" + encodeURIComponent(ticket));
+  let state;
+  const send = (message) => ws.send(JSON.stringify(message));
+  ws.onerror = ws.onclose = fail;
+  ws.onopen = () => {
+    if (watch) send({ _tag: "Request", id: "events", tag: "subscribePreviewEvents", payload: {}, headers: [] });
+    send({ _tag: "Request", id: "list", tag: "preview.list", payload: { threadId: "fleet-idle" }, headers: [] });
+  };
+  ws.onmessage = ({ data }) => {
+    for (const r of [JSON.parse(data)].flat()) {
+      if (r._tag === "Exit" && r.requestId === "list" && r.exit._tag === "Success") {
+        const value = r.exit.value;
+        if (!Array.isArray(value.sessions) || !valid(value)) fail();
+        state = resume(value);
+        if (!watch) {
+          if (!state) console.error("Preview history incomplete. Defer until a verified idle maintenance restart.");
+          else if (state.tabs.size) console.error("Preview tabs still open. Deferring update.");
+          process.exit(state && !value.sessions.length && !state.tabs.size ? 0 : 1);
+        }
+        clearTimeout(deadline);
+      } else if (watch && r._tag === "Chunk" && r.requestId === "events") {
+        for (const event of r.values) if (state && !observe(event, state)) state = undefined;
+        send({ _tag: "Ack", requestId: "events" });
+      } else fail();
+    }
+  };
+}
+const deadline = setTimeout(fail, 12000);
+connect().catch(fail);
+JS
+  rc=$?
+  [[ "${1:-watch}" == watch ]] || exit "$rc"
+  sleep 2
+done
+OBS
+  if ! cmp -s "$tmp" "$observer"; then
+    chmod 700 "$tmp"
+    mv "$tmp" "$observer"
+    rm -f "$observer.active"
+  fi
+  services=$(timeout 10 sprite-env services list)
+  if ! grep -Fq '"preview-watch"' <<< "$services"; then
+    timeout 15 sprite-env services create preview-watch --cmd "$observer" --dir "$HOME" \
+      --env "HOME=$HOME,PATH=$PATH" >/dev/null
+  elif ! cmp -s "$observer" "$observer.active"; then
+    timeout 15 sprite-env services restart preview-watch >/dev/null
+  else
+    return 0
+  fi
+  cp "$observer" "$observer.active"
+)
+activity() {
   # Fail closed on unfamiliar schemas, unfinished turns (including queued/approval),
   # workflows, terminal jobs and other subprocesses. Repeat behind the closed front before restarting.
   local count
@@ -29,7 +150,7 @@ idle() {
        or exists(select 1 from workflow_runs where ended_at is null);') || return 1
   [[ "$count" == 0 ]] || return 1
   python3 -I - "$(jq -er .pid "$runtime")" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 children = {}
 for path in pathlib.Path('/proc').glob('[0-9]*/stat'):
     try:
@@ -38,21 +159,49 @@ for path in pathlib.Path('/proc').glob('[0-9]*/stat'):
         continue
     children.setdefault(fields[1], []).append((path.parent.name, fields[4]))
 root = pathlib.Path('/proc', sys.argv[1], 'exe').resolve(strict=True).parent
+home = pathlib.Path.home()
+tools = home / '.t3/tools/chrome-headless-shell/linux64'
+profiles = home / '.t3/userdata/server-browser/profiles'
+browsers = {}
 todo = [sys.argv[1]]
 while todo:
-    for child, tty in children.get(todo.pop(), []):
+    parent = todo.pop()
+    for child, tty in children.get(parent, []):
         if tty != '0':
             sys.exit(1)
         try:
             exe = pathlib.Path('/proc', child, 'exe').resolve(strict=True)
         except (FileNotFoundError, ProcessLookupError):
             continue
-        # Only the runtime's own helpers may go down with it. Independent
-        # build services outside this process tree are never restarted.
-        if not exe.is_relative_to(root) or exe.name not in ('t3', 't3-resource-monitor'):
+        if parent in browsers:
+            if exe != browsers[parent]:
+                sys.exit(1)
+            browsers[child] = exe
+        elif parent == sys.argv[1] and exe.parent.parent == tools and exe.name == 'chrome-headless-shell':
+            args = pathlib.Path('/proc', child, 'cmdline').read_bytes().decode().split(chr(0))
+            dirs = [pathlib.Path(a.split('=', 1)[1]) for a in args if a.startswith('--user-data-dir=')]
+            if len(dirs) != 1:
+                sys.exit(1)
+            directory = dirs[0].resolve()
+            temporary = re.fullmatch(r'/tmp/playwright_chromiumdev_profile-[a-zA-Z0-9]{6}', str(directory))
+            if ((directory.parent != profiles and not temporary) or
+                    '--headless' not in args or '--remote-debugging-pipe' not in args):
+                sys.exit(1)
+            browsers[child] = exe
+        elif not exe.is_relative_to(root) or exe.name not in ('t3', 't3-resource-monitor'):
             sys.exit(1)
         todo.append(child)
+print(','.join(sorted(browsers)) or 'none')
 PY
+}
+idle() {
+  local before after
+  before=$(activity) || return 1
+  [[ "$before" != none ]] || return 0
+  [[ -n "$before" && -x "$observer" ]] && timeout 15 "$observer" check || return 1
+  # Scheduled tasks can start during the preview check even with the front closed.
+  after=$(activity) || return 1
+  [[ "$before" == "$after" ]]
 }
 verify() {
   [[ "$(live)" == "$want" && "$(cli)" == "$want" && "$(<"$u/environment-id")" == "$identity" ]] &&
@@ -65,6 +214,9 @@ if [[ "$mode" == verify ]]; then
 fi
 current=$(live)
 installed=$(cli)
+if [[ "$mode" == stage && "${5:-}" == permanent ]]; then
+  install_observer
+fi
 if [[ "$current" == "$want" && "$installed" == "$want" ]]; then
   echo current
   exit

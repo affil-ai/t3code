@@ -118,6 +118,103 @@ class Nightly(unittest.TestCase):
             self.assertEqual(self.nightly("--all"), (1, ""), file)
             started.unlink()
 
+    def test_only_idle_t3_browser_allows_a_restart(self):
+        # Keep the browser a real child of a fake server. The updater inspects /proc.
+        import shutil
+        import sqlite3
+        u = self.home / ".t3/userdata"
+        u.mkdir(parents=True)
+        with sqlite3.connect(u / "statev2.sqlite") as db:
+            db.executescript("""
+                create table orchestration_v2_projection_runs(completed_at);
+                create table orchestration_v2_projection_runtime_requests(resolved_at);
+                create table workflow_runs(ended_at);
+                create table orchestration_v2_projection_threads(thread_id);
+                insert into orchestration_v2_projection_threads values ('first'), ('last');
+            """)
+        program(self.home / ".t3/runtime/versions/live/t3", "#!/bin/sh\necho fixture\n")
+        chrome = self.home / ".t3/tools/chrome-headless-shell/linux64/1/chrome-headless-shell"
+        chrome.parent.mkdir(parents=True)
+        shutil.copy("/bin/bash", chrome)
+        stub = self.home / "mock.cjs"
+        stub.write_text("""
+global.fetch = async () => ({ok: true, json: async () => ({ticket: "test"})});
+const mode = process.env.PREVIEW;
+const reply = (socket, data) => socket.onmessage({data: JSON.stringify(data)});
+global.WebSocket = class {
+  constructor() { queueMicrotask(() => this.onopen()); }
+  send(data) {
+    const {id, tag} = JSON.parse(data);
+    if (tag !== "preview.list") return;
+    if (mode === "work") {
+      require("node:child_process").execFileSync("sqlite3", [process.env.HOME + "/.t3/userdata/statev2.sqlite",
+        "insert into orchestration_v2_projection_runs values (null)"]);
+    }
+    const watching = process.argv[2] === "watch";
+    const value = {serverEpoch: mode === "restart" ? "new" : "test",
+      revision: watching ? (mode === "resume" ? 1 : 0) : Number(process.env.REVISION), sessions: []};
+    const exit = { _tag: mode === "error" ? "Failure" : "Success", value };
+    queueMicrotask(() => {
+      reply(this, {_tag: "Exit", requestId: id, exit});
+      if (!watching) return;
+      const event = (type, revision) => ({type, revision, serverEpoch: "test", threadId: "unsent", tabId: "tab"});
+      const values = mode === "resume" ? [] : [event("opened", 1)];
+      if (mode !== "open") values.push(event("closed", mode === "gap" ? 3 : 2));
+      reply(this, {_tag: "Chunk", requestId: "events", values});
+      process.exit(0);
+    });
+  }
+};
+""")
+        (self.home / "bin/node").unlink()
+        program(self.home / "bin/sprite-env", "#!/bin/sh\nexit 0\n")
+        script = (HERE / "sprite-t3.sh").read_text().split('if [[ "$mode" == verify ]]')[0]
+        (self.home / ".sprite-name").write_text("test")
+        (u / "environment-id").write_text("env")
+        version = "0.1.2-nightly.20260101.1234"
+        observer = self.home / ".local/bin/preview-watch"
+        proof = self.home / ".t3/preview-watch.json"
+        browser = 'echo ready; read -r _'
+        for kind in ("managed", "temporary", "unmanaged"):
+            profile = u / "server-browser/profiles/default"
+            if kind == "unmanaged":
+                profile = self.home / "another"
+            if kind == "temporary":
+                profile = "/tmp/playwright_chromiumdev_profile-AbC123"
+            with subprocess.Popen(
+                ["bash", "-c", '"$@"; :', "server", chrome, "-c", browser,
+                 "chrome", "--headless", "--remote-debugging-pipe", f"--user-data-dir={profile}"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
+            ) as server:
+                self.assertEqual(server.stdout.readline(), b"ready\n")
+                (u / "server-runtime.json").write_text(json.dumps({
+                    "pid": server.pid, "port": 8081, "serverVersion": "live"}))
+                def probe(command, mode, revision):
+                    return subprocess.run(
+                        ["bash", "-c", script + "\n" + command, "check", "stage", "test", version, "env"],
+                        timeout=10, env={**os.environ, "HOME": str(self.home), "PREVIEW": mode,
+                            "REVISION": str(revision), "NODE_OPTIONS": f"--require={stub}",
+                            "PATH": str(self.home / "bin") + ":" + os.environ["PATH"]},
+                    ).returncode
+                self.assertEqual(probe("install_observer", "empty", 0), 0)
+                if kind == "managed":
+                    for mode, revision in (("open", 1), ("resume", 2), ("gap", 3), ("closed", 2)):
+                        if mode != "resume":
+                            proof.unlink(missing_ok=True)
+                        # One observer connection, without the service's reconnect loop.
+                        js = observer.read_text().split("<<'JS'\n")[1].split("\nJS\n")[0]
+                        self.assertEqual(probe("node --input-type=module - watch <<'JS'\n" + js + "\nJS", mode, 0), 0)
+                        self.assertEqual(probe("idle", mode, revision) == 0, mode in ("closed", "resume"))
+                    for mode in ("restart", "error"):
+                        self.assertNotEqual(probe("idle", mode, 2), 0)
+                    self.assertNotEqual(probe("idle", "new-open", 3), 0)
+                self.assertEqual(probe("idle", "empty", 0) == 0, kind != "unmanaged")
+                if kind == "managed":
+                    self.assertNotEqual(probe("idle", "work", 0), 0)
+                    with sqlite3.connect(u / "statev2.sqlite") as db:
+                        db.execute("delete from orchestration_v2_projection_runs")
+                server.stdin.close()
+
     def test_busy_locked_and_leased(self):
         code, calls = self.nightly("team-a", STAGE="staged", ACTIVITY="busy")
         self.assertNotEqual(code, 0)
