@@ -23,7 +23,7 @@ NAME = re.compile(r"v2-release-[0-9a-f]{16}")
 
 # CPU ceiling, RAM ceiling, local memory headroom, checkout space (GiB).
 PROFILES = {
-    "check": (4, 8, 8, 8),
+    "check": (4, 12, 8, 8),
     "qa": (6, 12, 12, 10),
     "gate": (16, 32, 24, 12),
     "release": (2, 4, 4, 4),
