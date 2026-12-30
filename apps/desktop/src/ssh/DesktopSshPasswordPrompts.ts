@@ -1,5 +1,7 @@
-import type { DesktopSshPasswordPromptRequest } from "@t3tools/contracts";
-import { DesktopSshPasswordPromptResolutionInputSchema } from "@t3tools/contracts";
+import {
+  type DesktopSshPasswordPromptRequest,
+  DesktopSshPasswordPromptResolutionInputSchema,
+} from "@t3tools/contracts/ipc";
 import type { SshPasswordRequest } from "@t3tools/ssh/auth";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -13,7 +15,10 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { SSH_PASSWORD_PROMPT_CHANNEL } from "../ipc/channels.ts";
+import {
+  SSH_PASSWORD_PROMPT_CHANNEL,
+  SSH_PASSWORD_PROMPT_SETTLED_CHANNEL,
+} from "../ipc/channels.ts";
 
 const DEFAULT_SSH_PASSWORD_PROMPT_TIMEOUT_MS = 3 * 60 * 1000;
 
@@ -24,7 +29,7 @@ const DesktopSshPromptWindowAvailabilityStage = Schema.Literals([
   "before-request",
   "before-presentation",
   "after-send",
-  "after-restore",
+  "after-reveal",
 ]);
 
 const DesktopSshPromptPresentationOperation = Schema.Literals([
@@ -33,11 +38,9 @@ const DesktopSshPromptPresentationOperation = Schema.Literals([
   "register-window-close-listener",
   "send-prompt-request",
   "check-window-after-send",
-  "check-window-minimized",
-  "restore-window",
-  "check-window-after-restore",
-  "focus-window",
+  "check-window-after-reveal",
   "remove-window-close-listener",
+  "send-prompt-settled",
 ]);
 type DesktopSshPromptPresentationOperation = typeof DesktopSshPromptPresentationOperation.Type;
 
@@ -371,11 +374,22 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
             cause,
           }),
       });
+    // However the request ends, the window drops its prompt, so no ended prompt stays on screen.
+    const notifySettled = runPresentationOperation("send-prompt-settled", () => {
+      if (!window.value.isDestroyed()) {
+        window.value.webContents.send(SSH_PASSWORD_PROMPT_SETTLED_CHANNEL, requestId);
+      }
+    }).pipe(Effect.ignore);
     const cleanup = runPresentationOperation("remove-window-close-listener", () => {
       if (!window.value.isDestroyed()) {
         window.value.removeListener("closed", cancelOnWindowClosed);
       }
-    }).pipe(Effect.orDie, Effect.ensuring(removePending(pendingRef, requestId)), Effect.asVoid);
+    }).pipe(
+      Effect.orDie,
+      Effect.ensuring(removePending(pendingRef, requestId)),
+      Effect.ensuring(notifySettled),
+      Effect.asVoid,
+    );
     const waitForPassword = Deferred.await(deferred).pipe(
       Effect.timeoutOption(Duration.millis(passwordPromptTimeoutMs)),
       Effect.flatMap(
@@ -437,24 +451,19 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
             stage: "after-send",
           });
         }
-        const minimized = yield* runPresentationOperation("check-window-minimized", () =>
-          window.value.isMinimized(),
-        );
-        if (minimized) {
-          yield* runPresentationOperation("restore-window", () => window.value.restore());
-        }
-        const unavailableAfterRestore = yield* runPresentationOperation(
-          "check-window-after-restore",
+        // Best effort: Windows may refuse foreground focus, and the prompt can still be answered.
+        yield* electronWindow.reveal(window.value).pipe(Effect.ignoreCause);
+        const unavailableAfterReveal = yield* runPresentationOperation(
+          "check-window-after-reveal",
           () => window.value.isDestroyed(),
         );
-        if (unavailableAfterRestore) {
+        if (unavailableAfterReveal) {
           return yield* new DesktopSshPromptWindowUnavailableError({
             destination: input.destination,
             requestId,
-            stage: "after-restore",
+            stage: "after-reveal",
           });
         }
-        yield* runPresentationOperation("focus-window", () => window.value.focus());
         return yield* waitForPassword;
       }).pipe(Effect.catch(preferSubmittedPassword));
     }).pipe(Effect.ensuring(cleanup));

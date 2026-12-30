@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentIdentificationMode } from "@t3tools/contracts";
+import type { EnvironmentIdentificationMode } from "@t3tools/contracts/settings";
 import { useId } from "react";
 
 import { APP_STAGE_LABEL } from "../branding";
@@ -28,29 +28,23 @@ export function resolveEnvironmentIdentificationPillLabel(
   stageLabel: string,
 ): EnvironmentIdentificationPillLabel | null {
   const normalized = stageLabel.trim().toLowerCase();
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel names
   if (normalized === "dev") return "Dev";
+  // oxlint-disable-next-line t3code/no-untranslated-copy -- release channel names
   if (normalized === "nightly") return "Nightly";
   return null;
 }
 
 export function useEnvironmentStageLabel(): string {
-  const primaryServerVersion =
-    useAtomValue(primaryServerConfigAtom)?.environment.serverVersion ?? null;
-
-  return resolveForkStageLabel(
-    resolveServerBackedAppStageLabel({
-      primaryServerVersion,
-      fallbackStageLabel: APP_STAGE_LABEL,
-    }),
+  const primaryServerVersion = useAtomValue(
+    primaryServerConfigAtom,
+    (config) => config?.environment.serverVersion ?? null,
   );
-}
 
-/**
- * T3 Work ships one channel, even when built from or connected to a nightly
- * server, so Nightly gets no stage art, pill, or label. Dev builds keep theirs.
- */
-export function resolveForkStageLabel(stageLabel: string): string {
-  return stageLabel.trim().toLowerCase() === "nightly" ? "Alpha" : stageLabel;
+  return resolveServerBackedAppStageLabel({
+    primaryServerVersion,
+    fallbackStageLabel: APP_STAGE_LABEL,
+  });
 }
 
 export function useSidebarStageBackdropVariant(

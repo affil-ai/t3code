@@ -1,14 +1,10 @@
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stdio from "effect/Stdio";
-import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as CodexRpc from "./_generated/meta.gen.ts";
@@ -21,24 +17,9 @@ import {
   encodeOptionalPayload,
   runHandler,
 } from "./_internal/shared.ts";
-import {
-  makeChildStdio,
-  makeStderrDiagnostic,
-  makeStderrTail,
-  makeTerminationError,
-} from "./_internal/stdio.ts";
+import { makeChildStdio, makeStderrTail, makeTerminationError } from "./_internal/stdio.ts";
 
 export interface CodexAppServerClientOptions {
-  /**
-   * Fork from the owning scope BEFORE spawning the child so diagnostics close
-   * after the spawner has terminated it. Omit for a borrowed process handle.
-   */
-  readonly diagnosticsScope?: Scope.Scope;
-  /** Writes raw stderr to a private file; its contents must never enter a shared log. */
-  readonly writeStderrDiagnostic?: (
-    pid: number,
-    tail: Uint8Array,
-  ) => Effect.Effect<string | undefined>;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (
@@ -95,8 +76,6 @@ export class CodexAppServerClient extends Context.Service<
         params: unknown,
       ) => Effect.Effect<void, CodexError.CodexAppServerError>,
     ) => Effect.Effect<void>;
-    /** Resolves with the reason once the app-server connection ends, such as the process exiting. */
-    readonly terminated: Effect.Effect<CodexError.CodexAppServerError>;
   }
 >()("effect-codex-app-server/client/CodexAppServerClient") {}
 
@@ -107,12 +86,14 @@ type ServerNotificationHandler = (
   payload: unknown,
 ) => Effect.Effect<void, CodexError.CodexAppServerError>;
 
-const V2TurnStartParamsWithCollaborationMode = CodexSchema.V2TurnStartParams.pipe(
+/** The generated `turn/start` schema omits these fields; this is what the wire accepts. */
+export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
   Schema.fieldsAssign({
-    collaborationMode: Schema.optionalKey(CodexSchema.ClientRequest__CollaborationMode),
+    collaborationMode: Schema.optionalKey(CodexSchema.V2CollaborationMode),
     additionalContext: Schema.optionalKey(
-      Schema.Record(Schema.String, CodexSchema.V2TurnStartParams__AdditionalContextEntry),
+      Schema.Record(Schema.String, CodexSchema.V2AdditionalContextEntry),
     ),
+    cyberAccessProgram: Schema.optionalKey(CodexSchema.V2CyberAccessProgram),
   }),
 );
 
@@ -120,7 +101,6 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
   stdio: Stdio.Stdio,
   options: CodexAppServerClientOptions = {},
   terminationError?: Effect.Effect<CodexError.CodexAppServerError>,
-  exited?: Effect.Effect<CodexError.CodexAppServerError>,
 ): Effect.fn.Return<CodexAppServerClient["Service"], never, Scope.Scope> {
   const requestHandlers = new Map<string, ServerRequestHandler>();
   const termination = yield* Deferred.make<never, CodexError.CodexAppServerError>();
@@ -153,7 +133,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     | Schema.Codec<CodexRpc.ClientRequestParamsByMethod[M], CodexRpc.ClientRequestParamsByMethod[M]>
     | undefined =>
     method === "turn/start"
-      ? (V2TurnStartParamsWithCollaborationMode as never)
+      ? (V2TurnStartParams as never)
       : (CodexRpc.CLIENT_REQUEST_PARAMS[method] as never);
 
   const getClientRequestResponseSchema = <M extends CodexRpc.ClientRequestMethod>(
@@ -246,7 +226,6 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
   const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
     stdio,
     ...(terminationError ? { terminationError } : {}),
-    ...(exited ? { exited } : {}),
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
     ...(options.logOutgoing !== undefined ? { logOutgoing: options.logOutgoing } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
@@ -321,7 +300,6 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
         unknownNotificationHandler = handler;
       });
     }),
-    terminated: Effect.flip(Deferred.await(termination)), // fork: codex recovery
   });
 });
 
@@ -334,82 +312,10 @@ export const layerChildProcess = (
 const makeChildProcessClient = Effect.fn(
   "effect-codex-app-server/CodexAppServerClient.makeChildProcessClient",
 )(function* (handle: ChildProcessSpawner.ChildProcessHandle, options: CodexAppServerClientOptions) {
-  const scope = options.diagnosticsScope ?? (yield* Scope.Scope);
-  const stderr = makeStderrDiagnostic(); // fork: codex-diagnostics (raw bytes for a private file)
-  // One reader feeds both upstream's error excerpt and the fork's private diagnostic.
-  // `stderrDone` settles even when the reader is interrupted, so the termination
-  // report never inherits that interruption.
-  const stderrDone = yield* Deferred.make<void>();
-  const stderrTail = yield* makeStderrTail(
-    handle.stderr.pipe(
-      Stream.tap((chunk) => Effect.sync(() => stderr.append(chunk))),
-      Stream.ensuring(Deferred.succeed(stderrDone, undefined)),
-    ),
-  );
-  const reportTermination = Effect.fn("reportTermination")(function* (
-    error: CodexError.CodexAppServerError,
-  ) {
-    const tail = stderr.read();
-    // Disk failures (including defects) and stalled writes must not hold
-    // pending RPCs or process recovery, nor log a cause containing stderr.
-    const diagnosticPath = options.writeStderrDiagnostic
-      ? yield* Effect.suspend(() => options.writeStderrDiagnostic!(handle.pid, tail)).pipe(
-          Effect.timeoutOption("1 second"),
-          Effect.map(Option.getOrUndefined),
-          Effect.catchCause(() => Effect.void),
-        )
-      : undefined;
-    const exitCause =
-      error._tag === "CodexAppServerTransportError" && PlatformError.isPlatformError(error.cause)
-        ? error.cause.reason.cause
-        : undefined;
-    // The platform exposes signal exits only through this fixed error.
-    // Extract the signal, never forward the error text or command details.
-    const signal =
-      exitCause instanceof Error
-        ? /^Process interrupted due to receipt of signal: '(SIG[A-Z0-9]+)'$/.exec(
-            exitCause.message,
-          )?.[1]
-        : undefined;
-    yield* Effect.logWarning("Codex app-server terminated", {
-      code: error._tag === "CodexAppServerProcessExitedError" ? error.code : undefined,
-      ...(signal === undefined ? {} : { signal }),
-      stderrBytes: tail.byteLength,
-      diagnosticPath,
-    });
-  });
-
-  // Wait briefly for the final stderr chunk without allowing diagnostics to
-  // wedge process termination when a descendant keeps the pipe open.
-  const terminationError = yield* Effect.cached(
-    makeTerminationError(
-      handle,
-      Deferred.await(stderrDone).pipe(
-        Effect.timeoutOption("250 millis"),
-        Effect.andThen(stderrTail.read),
-      ),
-    ),
-  );
-  // Start reporting independently, before protocol disposal can interrupt its
-  // only other waiter. The supplied diagnostics scope keeps this waiter alive
-  // until the owning process acquisition has finalized.
-  const reporter = yield* terminationError.pipe(
-    Effect.flatMap(reportTermination),
-    Effect.forkIn(scope, { startImmediately: true }),
-  );
-  yield* Scope.addFinalizer(
-    scope,
-    // A borrowed or unreferenced process may still be alive. Never wait for its
-    // exit before its owner has had a chance to terminate it.
-    handle.isRunning.pipe(
-      Effect.orElseSucceed(() => true),
-      Effect.flatMap((running) => (running ? Effect.void : Fiber.join(reporter))),
-    ),
-  );
+  const stderrTail = yield* makeStderrTail(handle.stderr);
   return yield* make(
     makeChildStdio(handle, stderrTail.awaitDrained),
     options,
-    terminationError,
-    terminationError,
+    makeTerminationError(handle, stderrTail.read),
   );
 });

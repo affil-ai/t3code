@@ -1,0 +1,20 @@
+#!/bin/bash
+# On the broker host: install the worker broker and enable its keeper service.
+# Writes a disabled config when none exists, so the service serves nothing until a person fills in
+# ~/.config/worker-broker/config.json (see config.example.json) and sets "enabled": true.
+set -euo pipefail
+cd "$(dirname "$0")"
+test -x "$HOME/ops/services/keeper.sh"
+cfg="$HOME/.config/worker-broker/config.json"
+mkdir -p "$HOME/.config/worker-broker"
+[ -e "$cfg" ] || (umask 077; printf '%s\n' '{"enabled": false, "sprites": []}' > "$cfg")
+# Fails for an enabled but incomplete config, before any installed file changes.
+./worker-broker check
+dest="$HOME/ops/worker-broker"
+mkdir -p "$dest" "$HOME/ops/services/enabled" "$HOME/ops/services/logs"
+for f in worker-broker worker worker-broker-service.sh; do
+  install -m 700 "$f" "$dest/$f.new"
+  mv "$dest/$f.new" "$dest/$f"
+done
+ln -sfn "$dest/worker-broker-service.sh" "$HOME/ops/services/enabled/worker-broker.sh"
+"$dest/worker-broker" status

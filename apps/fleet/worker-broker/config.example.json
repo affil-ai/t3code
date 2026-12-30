@@ -1,0 +1,16 @@
+{
+  "enabled": false,
+  "sprites": ["member-maya"],
+  "labels": { "member-maya": "maya" },
+  "permanentPrefix": "member-",
+  "workerPrefix": "temp-worker-",
+  "reservedNames": ["temp-template"],
+  "hostPatterns": ["{name}-*.machines.example"],
+  "profileSpaceGiB": { "small": 8, "large": 12 },
+  "defaultProfile": "small",
+  "profiles": ["small"],
+  "deniedRunArguments": {},
+  "hostLabel": "Worker host",
+  "t3Url": "http://127.0.0.1:3773",
+  "t3Login": "/srv/worker-broker/t3-login"
+}
