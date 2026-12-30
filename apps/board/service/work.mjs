@@ -197,7 +197,10 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
   // A move continues the same reservation, even for waiting or private work.
   // Persist the new owner before touching the SDK so reconciliation can retry.
   async function refreshOwner(w) {
-    const current = await locate(w);
+    // Keep the stored conflict available to callers when its host is offline.
+    // Only a verified inactive owner permits takeover. SDK write errors still propagate.
+    const current = await locate(w).catch(() => null);
+    if (!current) return "unknown";
     if (!owner(w, current)) {
       w.env = current.env;
       w.thread = current.thread;

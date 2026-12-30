@@ -2,6 +2,31 @@ import * as NodeFS from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
+const missingThread = Symbol("missing thread");
+const activeStates = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+const inactiveStates = new Set([
+  "idle",
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+
+export function decodeResult(name, result) {
+  const data = result.structuredContent ?? JSON.parse(result.content[0].text);
+  if (!result.isError) return data;
+  // Only a typed response from the thread service proves absence. An unavailable
+  // machine or an unreadable reply must never open up a reservation to takeover.
+  if (
+    name === "t3_thread_read" &&
+    data?._tag === "OrchestratorMcpFailure" &&
+    data.code === "thread_not_found"
+  )
+    return missingThread;
+  throw Error("T3 call failed");
+}
+
 // Only T3's completed handoff on the source proves continuity. Neither a matching
 // title nor an imported thread id by itself establishes who may resume work.
 export function threadLocator(call, environments) {
@@ -18,7 +43,7 @@ export function threadLocator(call, environments) {
       )
         throw Error("Cannot verify T3 handoff");
       seen.add(key);
-      const { thread: detail } = await call("t3_thread_read", {
+      const result = await call("t3_thread_read", {
         environmentId: env,
         threadId: thread,
         // Request the first page for metadata, without reading the latest reply.
@@ -27,12 +52,15 @@ export function threadLocator(call, environments) {
         maxCharsPerItem: 1,
         runLimit: 1,
       });
-      if (detail?.threadId !== thread || !detail.status) throw Error("Incomplete T3 thread lookup");
-      if (!detail.movedTo) {
-        const active =
-          !detail.archived &&
-          ["preparing", "queued", "starting", "running", "waiting"].includes(detail.status);
-        return { env, thread, active };
+      if (result === missingThread) return { env, thread, active: false };
+      const detail = result.thread;
+      if (
+        detail?.threadId !== thread ||
+        (!activeStates.has(detail.status) && !inactiveStates.has(detail.status))
+      )
+        throw Error("Incomplete T3 thread lookup");
+      if (detail.movedTo == null) {
+        return { env, thread, active: !detail.archived && activeStates.has(detail.status) };
       }
       env = detail.movedTo.environmentId;
       thread = detail.movedTo.threadId;
@@ -66,8 +94,7 @@ export function t3({ t3Url, login, environmentId, machines }) {
       const result = await (
         await pending
       ).callTool({ name, arguments: args }, undefined, { timeout: 12000 });
-      if (result.isError) throw Error("T3 call failed");
-      return result.structuredContent ?? JSON.parse(result.content[0].text);
+      return decodeResult(name, result);
     } catch {
       if (connection === pending) connection = undefined;
       void pending.then((c) => c.close()).catch(() => {});

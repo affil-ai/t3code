@@ -6,7 +6,7 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { threadLocator } from "./t3.mjs";
+import { decodeResult, threadLocator } from "./t3.mjs";
 import { coordinator } from "./work.mjs";
 
 const calendar = {
@@ -142,6 +142,13 @@ function handoffs(t, send) {
       const { environmentId: env, threadId } = input;
       const movedTo = moves.get(env + "/" + threadId);
       if (movedTo === "offline") throw Error("Unavailable");
+      if (typeof movedTo === "string") {
+        const failure = { _tag: "OrchestratorMcpFailure", code: movedTo };
+        return decodeResult(name, {
+          isError: true,
+          content: [{ type: "text", text: JSON.stringify(failure) }],
+        });
+      }
       // A departed copy can still have an apparently running status.
       return {
         thread: { threadId, status: stopped.has(env) ? "interrupted" : "running", movedTo },
@@ -245,12 +252,15 @@ NodeTest.test(
       item: { id },
     } = await call("a", "begin", calendar);
     move("a/thread", "unknown", "thread");
-    await NodeAssert.rejects(call("b", "begin", { ...calendar, takeover: id }), /verify/);
+    NodeAssert.equal(
+      (await call("b", "begin", { ...calendar, takeover: id })).decision,
+      "existing",
+    );
     move("a/thread", "b", "middle");
     move("b/middle", "a", "thread");
-    await NodeAssert.rejects(call("c", "begin", calendar), /verify/);
+    NodeAssert.equal((await call("c", "begin", calendar)).decision, "existing");
     moves.set("b/middle", "offline");
-    await NodeAssert.rejects(call("c", "finish", { id, note: "stale" }), /Unavailable/);
+    await NodeAssert.rejects(call("c", "finish", { id, note: "stale" }), /owner/);
     await maintain();
     const result = await call("c", "search", { id });
     NodeAssert.equal(result.items[0].owner, "t3-thread://v2/a/thread");
@@ -258,6 +268,57 @@ NodeTest.test(
     moves.delete("b/middle");
     const update = await call("b", "update", { id, note: "continued" }, undefined, "middle");
     NodeAssert.equal(update.item.owner, "t3-thread://v2/b/middle");
+  },
+);
+
+NodeTest.test(
+  "a confirmed deleted owner can be recovered after the normal grace period",
+  async (t) => {
+    const { call, moves, maintain } = handoffs(t);
+    const {
+      item: { id },
+    } = await call("a", "begin", calendar);
+    moves.set("a/thread", "thread_not_found");
+    NodeAssert.equal(
+      (await call("b", "begin", { ...calendar, takeover: id })).decision,
+      "existing",
+    );
+    await maintain();
+    NodeAssert.equal((await call("b", "search", { id })).items[0].state, "interrupted");
+    const resumed = await call("b", "begin", { ...calendar, takeover: id });
+    NodeAssert.equal(resumed.decision, "acquired");
+    NodeAssert.equal(resumed.item.id, id);
+  },
+);
+
+NodeTest.test(
+  "offline or unlinked owners retain conflicts, followers and takeover protection",
+  async (t) => {
+    const { call, moves, maintain, notifications, stopped } = handoffs(t);
+    const {
+      item: { id },
+    } = await call("a", "begin", calendar);
+    for (const error of ["offline", "invalid_request"]) {
+      moves.set("a/thread", error);
+      await maintain();
+      const conflict = await call("b", "begin", calendar);
+      NodeAssert.equal(conflict.decision, "existing");
+      NodeAssert.equal(conflict.items[0].id, id);
+      NodeAssert.equal(conflict.items[0].state, "active");
+      NodeAssert.equal((await call("b", "join", { id })).decision, "joined");
+    }
+    moves.clear();
+    stopped.add("a");
+    await maintain();
+    moves.set("a/thread", "offline");
+    const blocked = await call("c", "begin", { ...calendar, takeover: id });
+    NodeAssert.equal(blocked.decision, "existing");
+    NodeAssert.equal(blocked.items[0].state, "interrupted");
+    moves.clear();
+    stopped.clear();
+    await call("a", "finish", { id, note: "verified" });
+    await maintain();
+    NodeAssert.deepEqual(notifications, [["b", id]]);
   },
 );
 
