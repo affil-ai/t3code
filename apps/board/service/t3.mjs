@@ -78,8 +78,7 @@ export function t3({ t3Url, login, environmentId, machines }) {
     call,
     new Set([environmentId, ...machines.map((m) => m.environmentId)]),
   );
-  async function notify(follower, id, delivery) {
-    const { env, thread } = await locate(follower);
+  async function notify({ env, thread }, id, delivery) {
     await call("t3_thread_send", {
       environmentId: env,
       threadId: thread,

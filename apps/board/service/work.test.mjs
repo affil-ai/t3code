@@ -13,7 +13,7 @@ const calendar = {
   title: "Update calendar reward multipliers",
   scopes: ["affil/product/42/reward-calendar"],
 };
-function setup(t, lookup) {
+function setup(t, lookup, send) {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "board-"));
   let time = 1700000000000;
   const notifications = [],
@@ -22,7 +22,7 @@ function setup(t, lookup) {
     coordinator(
       dir,
       lookup ?? (async ({ env, thread }) => ({ env, thread, active: !offline.has(env) })),
-      async (w, id) => notifications.push([w.env, id]),
+      send ?? (async (w, id) => notifications.push([w.env, id])),
       () => time,
     );
   let service = start();
@@ -133,7 +133,7 @@ NodeTest.test(
     await NodeAssert.rejects(call("a", "finish", { id, note: "late" }), /owner/);
   },
 );
-function handoffs(t) {
+function handoffs(t, send) {
   const moves = new Map(),
     stopped = new Set();
   const locate = threadLocator(
@@ -149,7 +149,7 @@ function handoffs(t) {
     },
     new Set(["a", "b", "c"]),
   );
-  const fixture = setup(t, locate);
+  const fixture = setup(t, locate, send);
   const move = (source, environmentId, threadId) => moves.set(source, { environmentId, threadId });
   return { ...fixture, move, moves, stopped };
 }
@@ -258,6 +258,71 @@ NodeTest.test(
     moves.delete("b/middle");
     const update = await call("b", "update", { id, note: "continued" }, undefined, "middle");
     NodeAssert.equal(update.item.owner, "t3-thread://v2/b/middle");
+  },
+);
+
+NodeTest.test(
+  "moved private followers can look up redacted outcomes and receive one notice",
+  async (t) => {
+    const { call, move, moves, maintain, notifications, restart } = handoffs(t);
+    for (const rejoin of ["none", "verified", "offline"]) {
+      moves.clear();
+      const {
+        item: { id },
+      } = await call("a", "begin", { ...calendar, private: true });
+      await call("b", "join", { id });
+      move("b/thread", "c", "destination");
+      const destination = (tool) => call("c", tool, { id }, undefined, "destination");
+      if (rejoin === "offline") moves.set("b/thread", "offline");
+      if (rejoin !== "none") await destination("join");
+      if (rejoin === "verified")
+        NodeAssert.equal((await call("a", "search", { id })).items[0].followers, 1);
+      move("b/thread", "c", "destination");
+      await call("a", "finish", { id, note: "private result" });
+      const before = (await destination("search")).items[0];
+      NodeAssert.equal(before.state, "done");
+      NodeAssert.equal(before.note, undefined);
+      await restart();
+      await maintain();
+      await maintain();
+      NodeAssert.deepEqual(notifications.splice(0), [["c", id]]);
+      const result = (await destination("search")).items[0];
+      NodeAssert.equal(result.state, "done");
+      NodeAssert.equal(result.title, undefined);
+      NodeAssert.equal(result.owner, undefined);
+      NodeAssert.equal(result.note, undefined);
+      NodeAssert.deepEqual((await call("c", "search", { id })).items, []);
+    }
+  },
+);
+
+NodeTest.test(
+  "a failed close notice retries from the persisted follower address after a second move",
+  async (t) => {
+    const attempts = [];
+    const { call, move, moves, maintain, restart } = handoffs(t, async (who, id, delivery) => {
+      attempts.push([who, id, delivery]);
+      if (attempts.length === 1) throw Error("offline");
+    });
+    const {
+      item: { id },
+    } = await call("a", "begin", { ...calendar, private: true });
+    await call("b", "join", { id });
+    await call("a", "finish", { id, note: "done" });
+    move("b/thread", "c", "first");
+    await maintain();
+    await restart();
+    moves.set("b/thread", "offline");
+    move("c/first", "b", "second");
+    await maintain();
+    await maintain();
+    NodeAssert.deepEqual(attempts, [
+      [{ env: "c", thread: "first" }, id, id + "-0"],
+      [{ env: "b", thread: "second" }, id, id + "-0"],
+    ]);
+    const { items } = await call("b", "search", { id }, undefined, "second");
+    NodeAssert.equal(items[0].state, "done");
+    NodeAssert.equal(items[0].note, undefined);
   },
 );
 

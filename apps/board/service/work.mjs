@@ -88,6 +88,16 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
       .map((r) => JSON.parse(r.body));
   const save = (w) =>
     db.prepare("INSERT OR REPLACE INTO work VALUES(?,?)").run(w.id, JSON.stringify(w));
+  function transaction(write) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      write();
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
   const view = (w, who) => {
     const mine = owner(w, who);
     const base = {
@@ -171,8 +181,7 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
     if (w.state !== "active") delete w.claim;
     delete w.importing;
     delete w.pending;
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    transaction(() => {
       save(w);
       if (op && !open(w)) {
         for (const follower of w.followers)
@@ -182,11 +191,7 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
             JSON.stringify(follower),
           );
       }
-      db.exec("COMMIT");
-    } catch (e) {
-      db.exec("ROLLBACK");
-      throw e;
-    }
+    });
   }
 
   // A move continues the same reservation, even for waiting or private work.
@@ -205,6 +210,42 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
       return "moved";
     }
     return current.active ? "active" : "inactive";
+  }
+
+  // Only verified moves confer membership. A temporarily unreachable subscriber
+  // keeps its original address and can still receive a retried close notice.
+  async function refreshFollower(w, who) {
+    if (w.followers.some((f) => owner(f, who))) return true;
+    const current = await Promise.allSettled(w.followers.map((f) => locate(f)));
+    const index = current.findIndex(
+      (result) => result.status === "fulfilled" && owner(result.value, who),
+    );
+    if (index === -1) return false;
+    w.followers[index] = who;
+    return true;
+  }
+
+  async function deliver(wake) {
+    const from = JSON.parse(wake.who);
+    const { env, thread } = await locate(from);
+    const to = { env, thread };
+    const w = JSON.parse(db.prepare("SELECT body FROM work WHERE id=?").get(wake.work).body);
+    if (owner(w, to)) return;
+    if (!owner(from, to)) {
+      w.followers = w.followers.filter((f) => !owner(f, from));
+      // A rejoin during a failed lookup can have queued both addresses. Keep
+      // the destination's delivery id, even if its notice has already gone.
+      if (w.followers.some((f) => owner(f, to))) {
+        save(w);
+        return;
+      }
+      w.followers.push(to);
+      transaction(() => {
+        save(w);
+        db.prepare("UPDATE wakes SET who=? WHERE id=?").run(JSON.stringify(to), wake.id);
+      });
+    }
+    await notify(to, wake.work, wake.id);
   }
 
   async function run(env, req) {
@@ -257,6 +298,7 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
     }
     if (tool === "board_search") {
       const terms = words(String(a.query ?? ""));
+      if (w?.private && !a.mine && !owner(w, who)) await refreshFollower(w, who);
       const matches = (a.id || a.history ? all : list).filter(
         (item) =>
           (!a.id || item.id === a.id) &&
@@ -347,9 +389,11 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
     } else {
       if (!w || !open(w) || w.pending) throw Error("No open work available for that id");
       if (tool === "board_join") {
-        if (!owner(w, who) && !w.followers.some((f) => owner(f, who))) {
-          if (w.followers.length >= 100) throw Error("Too many followers");
-          w.followers.push(who);
+        if (!owner(w, who)) {
+          if (!(await refreshFollower(w, who))) {
+            if (w.followers.length >= 100) throw Error("Too many followers");
+            w.followers.push(who);
+          }
           save(w);
         }
         return { decision: "joined", item: show(w) };
@@ -412,7 +456,7 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
     }
     for (const wake of db.prepare("SELECT * FROM wakes ORDER BY attempts LIMIT 12").all()) {
       try {
-        await notify(JSON.parse(wake.who), wake.work, wake.id);
+        await deliver(wake);
         db.prepare("DELETE FROM wakes WHERE id=?").run(wake.id);
       } catch {
         db.prepare("UPDATE wakes SET attempts=attempts+1 WHERE id=?").run(wake.id);
