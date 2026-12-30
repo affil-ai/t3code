@@ -219,26 +219,29 @@ export function coordinator(dir, locate, notify, clock = Date.now, config) {
   // keeps its original address and can still receive a retried close notice.
   async function refreshFollower(w, who) {
     if (w.followers.some((f) => owner(f, who))) return true;
-    const current = await Promise.allSettled(w.followers.map((f) => locate(f)));
-    const index = current.findIndex(
-      (result) => result.status === "fulfilled" && owner(result.value, who),
-    );
-    if (index === -1) return false;
-    w.followers[index] = who;
-    return true;
+    // A failed transport is replaced on the next lookup. Don't leave other
+    // followers in flight on the connection being closed.
+    for (const [index, follower] of w.followers.entries()) {
+      const current = await locate(follower).catch(() => null);
+      if (current && owner(current, who)) {
+        w.followers[index] = who;
+        return true;
+      }
+    }
+    return false;
   }
 
   async function deliver(wake) {
     const from = JSON.parse(wake.who);
-    const { env, thread } = await locate(from);
+    const { env, thread, route } = await locate(from);
     const to = { env, thread };
     const w = JSON.parse(db.prepare("SELECT body FROM work WHERE id=?").get(wake.work).body);
     if (owner(w, to)) return;
     if (!owner(from, to)) {
       w.followers = w.followers.filter((f) => !owner(f, from));
-      // A rejoin during a failed lookup can have queued both addresses. Keep
-      // the destination's delivery id, even if its notice has already gone.
-      if (w.followers.some((f) => owner(f, to))) {
+      // A later address on this path owns the notice, even if it has already
+      // received it and moved again while the earlier address was offline.
+      if (w.followers.some((f) => (route ?? [to]).some((hop) => owner(f, hop)))) {
         save(w);
         return;
       }

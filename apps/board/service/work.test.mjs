@@ -6,7 +6,8 @@ import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { decodeResult, threadLocator } from "./t3.mjs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { decodeResult, t3, threadLocator } from "./t3.mjs";
 import { coordinator } from "./work.mjs";
 
 const calendar = {
@@ -354,6 +355,83 @@ NodeTest.test(
       NodeAssert.equal(result.note, undefined);
       NodeAssert.deepEqual((await call("c", "search", { id })).items, []);
     }
+  },
+);
+
+NodeTest.test("a failed peer lookup cannot hide another moved private follower", async (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "lookup-"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true }));
+  const login = NodePath.join(dir, "login.json"),
+    t3Url = "http://127.0.0.1:3773";
+  NodeFS.writeFileSync(login, JSON.stringify({ t3Url, accessToken: crypto.randomUUID() }));
+  let failure,
+    moved = false,
+    closed = 0;
+  t.mock.method(Client.prototype, "connect", async () => {});
+  t.mock.method(Client.prototype, "close", async () => {
+    closed++;
+  });
+  t.mock.method(
+    Client.prototype,
+    "callTool",
+    async ({ arguments: { environmentId, threadId } }) => {
+      if (environmentId === "bad" && failure) {
+        if (failure === "transport") throw Error("disconnected");
+        return {
+          isError: true,
+          structuredContent: { _tag: "OrchestratorMcpFailure", code: "invalid_request" },
+        };
+      }
+      const movedTo =
+        moved && environmentId === "old" ? { environmentId: "new", threadId: "import" } : undefined;
+      return { structuredContent: { thread: { threadId, status: "running", movedTo } } };
+    },
+  );
+  const api = t3({
+    login,
+    t3Url,
+    environmentId: "home",
+    machines: ["bad", "old", "new"].map((environmentId) => ({ environmentId })),
+  });
+  const { call } = setup(t, api.locate);
+  const {
+    item: { id },
+  } = await call("home", "begin", { ...calendar, private: true });
+  await call("bad", "join", { id });
+  await call("old", "join", { id });
+  moved = true;
+  for (failure of ["tool", "transport"]) {
+    const { items } = await call("new", "search", { id }, undefined, "import");
+    NodeAssert.equal(items[0].state, "active");
+    NodeAssert.equal(items[0].title, undefined);
+    NodeAssert.equal(closed, failure === "tool" ? 0 : 1);
+  }
+  await call("new", "join", { id }, undefined, "import");
+  NodeAssert.equal((await call("home", "search", { id })).items[0].followers, 2);
+});
+
+NodeTest.test(
+  "an offline follower retry recognizes delivery at an intermediate address",
+  async (t) => {
+    const { call, move, moves, maintain, notifications, restart } = handoffs(t);
+    const {
+      item: { id },
+    } = await call("a", "begin", { ...calendar, private: true });
+    await call("b", "join", { id });
+    moves.set("b/thread", "offline");
+    await call("c", "join", { id });
+    await call("a", "finish", { id, note: "private" });
+    await maintain();
+    NodeAssert.deepEqual(notifications, [["c", id]]);
+    await restart();
+    move("c/thread", "b", "latest");
+    move("b/thread", "c", "thread");
+    await maintain();
+    await maintain();
+    NodeAssert.deepEqual(notifications, [["c", id]]);
+    const result = await call("b", "search", { id }, undefined, "latest");
+    NodeAssert.equal(result.items[0].state, "done");
+    NodeAssert.equal(result.items[0].note, undefined);
   },
 );
 

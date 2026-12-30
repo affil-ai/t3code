@@ -31,18 +31,17 @@ export function decodeResult(name, result) {
 // title nor an imported thread id by itself establishes who may resume work.
 export function threadLocator(call, environments) {
   return async ({ env, thread }) => {
-    const seen = new Set();
+    const route = [];
     for (;;) {
-      const key = JSON.stringify([env, thread]);
       if (
         !environments.has(env) ||
         typeof thread !== "string" ||
         !thread ||
-        seen.has(key) ||
-        seen.size >= 12
+        route.some((hop) => hop.env === env && hop.thread === thread) ||
+        route.length >= 12
       )
         throw Error("Cannot verify T3 handoff");
-      seen.add(key);
+      route.push({ env, thread });
       const result = await call("t3_thread_read", {
         environmentId: env,
         threadId: thread,
@@ -52,7 +51,7 @@ export function threadLocator(call, environments) {
         maxCharsPerItem: 1,
         runLimit: 1,
       });
-      if (result === missingThread) return { env, thread, active: false };
+      if (result === missingThread) return { env, thread, route, active: false };
       const detail = result.thread;
       if (
         detail?.threadId !== thread ||
@@ -60,7 +59,7 @@ export function threadLocator(call, environments) {
       )
         throw Error("Incomplete T3 thread lookup");
       if (detail.movedTo == null) {
-        return { env, thread, active: !detail.archived && activeStates.has(detail.status) };
+        return { env, thread, route, active: !detail.archived && activeStates.has(detail.status) };
       }
       env = detail.movedTo.environmentId;
       thread = detail.movedTo.threadId;
@@ -90,16 +89,18 @@ export function t3({ t3Url, login, environmentId, machines }) {
   }
   async function call(name, args) {
     const pending = (connection ??= connect());
+    let result;
     try {
-      const result = await (
+      result = await (
         await pending
       ).callTool({ name, arguments: args }, undefined, { timeout: 12000 });
-      return decodeResult(name, result);
     } catch {
       if (connection === pending) connection = undefined;
       void pending.then((c) => c.close()).catch(() => {});
       throw Error("Could not verify T3 connection");
     }
+    // A tool refusal does not invalidate the shared transport.
+    return decodeResult(name, result);
   }
   const locate = threadLocator(
     call,
