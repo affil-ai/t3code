@@ -172,8 +172,8 @@ global.WebSocket = class {
         (self.home / ".sprite-name").write_text("test")
         (u / "environment-id").write_text("env")
         version = "0.1.2-nightly.20260101.1234"
-        observer = self.home / ".local/bin/sprite-preview"
-        proof = self.home / ".t3/sprite-preview.json"
+        observer = self.home / ".local/bin/preview-watch"
+        proof = self.home / ".t3/preview-watch.json"
         browser = 'echo ready; read -r _'
         for kind in ("managed", "temporary", "unmanaged"):
             profile = u / "server-browser/profiles/default"

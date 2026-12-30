@@ -20,7 +20,7 @@ live() {
   printf '%s\n' "$version"
 }
 # Keep the observer outside T3 so its proof survives the front stopping for an update.
-observer="$HOME/.local/bin/sprite-preview"
+observer="$HOME/.local/bin/preview-watch"
 install_observer() (
   umask 077
   mkdir -p "$HOME/.local/bin"
@@ -36,7 +36,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const home = process.env.HOME;
-const receipt = home + "/.t3/sprite-preview.json";
+const receipt = home + "/.t3/preview-watch.json";
 const watch = process.argv[2] === "watch";
 const fail = () => process.exit(1);
 const valid = (v) => typeof v.serverEpoch === "string" && v.serverEpoch.length > 0 &&
@@ -130,11 +130,11 @@ OBS
     rm -f "$observer.active"
   fi
   services=$(timeout 10 sprite-env services list)
-  if ! grep -Fq '"sprite-preview"' <<< "$services"; then
-    timeout 15 sprite-env services create sprite-preview --cmd "$observer" --dir "$HOME" \
+  if ! grep -Fq '"preview-watch"' <<< "$services"; then
+    timeout 15 sprite-env services create preview-watch --cmd "$observer" --dir "$HOME" \
       --env "HOME=$HOME,PATH=$PATH" >/dev/null
   elif ! cmp -s "$observer" "$observer.active"; then
-    timeout 15 sprite-env services restart sprite-preview >/dev/null
+    timeout 15 sprite-env services restart preview-watch >/dev/null
   else
     return 0
   fi
