@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { createConnection } from "node:net";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { createInterface } from "node:readline";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
 import { remoteCall } from "./remote.mjs";
 
 const string = { type: "string" };
@@ -86,7 +86,9 @@ const tools = [
 
 function localCall(req) {
   return new Promise((resolve, reject) => {
-    const socket = createConnection(join(homedir(), ".thread-board", "board.sock"));
+    const socket = NodeNet.createConnection(
+      NodePath.join(NodeOS.homedir(), ".thread-board", "board.sock"),
+    );
     let data = "";
     socket.setTimeout(45000, () => socket.destroy(Error("Board timeout")));
     socket
@@ -142,7 +144,7 @@ async function rpc(message) {
   } else return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } };
   return { jsonrpc: "2.0", id, result };
 }
-for await (const line of createInterface({ input: process.stdin })) {
+for await (const line of NodeReadline.createInterface({ input: process.stdin })) {
   try {
     const response = await rpc(JSON.parse(line));
     if (response) console.log(JSON.stringify(response));

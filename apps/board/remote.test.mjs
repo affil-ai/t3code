@@ -1,32 +1,22 @@
-import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  symlink,
-  watch,
-  writeFile,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTest from "node:test";
 
 import { remoteCall, startRemote } from "./remote.mjs";
 
 function request() {
-  return { id: randomUUID(), threadId: "thread", tool: "list", args: {} };
+  return { id: NodeCrypto.randomUUID(), threadId: "thread", tool: "list", args: {} };
 }
 
 async function fixture(t) {
-  const home = await mkdtemp(join(tmpdir(), "board-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const root = join(home, "work", ".thread-board");
-  const keyFile = join(home, "key");
-  await writeFile(keyFile, "fake-key\n");
+  const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "board-"));
+  t.after(() => NodeFSP.rm(home, { recursive: true, force: true }));
+  const root = NodePath.join(home, "work", ".thread-board");
+  const keyFile = NodePath.join(home, "key");
+  await NodeFSP.writeFile(keyFile, "fake-key\n");
   const machine = {
     home,
     keyFile,
@@ -39,34 +29,33 @@ async function fixture(t) {
     pulls.push({ url, options });
     const path = url.searchParams.get("path");
     try {
-      return new Response(await readFile(join(root, path)));
+      return new Response(await NodeFSP.readFile(NodePath.join(root, path)));
     } catch (error) {
       if (error.code === "ENOENT") return new Response(null, { status: 404 });
       throw error;
     }
   });
   const put = async (_, path, content) => {
-    await writeFile(path + ".tmp", content);
-    await rename(path + ".tmp", path);
+    await NodeFSP.writeFile(path + ".tmp", content);
+    await NodeFSP.rename(path + ".tmp", path);
   };
   return { machine, root, pulls, put };
 }
 
-test(
+NodeTest.test(
   "concurrent callers publish one snapshot and consume only their own replies",
-  { timeout: 10_000 },
   async (t) => {
     const { machine, root, pulls, put } = await fixture(t);
-    await mkdir(root, { recursive: true, mode: 0o700 });
+    await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
     const requests = Array.from({ length: 8 }, request);
-    const events = watch(root, { signal: t.signal });
+    const events = NodeFSP.watch(root, { signal: t.signal });
     const calls = requests.map((entry) => remoteCall(entry, machine.home));
     const snapshot = async () =>
-      JSON.parse(await readFile(join(root, "outbox.json"), "utf8")).requests;
+      JSON.parse(await NodeFSP.readFile(NodePath.join(root, "outbox.json"), "utf8")).requests;
     for await (const event of events) {
       if (event.filename === "outbox.json" && (await snapshot()).length === requests.length) break;
     }
-    await assert.rejects(remoteCall(requests[0], machine.home), /already pending/);
+    await NodeAssert.rejects(remoteCall(requests[0], machine.home), /already pending/);
     const handled = [];
     const response = (entry) =>
       entry.id === requests[0].id ? { error: "denied" } : { result: entry.id };
@@ -79,70 +68,70 @@ test(
       put,
     );
     try {
-      assert.deepEqual(await Promise.all(calls), requests.map(response));
+      NodeAssert.deepEqual(await Promise.all(calls), requests.map(response));
     } finally {
       await stop();
     }
-    assert.equal(handled.length, requests.length);
+    NodeAssert.equal(handled.length, requests.length);
     for (const entry of requests) {
-      assert.deepEqual(
+      NodeAssert.deepEqual(
         handled.find((item) => item.entry.id === entry.id),
         { env: "env", entry },
       );
     }
     for (const { url, options } of pulls) {
-      assert.equal(url.origin + url.pathname, machine.fileUrl);
-      assert.equal(url.searchParams.get("root"), root);
-      assert.ok(Number(url.searchParams.get("max")) <= 512 * 1024);
-      assert.equal(options.headers.authorization, "Bearer fake-key");
-      assert.equal(options.redirect, "error");
+      NodeAssert.equal(url.origin + url.pathname, machine.fileUrl);
+      NodeAssert.equal(url.searchParams.get("root"), root);
+      NodeAssert.ok(Number(url.searchParams.get("max")) <= 512 * 1024);
+      NodeAssert.equal(options.headers.authorization, "Bearer fake-key");
+      NodeAssert.equal(options.redirect, "error");
     }
-    assert.deepEqual(await snapshot(), []);
-    assert.deepEqual(await readdir(join(root, "inbox")), []);
+    NodeAssert.deepEqual(await snapshot(), []);
+    NodeAssert.deepEqual(await NodeFSP.readdir(NodePath.join(root, "inbox")), []);
   },
 );
 
-test("rejects unsafe paths and oversized requests before dispatch", async (t) => {
+NodeTest.test("rejects unsafe paths and oversized requests before dispatch", async (t) => {
   const { machine, root } = await fixture(t);
   const { home, keyFile } = machine;
   const entry = request();
-  await assert.rejects(remoteCall({ ...entry, id: "../key" }, home), /Invalid/);
-  await assert.rejects(
+  await NodeAssert.rejects(remoteCall({ ...entry, id: "../key" }, home), /Invalid/);
+  await NodeAssert.rejects(
     remoteCall({ ...entry, args: { data: "é".repeat(40_000) } }, home),
     /oversized/,
   );
-  await mkdir(join(home, "work"), { mode: 0o700 });
-  await symlink(home, root);
-  await assert.rejects(remoteCall(entry, home), { code: "ENOTDIR" });
-  await rm(root);
-  await mkdir(join(root, "inbox"), { recursive: true, mode: 0o700 });
-  const outbox = join(root, "outbox.json");
-  await symlink(keyFile, outbox);
-  await assert.rejects(remoteCall(entry, home), { code: "ELOOP" });
-  await rm(outbox);
-  await symlink(keyFile, join(root, "inbox", entry.id + ".json"));
-  await assert.rejects(remoteCall(entry, home), { code: "ELOOP" });
-  assert.equal(await readFile(keyFile, "utf8"), "fake-key\n");
-  assert.deepEqual(JSON.parse(await readFile(outbox, "utf8")).requests, []);
+  await NodeFSP.mkdir(NodePath.join(home, "work"), { mode: 0o700 });
+  await NodeFSP.symlink(home, root);
+  await NodeAssert.rejects(remoteCall(entry, home), { code: "ENOTDIR" });
+  await NodeFSP.rm(root);
+  await NodeFSP.mkdir(NodePath.join(root, "inbox"), { recursive: true, mode: 0o700 });
+  const outbox = NodePath.join(root, "outbox.json");
+  await NodeFSP.symlink(keyFile, outbox);
+  await NodeAssert.rejects(remoteCall(entry, home), { code: "ELOOP" });
+  await NodeFSP.rm(outbox);
+  await NodeFSP.symlink(keyFile, NodePath.join(root, "inbox", entry.id + ".json"));
+  await NodeAssert.rejects(remoteCall(entry, home), { code: "ELOOP" });
+  NodeAssert.equal(await NodeFSP.readFile(keyFile, "utf8"), "fake-key\n");
+  NodeAssert.deepEqual(JSON.parse(await NodeFSP.readFile(outbox, "utf8")).requests, []);
 });
 
-test(
+NodeTest.test(
   "restarted pollers skip receipts, stale and invalid entries and ignore routing claims",
-  { timeout: 5_000 },
   async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1700000000000 });
     const { machine, root, put } = await fixture(t);
-    await mkdir(join(root, "inbox"), { recursive: true, mode: 0o700 });
+    await NodeFSP.mkdir(NodePath.join(root, "inbox"), { recursive: true, mode: 0o700 });
     const corrupt = request();
-    await writeFile(join(root, "inbox", corrupt.id + ".json"), "invalid");
+    await NodeFSP.writeFile(NodePath.join(root, "inbox", corrupt.id + ".json"), "invalid");
     const delivered = request();
     const pending = request();
-    const expiresAt = Date.now() + 30_000;
-    await writeFile(
-      join(root, "inbox", delivered.id + ".json"),
+    const expiresAt = 1700000030000;
+    await NodeFSP.writeFile(
+      NodePath.join(root, "inbox", delivered.id + ".json"),
       JSON.stringify({ id: delivered.id, response: {} }),
     );
-    await writeFile(
-      join(root, "outbox.json"),
+    await NodeFSP.writeFile(
+      NodePath.join(root, "outbox.json"),
       JSON.stringify({
         requests: [
           { ...request(), expiresAt: 0 },
@@ -178,28 +167,28 @@ test(
     t.after(stop);
     await done.promise;
     await stop();
-    assert.deepEqual(handled, [{ env: "env", entry: pending }]);
-    assert.deepEqual(writes, [
+    NodeAssert.deepEqual(handled, [{ env: "env", entry: pending }]);
+    NodeAssert.deepEqual(writes, [
       [
         machine,
-        join(root, "inbox", pending.id + ".json"),
+        NodePath.join(root, "inbox", pending.id + ".json"),
         JSON.stringify({ id: pending.id, response: { ok: true } }),
       ],
     ]);
   },
 );
 
-test(
+NodeTest.test(
   "a failed delivery retries the same response without rerunning the handler",
-  { timeout: 8_000 },
   async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1700000000000 });
     const { machine, root } = await fixture(t);
     const entry = request();
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    await writeFile(
-      join(root, "outbox.json"),
+    await NodeFSP.mkdir(root, { recursive: true, mode: 0o700 });
+    await NodeFSP.writeFile(
+      NodePath.join(root, "outbox.json"),
       JSON.stringify({
-        requests: [{ ...entry, expiresAt: Date.now() + 30_000 }],
+        requests: [{ ...entry, expiresAt: 1700000030000 }],
       }),
     );
     const done = Promise.withResolvers();
@@ -217,24 +206,24 @@ test(
     t.after(stop);
     await done.promise;
     await stop();
-    assert.equal(calls, 1);
-    assert.equal(bodies.length, 2);
-    assert.equal(bodies[0], bodies[1]);
+    NodeAssert.equal(calls, 1);
+    NodeAssert.equal(bodies.length, 2);
+    NodeAssert.equal(bodies[0], bodies[1]);
   },
 );
 
-test("refuses ambiguous or insecure machine configuration before polling", async (t) => {
+NodeTest.test("refuses ambiguous or insecure machine configuration before polling", async (t) => {
   const { machine, pulls } = await fixture(t);
   for (const fileUrl of [
     "http://client.invalid/__file",
     "https://client.invalid/other",
     "https://user@client.invalid/__file",
   ]) {
-    assert.throws(() => startRemote([{ ...machine, fileUrl }]), /Invalid/);
+    NodeAssert.throws(() => startRemote([{ ...machine, fileUrl }]), /Invalid/);
   }
-  assert.throws(
+  NodeAssert.throws(
     () => startRemote([machine, { ...machine, name: "second", environmentId: "other" }]),
     /Duplicate/,
   );
-  assert.equal(pulls.length, 0);
+  NodeAssert.equal(pulls.length, 0);
 });

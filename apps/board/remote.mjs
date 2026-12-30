@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { constants } from "node:fs";
-import { mkdir, open, rename, unlink } from "node:fs/promises";
-import { createServer } from "node:net";
-import os from "node:os";
-import { join, posix } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeTimersPromises from "node:timers/promises";
 
 const TTL = 60_000;
 const MAX_PENDING = 32;
@@ -45,7 +45,10 @@ async function limitedText(stream, limit) {
 }
 
 async function readLocal(path, limit = MAX_FILE) {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await NodeFSP.open(
+    path,
+    NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+  );
   try {
     const info = await file.stat();
     if (!info.isFile() || info.nlink !== 1 || info.size > limit) {
@@ -71,11 +74,11 @@ function missing(error) {
 // redirect a later read, rename or unlink into a different directory.
 async function directory(path, create) {
   if (create) {
-    await mkdir(path, { mode: 0o700 }).catch((error) => {
+    await NodeFSP.mkdir(path, { mode: 0o700 }).catch((error) => {
       if (error.code !== "EEXIST") throw error;
     });
   }
-  const file = await open(path, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  const file = await NodeFSP.open(path, NodeFS.constants.O_DIRECTORY | NodeFS.constants.O_NOFOLLOW);
   try {
     const info = await file.stat();
     if (info.uid !== process.getuid() || (info.mode & 0o022) !== 0) {
@@ -94,14 +97,14 @@ async function lock(root) {
   const { dev, ino } = await root.file.stat();
   const deadline = performance.now() + 5_000;
   while (true) {
-    const server = createServer((socket) => socket.destroy());
+    const server = NodeNet.createServer((socket) => socket.destroy());
     try {
       server.listen({ path: `\0thread-board-${dev}-${ino}`, exclusive: true });
-      await once(server, "listening");
+      await NodeEvents.once(server, "listening");
       return server;
     } catch (error) {
       if (error.code !== "EADDRINUSE" || performance.now() >= deadline) throw error;
-      await sleep(15 + Math.random() * 30);
+      await NodeTimersPromises.setTimeout(15 + Math.random() * 30);
     }
   }
 }
@@ -109,7 +112,7 @@ async function lock(root) {
 async function update(root, inbox, request, add) {
   const guard = await lock(root);
   try {
-    const path = join(root.path, OUTBOX);
+    const path = NodePath.join(root.path, OUTBOX);
     const text = await readLocal(path).catch(missing);
     const entries = text === undefined ? [] : JSON.parse(text).requests;
     const now = Date.now();
@@ -117,7 +120,7 @@ async function update(root, inbox, request, add) {
     for (const entry of entries) {
       if (!requestOf(entry) || !Number.isSafeInteger(entry.expiresAt)) continue;
       if (entry.expiresAt <= now) {
-        await unlink(join(inbox.path, entry.id + ".json")).catch(missing);
+        await NodeFSP.unlink(NodePath.join(inbox.path, entry.id + ".json")).catch(missing);
       } else if (entry.id !== request.id) {
         requests.push(entry);
       } else if (add) {
@@ -129,31 +132,31 @@ async function update(root, inbox, request, add) {
     if (requests.length > MAX_PENDING || Buffer.byteLength(body) > MAX_FILE) {
       throw new Error("Board outbox full");
     }
-    const temp = join(root.path, randomUUID() + ".tmp");
-    const file = await open(temp, "wx", 0o600);
+    const temp = NodePath.join(root.path, NodeCrypto.randomUUID() + ".tmp");
+    const file = await NodeFSP.open(temp, "wx", 0o600);
     try {
       await file.writeFile(body);
-      await rename(temp, path);
+      await NodeFSP.rename(temp, path);
     } finally {
       await file.close();
-      await unlink(temp).catch(missing);
+      await NodeFSP.unlink(temp).catch(missing);
     }
   } finally {
     guard.close();
   }
 }
 
-export async function remoteCall(request, home = os.homedir()) {
+export async function remoteCall(request, home = NodeOS.homedir()) {
   const message = requestOf(request);
   if (!message) throw new Error("Invalid or oversized board request");
   const dirs = [];
   try {
     for (const part of [home, "work", ".thread-board", "inbox"]) {
       const parent = dirs.at(-1);
-      dirs.push(await directory(parent ? join(parent.path, part) : part, !!parent));
+      dirs.push(await directory(parent ? NodePath.join(parent.path, part) : part, !!parent));
     }
     const [, , root, inbox] = dirs;
-    const reply = join(inbox.path, message.id + ".json");
+    const reply = NodePath.join(inbox.path, message.id + ".json");
     await update(root, inbox, message, true);
     try {
       const deadline = performance.now() + TTL;
@@ -169,12 +172,12 @@ export async function remoteCall(request, home = os.homedir()) {
           }
           return envelope.response;
         }
-        await sleep(150);
+        await NodeTimersPromises.setTimeout(150);
       }
       throw new Error("Board request timed out");
     } finally {
       await update(root, inbox, message, false);
-      await unlink(reply).catch(missing);
+      await NodeFSP.unlink(reply).catch(missing);
     }
   } finally {
     await Promise.all(dirs.map(({ file }) => file.close()));
@@ -191,13 +194,13 @@ function endpoint(machine) {
     url.password ||
     url.search ||
     url.hash ||
-    !posix.isAbsolute(machine.home) ||
-    !posix.isAbsolute(machine.keyFile) ||
+    !NodePath.posix.isAbsolute(machine.home) ||
+    !NodePath.posix.isAbsolute(machine.keyFile) ||
     !machine.environmentId ||
     !machine.name
   )
     throw new Error("Invalid remote board machine");
-  const root = posix.join(machine.home, "work", ".thread-board");
+  const root = NodePath.posix.join(machine.home, "work", ".thread-board");
   url.searchParams.set("root", root);
   url.searchParams.set("max", String(MAX_FILE));
   return { machine, url, root, seen: new Map() };
@@ -274,7 +277,7 @@ async function poll(peer, handle, put, signal) {
     }
     if (signal.aborted || state.expiresAt <= Date.now()) continue;
     try {
-      await put(machine, posix.join(peer.root, path), state.body);
+      await put(machine, NodePath.posix.join(peer.root, path), state.body);
       state.done = true;
     } catch {
       state.done = ++state.attempts >= 3;
@@ -306,7 +309,7 @@ export function startRemote(machines, handle, put) {
           // A sleeping or unreachable machine must not stop the other polls.
         }
       }
-      await sleep(1_500, undefined, { signal }).catch(() => {});
+      await NodeTimersPromises.setTimeout(1_500, undefined, { signal }).catch(() => {});
     }
   }
   const workers = peers

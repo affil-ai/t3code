@@ -1,5 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
-import { join } from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodePath from "node:path";
 import { board } from "@vercel/board";
 import { local } from "@vercel/board/backend-local";
 
@@ -67,7 +67,7 @@ function line(value, max) {
 // A single writer serializes all requests. Commit scope reservations before crossing
 // into the Board SDK. A restart retries pending transitions with the same operation id.
 export function coordinator(dir, active, notify, clock = Date.now) {
-  const db = new DatabaseSync(join(dir, "index.sqlite"));
+  const db = new NodeSqlite.DatabaseSync(NodePath.join(dir, "index.sqlite"));
   db.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS work(id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, who TEXT, request TEXT, result TEXT, at INTEGER);
@@ -166,7 +166,7 @@ export function coordinator(dir, active, notify, clock = Date.now) {
       typeof id !== "string" ||
       typeof thread !== "string" ||
       !/^[a-f0-9-]{36}$/.test(id) ||
-      !/^[\w:%.\-]{1,250}$/.test(thread) ||
+      !/^[\w:%.-]{1,250}$/.test(thread) ||
       !a ||
       typeof a !== "object"
     )

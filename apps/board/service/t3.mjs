@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import * as NodeFS from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
@@ -8,7 +8,7 @@ export function t3({ t3Url, login, environmentId }) {
     throw Error("Use a local T3 server");
   let connection;
   async function connect() {
-    const saved = JSON.parse(readFileSync(login, "utf8"));
+    const saved = JSON.parse(NodeFS.readFileSync(login, "utf8"));
     if (!saved.accessToken || new URL(saved.t3Url).origin !== url.origin)
       throw Error("T3 login mismatch");
     const client = new Client({ name: "thread-board", version: "0.1.0" });
