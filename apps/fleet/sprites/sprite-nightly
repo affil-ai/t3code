@@ -30,7 +30,11 @@ idle() {
     { log "$name deferred (busy or link unavailable)"; exit 75; }
 }
 remote() {
-  SPRITE_RUN_SECONDS=230 api script "$name" "$SPRITES_HERE/sprite-t3.sh" "$1" "$name" "$want" "$identity"
+  local kind=other
+  if [[ "$mode" != --provision && "$name" != "$GOLDEN" && -n "$registered" ]]; then
+    kind=permanent
+  fi
+  SPRITE_RUN_SECONDS=230 api script "$name" "$SPRITES_HERE/sprite-t3.sh" "$1" "$name" "$want" "$identity" "$kind"
 }
 ready() {
   remote verify >/dev/null 2>&1 &&

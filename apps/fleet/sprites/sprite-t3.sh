@@ -19,60 +19,116 @@ live() {
   curl -fsS -o /dev/null -m 5 http://127.0.0.1:8081/health || return 1
   printf '%s\n' "$version"
 }
-# T3 caches its headless browser after the last tab closes. Check all threads,
-# including archived ones, against one stable revision of the preview manager.
-no_tabs() {
-  timeout 25 node --input-type=module - "$u/statev2.sqlite" "$HOME/.t3/runtime/versions/$current/t3" <<'JS'
+# Keep the observer outside T3 so its proof survives the front stopping for an update.
+observer="$HOME/.local/bin/sprite-preview"
+install_observer() (
+  umask 077
+  mkdir -p "$HOME/.local/bin"
+  tmp=$(mktemp "$observer.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  cat > "$tmp" <<'OBS'
+#!/bin/bash
+set -u
+while true; do
+  node --input-type=module - "${1:-watch}" <<'JS'
 import { execFileSync } from "node:child_process";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 
-const run = (bin, ...args) =>
-  execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
-const threads = () => JSON.parse(run("sqlite3", "-readonly", "-json", process.argv[2],
-  "select thread_id from orchestration_v2_projection_threads order by thread_id"));
-const busy = () => process.exit(1);
+const home = process.env.HOME;
+const receipt = home + "/.t3/empty-preview.json";
+const watch = process.argv[2] === "watch";
+const fail = () => process.exit(1);
+const stamp = ({ serverEpoch, revision }) => JSON.stringify([serverEpoch, revision]);
+const valid = (v) => typeof v.serverEpoch === "string" && v.serverEpoch.length > 0 &&
+  Number.isSafeInteger(v.revision) && v.revision >= 0;
+function empty(value) {
+  if (!valid(value)) return false;
+  if (value.revision === 0) return true;
+  try { return readFileSync(receipt, "utf8") === stamp(value); } catch { return false; }
+}
 
-async function check() {
-  const ids = threads();
-  if (!ids.length) busy();
-  const token = run(process.argv[3], "auth", "session", "issue", "--scope", "orchestration:read",
-    "--ttl", "90s", "--label", "Sprite idle check", "--token-only");
+// Revisions cover the whole server, including tabs opened from unsent drafts.
+// Only an unbroken event sequence from an empty state can certify the next empty state.
+function observe(event, state) {
+  if (!valid(event) || !event.tabId || !event.threadId ||
+      event.serverEpoch !== state.serverEpoch || event.revision !== state.revision + 1) return false;
+  const key = JSON.stringify([event.threadId, event.tabId]);
+  if (event.type === "opened") {
+    if (state.tabs.has(key)) return false;
+    state.tabs.add(key);
+  } else if (event.type === "closed") {
+    if (!state.tabs.delete(key)) return false;
+  } else if (!state.tabs.has(key) || !["navigated", "resized", "failed"].includes(event.type)) {
+    return false;
+  }
+  state.revision = event.revision;
+  if (state.tabs.size === 0) {
+    writeFileSync(receipt + ".tmp", stamp(state), { mode: 0o600 });
+    renameSync(receipt + ".tmp", receipt);
+  }
+  return true;
+}
+
+async function connect() {
+  const runtime = JSON.parse(readFileSync(home + "/.t3/userdata/server-runtime.json", "utf8"));
+  if (runtime.port !== 8081 || !/^[a-zA-Z0-9.-]+$/.test(runtime.serverVersion)) fail();
+  const token = execFileSync(home + "/.t3/runtime/versions/" + runtime.serverVersion + "/t3",
+    ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "90s",
+     "--label", "Sprite idle check", "--token-only"],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
   const response = await fetch("http://127.0.0.1:8081/api/auth/websocket-ticket/rpc", {
     method: "POST", headers: { authorization: "Bearer " + token }, redirect: "error",
   });
-  if (!response.ok) busy();
+  if (!response.ok) fail();
   const { ticket } = await response.json();
-  if (!ticket) busy();
+  if (!ticket) fail();
   const ws = new WebSocket("ws://127.0.0.1:8081/ws?orchestrationProtocol=2&wsTicket=" + encodeURIComponent(ticket));
-  let next = 0, epoch, revision;
-  const pending = new Set();
-  function send() {
-    while (next < ids.length && pending.size < 8) {
-      const id = String(next);
-      pending.add(id);
-      ws.send(JSON.stringify({ _tag: "Request", id, tag: "preview.list",
-        payload: { threadId: ids[next++].thread_id }, headers: [] }));
-    }
-  }
-  ws.onopen = send;
-  ws.onerror = ws.onclose = busy;
+  let state;
+  const send = (message) => ws.send(JSON.stringify(message));
+  ws.onerror = ws.onclose = fail;
+  ws.onopen = () => {
+    if (watch) send({ _tag: "Request", id: "events", tag: "subscribePreviewEvents", payload: {}, headers: [] });
+    send({ _tag: "Request", id: "list", tag: "preview.list", payload: { threadId: "fleet-idle" }, headers: [] });
+  };
   ws.onmessage = ({ data }) => {
-    for (const reply of [JSON.parse(data)].flat()) {
-      if (reply._tag !== "Exit" || !pending.delete(reply.requestId) || reply.exit._tag !== "Success") busy();
-      const { sessions, serverEpoch, revision: rev } = reply.exit.value;
-      if (!Array.isArray(sessions) || sessions.length || !serverEpoch || !Number.isSafeInteger(rev)) busy();
-      epoch ??= serverEpoch;
-      revision ??= rev;
-      if (epoch !== serverEpoch || revision !== rev) busy();
+    for (const r of [JSON.parse(data)].flat()) {
+      if (r._tag === "Exit" && r.requestId === "list" && r.exit._tag === "Success") {
+        const value = r.exit.value;
+        const clear = Array.isArray(value.sessions) && !value.sessions.length && empty(value);
+        if (!watch) process.exit(clear ? 0 : 1);
+        // If attached too late, wait for a fresh server. Never infer past closes.
+        if (clear) state = { serverEpoch: value.serverEpoch, revision: value.revision, tabs: new Set() };
+        clearTimeout(deadline);
+      } else if (watch && r._tag === "Chunk" && r.requestId === "events") {
+        for (const event of r.values) if (state && !observe(event, state)) state = undefined;
+        send({ _tag: "Ack", requestId: "events" });
+      } else fail();
     }
-    send();
-    if (pending.size) return;
-    process.exit(JSON.stringify(ids) === JSON.stringify(threads()) ? 0 : 1);
   };
 }
-check().catch(busy);
+const deadline = setTimeout(fail, 12000);
+connect().catch(fail);
 JS
-}
-idle() {
+  rc=$?
+  [[ "${1:-watch}" == watch ]] || exit "$rc"
+  sleep 10
+done
+OBS
+  changed=no
+  if ! cmp -s "$tmp" "$observer"; then
+    chmod 700 "$tmp"
+    mv "$tmp" "$observer"
+    changed=yes
+  fi
+  services=$(timeout 10 sprite-env services list)
+  if ! grep -Fq '"sprite-preview"' <<< "$services"; then
+    timeout 15 sprite-env services create sprite-preview --cmd "$observer" --dir "$HOME" \
+      --env "HOME=$HOME,PATH=$PATH" >/dev/null
+  elif [[ "$changed" == yes ]]; then
+    timeout 15 sprite-env services restart sprite-preview >/dev/null
+  fi
+)
+activity() {
   # Fail closed on unfamiliar schemas, unfinished turns (including queued/approval),
   # workflows, terminal jobs and other subprocesses. Repeat behind the closed front before restarting.
   local count
@@ -81,9 +137,8 @@ idle() {
        or exists(select 1 from orchestration_v2_projection_runtime_requests where resolved_at is null)
        or exists(select 1 from workflow_runs where ended_at is null);') || return 1
   [[ "$count" == 0 ]] || return 1
-  local browser
-  browser=$(python3 -I - "$(jq -er .pid "$runtime")" <<'PY'
-import pathlib, sys
+  python3 -I - "$(jq -er .pid "$runtime")" <<'PY'
+import pathlib, re, sys
 children = {}
 for path in pathlib.Path('/proc').glob('[0-9]*/stat'):
     try:
@@ -113,17 +168,28 @@ while todo:
         elif parent == sys.argv[1] and exe.parent.parent == tools and exe.name == 'chrome-headless-shell':
             args = pathlib.Path('/proc', child, 'cmdline').read_bytes().decode().split(chr(0))
             dirs = [pathlib.Path(a.split('=', 1)[1]) for a in args if a.startswith('--user-data-dir=')]
-            if (len(dirs) != 1 or dirs[0].resolve().parent != profiles or
+            if len(dirs) != 1:
+                sys.exit(1)
+            directory = dirs[0].resolve()
+            temporary = re.fullmatch(r'/tmp/playwright_chromiumdev_profile-[a-zA-Z0-9]{6}', str(directory))
+            if ((directory.parent != profiles and not temporary) or
                     '--headless' not in args or '--remote-debugging-pipe' not in args):
                 sys.exit(1)
             browsers[child] = exe
         elif not exe.is_relative_to(root) or exe.name not in ('t3', 't3-resource-monitor'):
             sys.exit(1)
         todo.append(child)
-print('check' if browsers else 'none')
+print(','.join(sorted(browsers)) or 'none')
 PY
-  ) || return 1
-  [[ "$browser" == none ]] || { [[ "$browser" == check ]] && no_tabs; }
+}
+idle() {
+  local before after
+  before=$(activity) || return 1
+  [[ "$before" != none ]] || return 0
+  [[ -n "$before" && -x "$observer" ]] && timeout 15 "$observer" check || return 1
+  # Scheduled tasks can start during the preview check even with the front closed.
+  after=$(activity) || return 1
+  [[ "$before" == "$after" ]]
 }
 verify() {
   [[ "$(live)" == "$want" && "$(cli)" == "$want" && "$(<"$u/environment-id")" == "$identity" ]] &&
@@ -136,6 +202,9 @@ if [[ "$mode" == verify ]]; then
 fi
 current=$(live)
 installed=$(cli)
+if [[ "$mode" == stage && "${5:-}" == permanent ]]; then
+  install_observer
+fi
 if [[ "$current" == "$want" && "$installed" == "$want" ]]; then
   echo current
   exit
