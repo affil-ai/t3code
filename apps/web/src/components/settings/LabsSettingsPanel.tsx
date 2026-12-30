@@ -1,71 +1,232 @@
+import {
+  backgroundCompactionDescription,
+  managedCapabilityDenial,
+} from "@t3tools/client-runtime/contract-labels";
 import { useAuth } from "@clerk/react";
-import { Link } from "@tanstack/react-router";
-import { managedCapabilityDenial } from "@t3tools/contracts";
+import { TriangleAlertIcon, XIcon } from "lucide-react";
+import { hiddenSettingInUse, hiddenSettingsVisible } from "@t3tools/client-runtime/hidden-settings";
+import { T, useGT, useMessages } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { isElectron } from "~/env";
+import {
+  updateClientSettings,
+  useClientSettings,
+  useClientSettingsHydrationStatus,
+} from "~/hooks/useSettings";
+import { isMacPlatform } from "~/lib/utils";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
-import { searchableSetting } from "./settingsSearch";
-import { LegacyFeaturesSection } from "./SettingsPanels";
+import { useSearchableSetting, useSettingsSubsection } from "./settingsSearch";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
-import { useOptionalSettingsScope } from "./SettingsScopeContext";
+import { useOptionalSettingsScope, useSettingsScope } from "./SettingsScopeContext";
 import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPolicy";
+import { hasDesktopNotifications, hasNotificationSound } from "~/threadNotifications";
+import { threadPopoutsSupported } from "~/threadPopoutStore";
+import { useNotificationMode } from "./useNotificationMode";
 
-/** Features still settling in, and legacy behavior kept for people who rely on it. */
 export function LabsSettingsPanel() {
+  const subsection = useSettingsSubsection();
   return (
-    <SettingsPageContainer>
-      <SettingsSection id="beta" title="Beta">
-        <BoringSidebarRow />
-        <BoringSidebarMultilineRow />
+    <SettingsPageContainer banner={<LabsNotice />}>
+      <SettingsSection {...subsection("beta")}>
+        <ThreadGroupsRow />
+        <BroadcastModeRow />
+        {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
         {/* Clerk is only mounted when this build has T3 Connect. */}
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
-        <LinkedEnvironmentsRow />
-        <SimlockHostsRow />
+        <WorkflowsRow />
+        <BackgroundCompactionRow />
+        {isElectron && !isMacPlatform(navigator.platform) ? <KeepRunningInTrayRow /> : null}
+        <DeleteOldToolCallsRow />
       </SettingsSection>
-      <LegacyFeaturesSection />
+      <HiddenSettingsSection />
     </SettingsPageContainer>
   );
 }
 
-function BoringSidebarRow() {
+function HiddenSettingsSection() {
+  const subsection = useSettingsSubsection();
+  const visible = useClientSettings(hiddenSettingsVisible);
+  const canHide = useClientSettings((settings) => !hiddenSettingInUse(settings));
+  if (!visible) return null;
+  return (
+    <SettingsSection
+      {...subsection("hidden-settings")}
+      headerAction={
+        canHide ? (
+          <Button
+            size="xs"
+            variant="ghost-muted"
+            onClick={() => void updateClientSettings({ hiddenSettingsUnlocked: false })}
+          >
+            <T>Hide again</T>
+          </Button>
+        ) : null
+      }
+    >
+      <FoldBackgroundUpdatesRow />
+    </SettingsSection>
+  );
+}
+
+function LabsNotice() {
+  const gt = useGT();
+  const hydrationStatus = useClientSettingsHydrationStatus();
+  const dismissed = useClientSettings((settings) => settings.labsWarningAccepted);
+  if (hydrationStatus === "pending" || dismissed) return null;
+  return (
+    <Alert variant="warning" controlAlignment="first-line">
+      <TriangleAlertIcon />
+      <AlertTitle>
+        <T>These are EXPERIMENTAL features.</T>
+      </AlertTitle>
+      <AlertDescription>
+        <T>Things here can break, change and disappear at any point</T>
+      </AlertDescription>
+      <AlertAction>
+        <Button
+          aria-label={gt`Dismiss`}
+          onClick={() => void updateClientSettings({ labsWarningAccepted: true })}
+          size="icon-xs"
+          variant="ghost-muted"
+        >
+          <XIcon />
+        </Button>
+      </AlertAction>
+    </Alert>
+  );
+}
+
+function ThreadGroupsRow() {
+  const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
   return (
     <SettingsRow
-      {...searchableSetting("boring-sidebar")}
-      description="Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders."
+      serverScoped
+      {...searchableSetting("thread-groups")}
+      settingKeys={["threadGroupsEnabled"]}
+      description={gt`Group related threads together in the sidebar.`}
       control={
-        <Switch
-          checked={settings.boringSidebarEnabled || settings.legacySidebarEnabled}
-          // Turning it off also clears the opt-in of the removed legacy sidebar.
-          onCheckedChange={(checked) =>
-            updateSettings({ boringSidebarEnabled: Boolean(checked), legacySidebarEnabled: false })
-          }
-          aria-label="Boring sidebar (group by project)"
+        <ScopedSwitch
+          settingKeys={["threadGroupsEnabled"]}
+          checked={settings.threadGroupsEnabled}
+          onCheckedChange={(checked) => updateSettings({ threadGroupsEnabled: Boolean(checked) })}
+          aria-label={gt`Thread groups`}
         />
       }
     />
   );
 }
 
-function BoringSidebarMultilineRow() {
+function BroadcastModeRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      {...searchableSetting("broadcast-mode")}
+      devicePreference
+      description={gt`Mask emails, IP addresses, and API keys on screen.`}
+      control={
+        <Switch
+          checked={settings.broadcastMode}
+          onCheckedChange={(broadcastMode) => updateSettings({ broadcastMode })}
+          aria-label={searchableSetting("broadcast-mode").title}
+        />
+      }
+    />
+  );
+}
+
+function KeepRunningInTrayRow() {
+  const searchableSetting = useSearchableSetting();
+  const { mode, setMode, requesting, permissionMessage } = useNotificationMode();
+  const gt = useGT();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   return (
     <SettingsRow
-      {...searchableSetting("boring-sidebar-multiline")}
-      description="In the boring sidebar, show folder threads on two lines: the title, then the branch, pull request, and agent."
+      {...searchableSetting("keep-running-in-tray")}
+      devicePreference
+      description={
+        navigator.platform.toLowerCase().includes("linux")
+          ? gt`Keep T3 Code in the system tray when closed. Quits normally if no tray exists.`
+          : gt`Keep T3 Code in the system tray when closed so agents stay active.`
+      }
+      status={permissionMessage}
+      control={
+        <>
+          {settings.keepRunningInTray && !hasDesktopNotifications(mode) ? (
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={requesting}
+              onClick={() =>
+                void setMode(
+                  hasNotificationSound(mode) ? "notifications-and-sound" : "notifications",
+                )
+              }
+            >
+              <T>Turn on notifications</T>
+            </Button>
+          ) : null}
+          <Switch
+            checked={settings.keepRunningInTray}
+            onCheckedChange={(checked) => updateSettings({ keepRunningInTray: Boolean(checked) })}
+            aria-label={gt`Keep running in tray`}
+          />
+        </>
+      }
+    />
+  );
+}
+
+function ThreadPopoutWindowsRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      {...searchableSetting("thread-popout-windows")}
+      devicePreference
+      description={gt`Open any thread in its own window from the header or right-click menu.`}
       control={
         <Switch
-          checked={settings.boringSidebarMultilineRows}
+          checked={settings.threadPopoutWindowsEnabled}
           onCheckedChange={(checked) =>
-            updateSettings({ boringSidebarMultilineRows: Boolean(checked) })
+            updateSettings({ threadPopoutWindowsEnabled: Boolean(checked) })
           }
-          aria-label="Two-line folder rows"
+          aria-label={gt`Thread pop-out windows`}
+        />
+      }
+    />
+  );
+}
+
+function FoldBackgroundUpdatesRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      {...searchableSetting("fold-background-updates")}
+      devicePreference
+      description={gt`Collapse short subagent and PR updates once a newer reply arrives.`}
+      control={
+        <Switch
+          checked={settings.foldBackgroundUpdates}
+          onCheckedChange={(checked) => updateSettings({ foldBackgroundUpdates: Boolean(checked) })}
+          aria-label={gt`Fold background updates`}
         />
       }
     />
@@ -74,6 +235,8 @@ function BoringSidebarMultilineRow() {
 
 /** Signed out of T3 Connect, the row offers to sign in instead of its switch. */
 function GuestLinksRowWithSignIn() {
+  const searchableSetting = useSearchableSetting();
+  const gt = useGT();
   const { isSignedIn } = useAuth();
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
   // `isSignedIn` is undefined until Clerk loads.
@@ -81,10 +244,10 @@ function GuestLinksRowWithSignIn() {
   return (
     <SettingsRow
       {...searchableSetting("guest-links")}
-      description="Share a thread with a guest who watches it live in their browser and sends messages you approve. Sign in to T3 Connect to use guest links."
+      description={gt`Let guests watch and suggest messages. Sign in to T3 Connect to enable.`}
       control={
         <Button size="sm" variant="outline" onClick={openAuthPrompt}>
-          Sign in
+          <T>Sign in</T>
         </Button>
       }
     />
@@ -92,8 +255,11 @@ function GuestLinksRowWithSignIn() {
 }
 
 function GuestLinksRow() {
+  const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  const messages = useMessages();
   const scope = useOptionalSettingsScope();
   const primaryPolicy = usePrimaryManagedPolicy();
   // Guests arrive through T3 Connect, so a policy that turns Connect off turns this off too.
@@ -101,7 +267,7 @@ function GuestLinksRow() {
     scope
       ? scope.connectedEnvironments.map((environment) => environment.serverConfig?.managedPolicy)
       : [primaryPolicy],
-    (policy) => managedCapabilityDenial(policy, "connect"),
+    (policy) => managedCapabilityDenial(policy, "connect", messages),
   );
   return (
     <SettingsRow
@@ -110,94 +276,96 @@ function GuestLinksRow() {
       settingKeys={["guestSharingEnabled"]}
       // Turning guest links off still works without T3 Connect.
       managed={settings.guestSharingEnabled ? undefined : connectDenial}
-      description={
-        <>
-          Share a thread with a guest who watches it live in their browser and sends messages you
-          approve. Needs T3 Connect: sign in and link this machine in{" "}
-          <Link to="/settings/access" className="underline underline-offset-2">
-            Sharing & access
-          </Link>
-          . While it is off, every guest link stops working.
-        </>
-      }
+      description={gt`Let guests watch and suggest messages.`}
       control={
         <ScopedSwitch
           settingKeys={["guestSharingEnabled"]}
           checked={settings.guestSharingEnabled}
           onCheckedChange={(checked) => updateSettings({ guestSharingEnabled: Boolean(checked) })}
-          aria-label="Guest links"
+          aria-label={gt`Guest links`}
         />
       }
     />
   );
 }
 
-function LinkedEnvironmentsRow() {
+function WorkflowsRow() {
+  const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
   return (
     <SettingsRow
       serverScoped
-      {...searchableSetting("linked-environments-beta")}
-      settingKeys={["linkedEnvironmentsEnabled"]}
-      description={
-        <>
-          Let agents here work on your other machines, and theirs here. Turn it on for each machine,
-          then link them in{" "}
-          <Link to="/settings/connections" className="underline underline-offset-2">
-            Connections
-          </Link>
-          . While it is off, nothing new starts over a link; tasks already running finish.
-        </>
-      }
+      {...searchableSetting("workflows-beta")}
+      settingKeys={["workflowsEnabled"]}
+      description={gt`Run workflows from this server's workflows folder via the command palette.`}
       control={
         <ScopedSwitch
-          settingKeys={["linkedEnvironmentsEnabled"]}
-          checked={settings.linkedEnvironmentsEnabled}
-          onCheckedChange={(checked) =>
-            updateSettings({ linkedEnvironmentsEnabled: Boolean(checked) })
-          }
-          aria-label="Linked environments"
+          settingKeys={["workflowsEnabled"]}
+          checked={settings.workflowsEnabled}
+          onCheckedChange={(checked) => updateSettings({ workflowsEnabled: Boolean(checked) })}
+          aria-label={gt`Workflows`}
         />
       }
     />
   );
 }
 
-function SimlockHostsRow() {
+function BackgroundCompactionRow() {
+  const searchableSetting = useSearchableSetting();
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  const m = useMessages();
   return (
     <SettingsRow
       serverScoped
-      {...searchableSetting("simlock-hosts")}
-      settingKeys={["simlockDeviceHostsEnabled"]}
-      description={
-        <>
-          Let the Device panel lease simulators and emulators from your own{" "}
-          <a
-            href="https://incubator.callstack.com/simlock/"
-            target="_blank"
-            rel="noreferrer"
-            className="underline underline-offset-2"
-          >
-            Simlock
-          </a>{" "}
-          pool, added in{" "}
-          <Link to="/settings/devices" className="underline underline-offset-2">
-            Devices
-          </Link>
-          . An alpha that may change or break. T3 Code never installs Simlock.
-        </>
-      }
+      {...searchableSetting("background-compaction-beta")}
+      settingKeys={["backgroundCompactionEnabled"]}
+      description={m(backgroundCompactionDescription)}
       control={
         <ScopedSwitch
-          settingKeys={["simlockDeviceHostsEnabled"]}
-          checked={settings.simlockDeviceHostsEnabled}
+          settingKeys={["backgroundCompactionEnabled"]}
+          checked={settings.backgroundCompactionEnabled}
           onCheckedChange={(checked) =>
-            updateSettings({ simlockDeviceHostsEnabled: Boolean(checked) })
+            updateSettings({ backgroundCompactionEnabled: Boolean(checked) })
           }
-          aria-label="Simlock device hosts"
+          aria-label={gt`Background compaction`}
+        />
+      }
+    />
+  );
+}
+
+function DeleteOldToolCallsRow() {
+  const searchableSetting = useSearchableSetting();
+  const { scope, connectedEnvironments } = useSettingsScope();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  if (
+    scope.kind === "project" ||
+    scope.kind === "checkout" ||
+    connectedEnvironments.length === 0 ||
+    connectedEnvironments.some(
+      (environment) =>
+        environment.serverConfig?.environment.capabilities.deleteOldToolCalls !== true,
+    )
+  )
+    return null;
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("delete-old-tool-calls")}
+      settingKeys={["deleteOldToolCalls"]}
+      description={gt`Permanently delete outdated tool calls from old threads.`}
+      control={
+        <ScopedSwitch
+          settingKeys={["deleteOldToolCalls"]}
+          checked={settings.deleteOldToolCalls}
+          onCheckedChange={(checked) => updateSettings({ deleteOldToolCalls: Boolean(checked) })}
+          aria-label={gt`Delete old tool calls`}
         />
       }
     />

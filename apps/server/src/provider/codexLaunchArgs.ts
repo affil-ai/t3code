@@ -1,79 +1,91 @@
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
 const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
 
 export const resolveCodexLaunchArgs = (
   launchArgs?: string,
   environment: NodeJS.ProcessEnv = process.env,
-) => environment[T3CODE_CODEX_LAUNCH_ARGS_ENV]?.trim() || launchArgs?.trim() || "";
+) => {
+  const override = environment[T3CODE_CODEX_LAUNCH_ARGS_ENV];
+  return override?.trim() ? override : launchArgs?.trim() ? launchArgs : "";
+};
 
 const codexLaunchArgv = (launchArgs?: string): ReadonlyArray<string> => tokenizeCliArgs(launchArgs);
 
-/** The provider Codex talks to unless a launch arg overrides it. */
-export const CODEX_DEFAULT_MODEL_PROVIDER = "openai";
+export const codexUsesStrictConfig = (launchArgs?: string) =>
+  codexLaunchArgv(launchArgs).includes("--strict-config");
 
-/**
- * The `model_provider` a launch config sets, in any of the forms the CLI
- * accepts: `-c model_provider=x`, `--config model_provider=x`, `-c=...`, or
- * `--config=...`. Quotes around the value are stripped by tokenization, and a
- * later override wins. Undefined when the launch args leave it alone.
- */
-export const codexLaunchArgsModelProvider = (launchArgs?: string): string | undefined => {
+export const codexAppServerArgs = (launchArgs?: string, strictConfigVersion?: string | null) => {
   const args = codexLaunchArgv(launchArgs);
-  let provider: string | undefined;
-  const consider = (assignment: string | undefined) => {
-    if (assignment === undefined) return;
-    const match = assignment.match(/^\s*model_provider\s*=\s*(.*)$/);
-    if (!match) return;
-    const value = match[1]!.trim().replace(/^(["'])(.*)\1$/, "$2");
-    if (value) provider = value;
-  };
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
-    if (arg === undefined) continue;
-    if (arg === "-c" || arg === "--config") {
-      consider(args[index + 1]);
-      index++;
-    } else if (arg.startsWith("-c=")) {
-      consider(arg.slice(3));
-    } else if (arg.startsWith("--config=")) {
-      consider(arg.slice("--config=".length));
-    }
-  }
-  return provider;
+  // Strict config rejects this key before Codex 0.154. Leave unknown versions untouched.
+  const setUnloadDelay =
+    !args.includes("--strict-config") ||
+    (strictConfigVersion != null &&
+      parseSemver(strictConfigVersion) !== null &&
+      compareSemverVersions(strictConfigVersion, "0.154.0") >= 0);
+  return ["app-server", ...(setUnloadDelay ? ["-c", "thread_unload_delay_secs=0"] : []), ...args];
 };
 
-/** True when the launch args route Codex through a provider other than ChatGPT's. */
-export const codexLaunchArgsUseCustomModelProvider = (launchArgs?: string): boolean => {
-  const provider = codexLaunchArgsModelProvider(launchArgs);
-  return provider !== undefined && provider !== CODEX_DEFAULT_MODEL_PROVIDER;
+interface LaunchArgFilter {
+  readonly switches: ReadonlySet<string>;
+  readonly valueFlags: ReadonlySet<string>;
+  readonly inlinePrefixes: ReadonlyArray<string>;
+}
+
+const SHARED_VALUE_FLAGS = ["--config", "-c", "--enable", "--disable"];
+const SHARED_INLINE_PREFIXES = ["--config=", "-c=", "--enable=", "--disable="];
+
+const MCP_LIST_FILTER: LaunchArgFilter = {
+  switches: new Set(),
+  valueFlags: new Set([...SHARED_VALUE_FLAGS, "--profile", "-p"]),
+  inlinePrefixes: [...SHARED_INLINE_PREFIXES, "--profile=", "-p="],
 };
 
-export const codexAppServerArgs = (launchArgs?: string) => [
-  "app-server",
-  ...codexLaunchArgv(launchArgs),
-];
+const EXEC_FILTER: LaunchArgFilter = {
+  switches: new Set(["--strict-config", "--oss"]),
+  valueFlags: new Set([...SHARED_VALUE_FLAGS, "--local-provider", "--profile", "-p"]),
+  inlinePrefixes: [...SHARED_INLINE_PREFIXES, "--local-provider=", "--profile=", "-p="],
+};
 
-export const codexExecLaunchArgs = (launchArgs?: string) => {
+const filterLaunchArgs = (launchArgs: string | undefined, allowed: LaunchArgFilter) => {
   const args = codexLaunchArgv(launchArgs);
-  const execArgs: Array<string> = [];
+  const kept: Array<string> = [];
 
   for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
-    if (arg === undefined) continue;
+    const rawArg = args[index];
+    if (rawArg === undefined) continue;
+    const arg = rawArg.replace(/^(-[cp])(?=[^=])/u, "$1=");
 
-    if (arg === "--strict-config" || arg.startsWith("--config=") || arg.startsWith("-c=")) {
-      execArgs.push(arg);
-    } else if (arg === "--config" || arg === "-c" || arg === "--enable" || arg === "--disable") {
+    if (allowed.switches.has(arg)) {
+      kept.push(arg);
+    } else if (allowed.valueFlags.has(arg)) {
       const value = args[index + 1];
       if (value !== undefined && !value.startsWith("-")) {
-        execArgs.push(arg, value);
+        kept.push(arg, value);
         index++;
       }
-    } else if (arg.startsWith("--enable=") || arg.startsWith("--disable=")) {
-      execArgs.push(arg);
+    } else if (allowed.inlinePrefixes.some((prefix) => arg.startsWith(prefix))) {
+      kept.push(arg);
     }
   }
 
-  return execArgs;
+  return kept;
 };
+
+const MCP_LIST_DISABLED_FEATURES = new Set(["apps", "connectors", "plugins"]);
+const EXEC_DISABLED_FEATURES = new Set([...MCP_LIST_DISABLED_FEATURES, "hooks", "codex_hooks"]);
+
+// Codex can apply explicit --enable flags after trailing -c overrides.
+const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<string>) =>
+  args.filter((arg, index) => {
+    if (arg.startsWith("--enable=")) return !features.has(arg.slice("--enable=".length));
+    if (arg === "--enable") return !features.has(args[index + 1] ?? "");
+    return !(args[index - 1] === "--enable" && features.has(arg));
+  });
+
+export const codexExecLaunchArgs = (launchArgs?: string) =>
+  omitFeatureEnables(filterLaunchArgs(launchArgs, EXEC_FILTER), EXEC_DISABLED_FEATURES);
+
+export const codexMcpListLaunchArgs = (launchArgs?: string) =>
+  omitFeatureEnables(filterLaunchArgs(launchArgs, MCP_LIST_FILTER), MCP_LIST_DISABLED_FEATURES);

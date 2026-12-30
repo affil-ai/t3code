@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# On the main machine: bring the template Sprite up to date and checkpoint it, so sprite-new can
+# fork new Sprites from it in a minute or two. Creates the template first if it is missing.
+#   sprite-golden-refresh
+# Updates T3 to the latest nightly and everything the setup bundle carries, and pulls the project.
+# Then it records the checkpoint id in ~/.config/sprites/<template>.checkpoint.
+#
+# The bundle hook copies files at refresh time. When a credential in it is replaced, run this so new
+# forks get it, and run `sprite-new <name> <label> --refresh` on each existing Sprite while idle.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/sprite-lib.sh"
+name="$GOLDEN"
+use_backend "$name" new
+
+if [ "$(sprite_json "$name")" = null ]; then
+  log "no template yet: full install"
+  SPRITE_NO_FORK=1 "$here/sprite-new" "$name" golden || die "template install failed"
+else
+  SPRITE_NO_FORK=1 "$here/sprite-new" "$name" golden --refresh || die "template refresh failed"
+fi
+
+exec "$here/sprite-nightly" --checkpoint

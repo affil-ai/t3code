@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# On the main machine: open a Sprite's three dev server names (dev, dev2, dev3) to the
+# internet, so `dev-url` there gives links that need no Sprites login.
+#   sprite-dev-open <sprite name>
+# Only a call from outside the Sprite can open a service's address, and only while the service
+# exists; once opened, the name stays open across delete and recreate. So this starts a
+# placeholder under each name that is free, opens all three, and removes the placeholders.
+# Safe to run again: a name with a real dev server on it is opened and left running.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+. "$here/sprite-lib.sh"
+name="${1:?usage: sprite-dev-open <sprite name>}"
+[ "$FLEET_PUBLIC_DEV_URLS" = true ] || die "publicDevUrls is off in fleet.json"
+use_backend "$name"
+on "$name" 'PATH="/.sprite/bin:$PATH"; mkdir -p /tmp/dev-open
+for s in dev dev2 dev3; do
+  if ! curl -sS --unix-socket /.sprite/api.sock http://sprite.internal/services | grep -q "\"$s\":"; then
+    case $s in dev) p=3401;; dev2) p=3402;; dev3) p=3403;; esac
+    sprite-env services create $s --http-port $p --dir /tmp/dev-open -- /usr/bin/python3 -m http.server $p >/dev/null 2>&1
+  fi
+done; sleep 3' >/dev/null
+# publicDevUrls is the standing approval to open these three names, so this call needs no other.
+SPRITE_AUTO_APPROVE="$name" api expose "$name" dev
+on "$name" 'PATH="/.sprite/bin:$PATH"; sleep 2
+curl -sS --unix-socket /.sprite/api.sock http://sprite.internal/services | python3 -I -c "import json,sys
+d=json.load(sys.stdin)[\"services\"]
+print(\" \".join(n+\"=\"+str((d.get(n) or {}).get(\"exposure\")) for n in (\"dev\",\"dev2\",\"dev3\")))"
+for s in $(curl -sS --unix-socket /.sprite/api.sock http://sprite.internal/services | python3 -I -c "import json,sys
+d=json.load(sys.stdin)[\"services\"]
+print(\" \".join(n for n in (\"dev\",\"dev2\",\"dev3\") if ((d.get(n) or {}).get(\"process\") or {}).get(\"cwd\")==\"/tmp/dev-open\"))"); do sprite-env services delete $s >/dev/null 2>&1; done; rm -rf /tmp/dev-open'

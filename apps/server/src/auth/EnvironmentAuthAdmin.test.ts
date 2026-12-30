@@ -1,15 +1,9 @@
-import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
-  AuthStandardClientScopes,
-  type ManagedPolicyDocument,
-} from "@t3tools/contracts";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -91,6 +85,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const startupPhone = yield* startup("192.168.1.20");
         const startupBrowser = yield* startup("127.0.0.1");
         yield* environmentAuth.createPairingLink({ subject: "one-time-token" });
+        yield* environmentAuth.issuePairingCredential({ access: "auto" });
 
         yield* EnvironmentAuth.make.pipe(
           Effect.provide(
@@ -141,6 +136,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           subject: "one-time-token",
           label: "CI phone",
         });
+        // An app approval code is never listed.
+        yield* environmentAuth.issuePairingCredential({ access: "auto" });
         const listedBeforeRevoke = yield* environmentAuth.listPairingLinks();
         const revoked = yield* environmentAuth.revokePairingLink(created.id);
         const listedAfterRevoke = yield* environmentAuth.listPairingLinks();
@@ -153,62 +150,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         expect(listedBeforeRevoke[0]).not.toHaveProperty("credential");
         expect(revoked).toBe(true);
         expect(listedAfterRevoke).toHaveLength(0);
-      }).pipe(Effect.provide(layerEnvironmentAuth())),
-    );
-
-    it.effect("issues bearer access token sessions without exposing raw tokens", () =>
-      Effect.gen(function* () {
-        const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-        const sessionCredentials = yield* SessionStore.SessionStore;
-
-        const issued = yield* environmentAuth.issueSession({
-          label: "deploy-bot",
-        });
-        const verified = yield* sessionCredentials.verify(issued.token);
-        const listedBeforeRevoke = yield* environmentAuth.listSessions();
-        const revoked = yield* environmentAuth.revokeSession(issued.sessionId);
-        const listedAfterRevoke = yield* environmentAuth.listSessions();
-
-        expect(issued.method).toBe("bearer-access-token");
-        expect(issued.scopes).toEqual(AuthStandardClientScopes);
-        expect(issued.client.deviceType).toBe("bot");
-        expect(issued.client.label).toBe("deploy-bot");
-        expect(verified.sessionId).toBe(issued.sessionId);
-        expect(verified.scopes).toEqual(AuthStandardClientScopes);
-        expect(verified.method).toBe("bearer-access-token");
-        expect(listedBeforeRevoke).toHaveLength(1);
-        expect(listedBeforeRevoke[0]?.sessionId).toBe(issued.sessionId);
-        expect("token" in (listedBeforeRevoke[0] ?? {})).toBe(false);
-        expect(revoked).toBe(true);
-        expect(listedAfterRevoke).toHaveLength(0);
-      }).pipe(Effect.provide(layerEnvironmentAuth())),
-    );
-
-    it.effect("uses an issued MCP session runtime ceiling when authenticating", () =>
-      Effect.gen(function* () {
-        const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-        const scopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope] as const;
-        const capped = yield* environmentAuth.issueSession({
-          subject: "mcp-client",
-          scopes,
-          runtimeModeCeiling: "full-access",
-        });
-        const uncapped = yield* environmentAuth.issueSession({
-          subject: "mcp-client",
-          scopes,
-        });
-
-        const authenticate = (token: string) =>
-          environmentAuth.authenticateMcpClient(
-            HttpServerRequest.fromWeb(
-              new Request("http://localhost/mcp", {
-                headers: { authorization: `Bearer ${token}` },
-              }),
-            ),
-          );
-
-        expect((yield* authenticate(capped.token)).access).toBe("full-access");
-        expect((yield* authenticate(uncapped.token)).access).toBe("approval-required");
       }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
   },

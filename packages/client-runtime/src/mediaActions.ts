@@ -11,4 +11,7 @@ export type MediaActionId =
   | "copy-url"
   | "open-file"
   | "save"
-  | "copy-image";
+  | "save-to-library"
+  | "copy-image"
+  | "copy-video-frame"
+  | "copy-file";

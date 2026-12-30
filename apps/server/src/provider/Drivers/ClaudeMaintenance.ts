@@ -1,5 +1,6 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
+  lookUpLatestVersion,
   makeCachedProviderMaintenanceResolution,
   makePackageManagedProviderMaintenanceResolver,
   normalizeCommandPath,
@@ -12,7 +13,6 @@ import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -27,16 +27,20 @@ const NativeVersion = Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/));
 const update = makePackageManagedProviderMaintenanceResolver({
   provider: ProviderDriverKind.make("claudeAgent"),
   npmPackageName: "@anthropic-ai/claude-code",
+  mise: { tool: "claude" },
   nativeUpdate: {
     args: ["update"],
+    // On Unix the native launcher links into ${XDG_DATA_HOME:-~/.local/share}/claude/versions; a
+    // plain file at ~/.local/bin/claude is a wrapper whose owner `claude update` cannot see.
     isCommandPath: (commandPath) => {
       const normalized = normalizeCommandPath(commandPath);
       return (
-        normalized.endsWith("/.local/bin/claude") ||
         normalized.endsWith("/.local/bin/claude.exe") ||
-        normalized.includes("/.local/share/claude/")
+        normalized.includes("/.local/share/claude/") ||
+        normalized.includes("/claude/versions/")
       );
     },
+    requiresCommandPath: true,
   },
 });
 
@@ -89,9 +93,7 @@ const resolveClaudeMaintenance = Effect.fn("ClaudeMaintenance.resolve")(function
       Effect.flatMap((response) => response.text),
       Effect.map((text) => text.trim()),
       Effect.flatMap(Schema.decodeUnknownEffect(NativeVersion)),
-      Effect.timeoutOption("4 seconds"),
-      Effect.map(Option.getOrNull),
-      Effect.orElseSucceed(() => null),
+      lookUpLatestVersion,
     ),
   };
 });
