@@ -5,6 +5,8 @@ import * as fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AgentChat } from "./agentChat.ts";
+import { BridgeStore, openDatabase } from "./store.ts";
 import { ThreadMail } from "./threadMail.ts";
 import { T3Threads } from "./threads.ts";
 import type { T3Tools } from "./t3Client.ts";
@@ -197,6 +199,77 @@ it("does not download oversized files or fail the turn when a chat fetch fails",
     assert.equal(calls, 1);
     assert.equal(result.skipped.length, 2);
     assert.deepEqual(result.pickups, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+it("rejects an existing return file after the personal machine is reassigned", async () => {
+  const f = await fixture();
+  try {
+    const entry = { userId: "UTEST", projectId: "project", environmentId: "sprite" };
+    const store = new BridgeStore(openDatabase(":memory:"));
+    const agents = new AgentChat({
+      store,
+      home: "fly",
+      t3: f.t3,
+      directory: () => [entry],
+      configured: (id) => id === "sprite",
+      allowed: async () => true,
+      reviewRefusal: () => undefined,
+      wake: () => {},
+      log: () => {},
+      notify: async () => "",
+    });
+    const mail = new ThreadMail({
+      agents,
+      home: "fly",
+      t3: f.t3,
+      machines: () => ({ sprite: { fileUrl: "https://example.invalid", keyFile: "none" } }),
+      dir: f.inbox,
+      outbox: f.outbox,
+      boundThread: () => undefined,
+    });
+    const key = "agent_" + "c".repeat(48);
+    store.setMeta(
+      "agent:" + key,
+      JSON.stringify({
+        key,
+        origin: { environment: "fly", thread: "source" },
+        originOwner: null,
+        owner: "UTEST",
+        environment: "sprite",
+        project: "project",
+        recipient: "private",
+      }),
+    );
+    const ref = await agents.accept(
+      { environment: "sprite", thread: "private" },
+      { action: "chat_post", chatKey: key, message: "test", files: [file], requestId: "return" },
+      async (to) => [await mail.stage(to, "file", data)],
+    );
+    if (!("messageId" in ref)) throw Error("Missing reply");
+    const result = await agents.accept(
+      { environment: "fly", thread: "source" },
+      { action: "chat_resolve", chatKey: key, messageId: ref.messageId },
+      async () => [],
+    );
+    if (!("untrusted" in result) || !result.untrusted) throw Error("Missing file");
+    await fs.writeFile(
+      join(f.outbox, id, "request"),
+      JSON.stringify({
+        proof,
+        time: Date.now(),
+        thread: "source",
+        action: "receive",
+        file: result.untrusted.files[0],
+      }),
+    );
+    const pickup = () => mail.deliver("fly", id, proof);
+    const received = await pickup();
+    assert.deepEqual("data" in received && received.data, data);
+    entry.userId = "UOTHER";
+    await rejects(pickup(), /assignment changed/);
   } finally {
     await f.cleanup();
   }

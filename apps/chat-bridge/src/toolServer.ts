@@ -86,6 +86,7 @@ export interface ToolDeps {
 }
 
 export interface LinearStartRequest {
+  readonly environmentId?: string;
   readonly threadId: string;
   /** An existing issue, such as ENG-123. */
   readonly issue?: string | undefined;
@@ -134,6 +135,7 @@ const LINEAR_START_TOOL = {
     type: "object" as const,
     properties: {
       threadId: THREAD_ID_PROPERTY,
+      environmentId: { type: "string", description: "The machine running the named T3 thread." },
       issue: { type: "string", description: "An existing issue's identifier, such as ENG-123." },
       newIssue: {
         type: "object",
@@ -372,6 +374,14 @@ function threadIdArg(args: Record<string, unknown>): string {
   return threadId;
 }
 
+function environmentArg(args: Record<string, unknown>) {
+  const environmentId = stringArg(args, "environmentId")?.trim() || undefined;
+  if (environmentId !== undefined && !ENVIRONMENT_ID.test(environmentId)) {
+    throw new ToolInputError("environmentId must be a T3 environment id.");
+  }
+  return environmentId;
+}
+
 function slackStartRequest(args: Record<string, unknown>): SlackStartRequest {
   const threadId = threadIdArg(args);
   const channel = stringArg(args, "channel")?.trim() ?? "";
@@ -399,10 +409,7 @@ function slackStartRequest(args: Record<string, unknown>): SlackStartRequest {
   if (args.replace === true && replyTo === undefined) {
     throw new ToolInputError("replace moves an existing Slack thread, so it needs replyTo.");
   }
-  const environmentId = stringArg(args, "environmentId")?.trim() || undefined;
-  if (environmentId !== undefined && !ENVIRONMENT_ID.test(environmentId)) {
-    throw new ToolInputError("environmentId must be a T3 environment id.");
-  }
+  const environmentId = environmentArg(args);
   return {
     threadId,
     channel,
@@ -443,7 +450,14 @@ function linearStartRequest(args: Record<string, unknown>): LinearStartRequest {
   if (args.replace !== undefined && typeof args.replace !== "boolean") {
     throw new ToolInputError("replace must be true or false.");
   }
-  return { threadId, issue, newIssue, replace: args.replace === true };
+  const environmentId = environmentArg(args);
+  return {
+    threadId,
+    issue,
+    newIssue,
+    replace: args.replace === true,
+    ...(environmentId ? { environmentId } : {}),
+  };
 }
 
 export async function callTool(

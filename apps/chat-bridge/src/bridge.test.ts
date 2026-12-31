@@ -407,6 +407,7 @@ function freshDatabase(): NodeSqlite.DatabaseSync {
 function harness(
   db = freshDatabase(),
   options: {
+    onSlackEvent?: ConstructorParameters<typeof Bridge>[0]["onSlackEvent"];
     directRoute?: ThreadRoute;
     dmMachines?: ConstructorParameters<typeof Bridge>[0]["dmMachines"];
     mail?: ConstructorParameters<typeof T3Threads>[4];
@@ -457,6 +458,7 @@ function harness(
   const quieted: Array<string> = [];
   const bridge = new Bridge({
     store,
+    onSlackEvent: options.onSlackEvent,
     threads: new T3Threads(t3.tools, {}, undefined, store, options.mail),
     settings: {},
     platforms: [
@@ -945,6 +947,40 @@ it("keeps other people and messages for other bots as context, once", async () =
   assert.include(sends[0], "Grace (<@U9>): fix the build");
   assert.notInclude(sends[1], "since your last turn");
   assert.include(sends[1], "Chat key:");
+});
+
+it("preserves a DM reaction reference when the live membership lookup fails", async () => {
+  const references: string[] = [];
+  const { bridge, t3, store } = harness(undefined, {
+    allowEveryone: true,
+    slack: {
+      isEligible: async () => {
+        throw Error("ratelimited");
+      },
+    },
+    onSlackEvent: (event) => references.push(event.eventId),
+  });
+  const chatThreadKey = "slack:D1:100.1";
+  store.insertBinding({
+    chatThreadKey,
+    channelId: "D1",
+    projectId: PROJECT,
+    threadId: THREAD,
+    chatKey: "dm",
+    createdByUserId: "U2",
+  });
+  await bridge.reacted({
+    eventId: "reaction:owner",
+    chatThreadKey,
+    messageId: "100.1",
+    author: { userId: "U2", userName: "owner", fullName: "Owner" },
+    emoji: "eyes",
+    rawEmoji: "eyes",
+    added: true,
+  });
+  assert.deepEqual(references, ["reaction:owner"]);
+  assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_send"));
+  bridge.stop();
 });
 
 it("hands an added reaction to the thread as a message, and keeps a removed one as context", async () => {
@@ -1946,6 +1982,18 @@ it("stops a run that asks for a permission, and says why, once", async () => {
   await bridge.idle();
 });
 
+it("leaves a recipient permission visible in T3 without interrupting or posting a second DM", async () => {
+  const { t3, bridge, posted, store } = harness();
+  await bridge.receive(event("100.1"));
+  store.bindAgentChat("slack:C1:100.1", THREAD, "agent_key");
+  t3.activity.push({ itemId: "perm", type: "approval_request", runId: "run-1", status: "waiting" });
+  await t3.tick();
+  assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_interrupt"));
+  assert.isEmpty(posted);
+  t3.finish("run-1", "completed", "NO_REPLY");
+  await bridge.idle();
+});
+
 it("gives the chat thread the T3 thread's title, once per title", async () => {
   const { t3, bridge, renamed } = harness();
   await bridge.receive(event("100.1"));
@@ -2218,6 +2266,33 @@ it("catches up on messages sent while down, without duplicates", async () => {
       reason: "duplicate",
     });
   }
+});
+
+it("records a recovered DM reply once even when Slack also delivers it live", async () => {
+  const db = freshDatabase();
+  const first = harness(db, { directRoute: { projectId: PROJECT } });
+  const dm = { direct: true, channelId: "D1", chatThreadKey: "slack:D1:100.1" };
+  first.store.setCaughtUpTo(1);
+  await first.bridge.receive(event("100.1", dm));
+  first.bridge.stop();
+  const references: string[] = [];
+  const second = harness(db, { onSlackEvent: (e) => references.push(e.messageId) });
+  const reply = event("100.2", { ...dm, kind: "follow_up" });
+  await second.bridge.catchUp("slack", async () => [reply]);
+  assert.deepEqual(references, ["100.2"]);
+  await second.bridge.receive(reply);
+  assert.deepEqual(references, ["100.2"]);
+  second.bridge.stop();
+  const resent = event("100.3", { ...dm, kind: "follow_up" });
+  second.store.enqueue({
+    eventId: resent.eventId,
+    chatThreadKey: resent.chatThreadKey,
+    event: JSON.stringify(resent),
+  });
+  const third = harness(db, { onSlackEvent: (e) => references.push(e.messageId) });
+  await third.bridge.resume();
+  assert.deepEqual(references, ["100.2", "100.3"]);
+  third.bridge.stop();
 });
 
 it("keeps the old mark when catch-up cannot read Slack", async () => {
@@ -5583,6 +5658,7 @@ it("reports a private review's verdict to the peer and posts none of it, across 
   first.bridge.stop();
   first.t3.options.activeRunId = "run-1";
   const second = harness(first.db, { ...options, t3: first.t3 });
+  assert.match((await second.bridge.reviewRefusal(THREAD)) ?? "", /automated review/);
   await expect(
     second.bridge.postFromAgent({
       chatThreadKey: SLACK_KEY,
@@ -5618,6 +5694,7 @@ it("refuses posts from an unknown run after a restart cut short sending a review
   first.bridge.stop();
   first.t3.options.activeRunId = "run-unknown";
   const second = harness(first.db, { ...options, t3: first.t3 });
+  assert.match((await second.bridge.reviewRefusal(THREAD)) ?? "", /automated review/);
   await expect(
     second.bridge.postFromAgent({
       chatThreadKey: SLACK_KEY,

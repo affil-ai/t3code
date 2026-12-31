@@ -59,6 +59,21 @@ function hostedSegment(id: string): string {
   );
 }
 
+export function openThreadButton(environment: string, threadId: string) {
+  const url = `https://app.t3.codes/threads/${hostedSegment(environment)}/${hostedSegment(threadId)}`;
+  return {
+    type: "actions",
+    elements: [
+      {
+        type: "button",
+        action_id: "open_t3_thread",
+        text: { type: "plain_text", text: "Open in T3 Code" },
+        url,
+      },
+    ],
+  } as const;
+}
+
 export function slackPlatform(options: {
   readonly localEnvironmentId?: string;
   readonly host: () => SlackChatHost | undefined;
@@ -148,7 +163,6 @@ export function slackPlatform(options: {
         ? await host.isWorkspaceMember(authorId)
         : await host.isMemberChannel(channel);
       if (!internal) return;
-      const url = `https://app.t3.codes/threads/${hostedSegment(environment)}/${hostedSegment(threadId)}`;
       await host.postBlocks({
         chatThreadKey,
         text: "Agent started. Open in T3 Code",
@@ -157,17 +171,7 @@ export function slackPlatform(options: {
             type: "section",
             text: { type: "mrkdwn", text: "*Agent started*" },
           },
-          {
-            type: "actions",
-            elements: [
-              {
-                type: "button",
-                action_id: "open_t3_thread",
-                text: { type: "plain_text", text: "Open in T3 Code" },
-                url,
-              },
-            ],
-          },
+          openThreadButton(environment, threadId),
         ],
       });
     },

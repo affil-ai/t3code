@@ -775,6 +775,7 @@ export class Bridge {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly seedHistory: ((seed: ConversationSeed) => Promise<string>) | undefined;
+  private readonly onSlackEvent: ((event: InboundEvent | InboundReaction) => void) | undefined;
   private readonly onFollowedRunEnd: ((threadId: string) => void) | undefined;
 
   constructor(options: {
@@ -800,6 +801,7 @@ export class Bridge {
     readonly readOnlyBase?: (environmentId: string) => Promise<string | undefined>;
     /** Chooses the machine a pooled route's new chat starts on; see `MachinePools.place`. */
     readonly place?: (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
+    readonly onSlackEvent?: ((event: InboundEvent | InboundReaction) => void) | undefined;
     /** Told when a run the bridge followed ends, by its thread; see `ScheduleWakes.runEnded`. */
     readonly onFollowedRunEnd?: (threadId: string) => void;
   }) {
@@ -812,6 +814,7 @@ export class Bridge {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.now = options.now ?? Date.now;
     this.seedHistory = options.seedHistory;
+    this.onSlackEvent = options.onSlackEvent;
     this.onFollowedRunEnd = options.onFollowedRunEnd;
     const dmMachines = options.dmMachines ?? [];
     this.readOnlyBase = options.readOnlyBase;
@@ -855,7 +858,7 @@ export class Bridge {
 
   // An unanswered review handoff can still be running after restart. Hold posts
   // from an unassigned continuation until we can prove the review has settled.
-  private reviewRefusal(threadId: string): Promise<string | undefined> | undefined {
+  reviewRefusal(threadId: string): Promise<string | undefined> | undefined {
     if (this.sendingReview.has(threadId)) return Promise.resolve(REVIEW_STARTING);
     if (!this.reviewMayRun(threadId)) return undefined;
     return this.threads.activeRun(threadId).then((runId) => {
@@ -1194,15 +1197,32 @@ export class Bridge {
     return resolved;
   }
 
+  private observeSlackReply(event: InboundEvent) {
+    if (
+      event.direct &&
+      event.chatThreadKey.startsWith("slack:D") &&
+      !event.reaction &&
+      !event.preparedBy &&
+      !event.automated
+    )
+      this.onSlackEvent?.(event);
+  }
+
   /**
    * Saves the event to the inbox, then works through its chat thread's inbox.
    * The outcome is the event's own, or `pending` when it is still waiting.
    */
   async receive(event: InboundEvent): Promise<InboundOutcome> {
-    const saved = this.store.enqueue({
-      eventId: event.eventId,
-      chatThreadKey: event.chatThreadKey,
-      event: JSON.stringify(event),
+    // Live and recovered messages share a single receipt. Never lose an
+    // agent reference if we restart between recording and draining the DM.
+    const saved = this.store.transaction(() => {
+      const added = this.store.enqueue({
+        eventId: event.eventId,
+        chatThreadKey: event.chatThreadKey,
+        event: JSON.stringify(event),
+      });
+      if (added) this.observeSlackReply(event);
+      return added;
     });
     if (!saved) return { type: "ignored", reason: "duplicate" };
     const outcomes = await this.drain(event.chatThreadKey);
@@ -2828,7 +2848,15 @@ export class Bridge {
       if (!this.watching.has(`delegated:${run.reply.threadId}`))
         this.followDelegatedWork(run.reply);
     this.watchNotifications();
-    await Promise.all(this.store.inboxThreads().map((chatThreadKey) => this.drain(chatThreadKey)));
+    const inbox = this.store.inboxThreads();
+    // resend-slack enqueues while the service is stopped. Reference delivery
+    // is idempotent, including for live events still awaiting their T3 turn.
+    for (const key of inbox) {
+      if (!this.onSlackEvent || !key.startsWith("slack:D")) continue;
+      for (const entry of this.store.inbox(key, -1))
+        this.observeSlackReply(JSON.parse(entry.event) as InboundEvent);
+    }
+    await Promise.all(inbox.map((chatThreadKey) => this.drain(chatThreadKey)));
   }
 
   /**
@@ -3028,6 +3056,9 @@ export class Bridge {
       this.log(`${reaction.eventId}: ignored (a reaction in a conversation with no thread).`);
       return;
     }
+    // Queue the owner-only reference before the fallible membership lookup.
+    // Its delivery independently checks access and retries transient errors.
+    if (reaction.chatThreadKey.startsWith("slack:D")) this.onSlackEvent?.(reaction);
     const platform = this.platform(reaction.chatThreadKey);
     if (!(await this.isAllowed(platform, reaction.author.userId))) {
       this.log(`${reaction.eventId}: ignored (a reaction from someone not allowed).`);
@@ -3918,7 +3949,10 @@ export class Bridge {
         this.log(`Asking the question from ${reply.runId} failed: ${String(error)}`);
       });
     }
-    if (feed.askingPermission) await this.refusePermission(reply);
+    // A recipient-owned DM has a desktop link. Its owner can address the
+    // permission there; Slack can neither grant it nor interrupt that choice.
+    if (feed.askingPermission && !this.store.agentChatKey(key, reply.threadId))
+      await this.refusePermission(reply);
   }
 
   /**

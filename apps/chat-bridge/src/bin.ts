@@ -36,7 +36,8 @@ import {
   type SlackTransport,
 } from "./slack/host.ts";
 import { currentSlackEnvelope, isChatSdkDedupeKey } from "./slack/ingress.ts";
-import { slackPlatform } from "./slack/platform.ts";
+import { AgentChat } from "./agentChat.ts";
+import { openThreadButton, slackPlatform } from "./slack/platform.ts";
 import { startSlackThread } from "./slack/start.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
 import { checkLegacyPeer } from "./legacyPeer.ts";
@@ -56,7 +57,7 @@ import {
 } from "./move.ts";
 import { holdMachineAwake, MachineFileError, readMachineFile } from "./machineFiles.ts";
 import { ScheduleWakes } from "./scheduleWakes.ts";
-import { startToolServer } from "./toolServer.ts";
+import { slackStartRefusal, startToolServer } from "./toolServer.ts";
 import { startWebhookServer, type WebhookRoute } from "./webhookServer.ts";
 
 const log = (line: string) =>
@@ -126,12 +127,44 @@ async function start(): Promise<void> {
   store.setMeta(RUNNING_PID_KEY, String(process.pid));
   const t3 = new T3Client(new URL(config.t3Url), token, config.t3EnvironmentId);
   const localEnvironmentId = await t3.verifyEnvironment();
+  const agents: AgentChat | undefined =
+    config.threadMail && config.startTools && config.agentChats
+      ? new AgentChat({
+          store,
+          home: localEnvironmentId,
+          t3,
+          model: config.modelSelection,
+          directory: () => config.dmMachines,
+          configured: (id) => Object.hasOwn(config.machines, id),
+          reviewRefusal: (thread) => core.reviewRefusal(thread),
+          allowed: async (owner) =>
+            slackStartRefusal(config, owner) === undefined &&
+            !!slackHost &&
+            (await slackHost.isWorkspaceMember(owner)),
+          wake: (id) => {
+            void holdMachineAwake(config.machines[id]!, AbortSignal.timeout(120000)).catch(() =>
+              log("Agent machine wake failed."),
+            );
+          },
+          notify: (owner, text, environment, thread) => {
+            if (!slackHost) throw new Error("Slack unavailable.");
+            return slackHost.startThread(
+              owner,
+              text,
+              undefined,
+              openThreadButton(environment, thread),
+            );
+          },
+          log,
+        })
+      : undefined;
   const mail = config.threadMail
     ? new ThreadMail({
         home: localEnvironmentId,
         machines: () => config.machines,
         t3,
         dir: NodePath.join(dir, "thread-mail"),
+        agents,
         boundThread: (key) => store.bindingByChatKey(key)?.threadId,
       })
     : undefined;
@@ -352,6 +385,7 @@ async function start(): Promise<void> {
   const pools = new MachinePools({ t3: loadReads, log });
   bridge = new Bridge({
     store,
+    onSlackEvent: (event) => agents?.observeSlack(event),
     threads,
     ...(scheduleWakes
       ? {
@@ -432,6 +466,10 @@ async function start(): Promise<void> {
   // Read once and dropped, so agents the bridge starts never inherit it.
   const toolsToken = process.env.T3_CHAT_BRIDGE_TOOLS_TOKEN || undefined;
   delete process.env.T3_CHAT_BRIDGE_TOOLS_TOKEN;
+  const locate = async (threadId: string, environmentId: string) => {
+    if (!Object.hasOwn(config.machines, environmentId)) throw new Error("Unknown chat machine.");
+    return threads.locate(threadId, environmentId, store.bindingByThreadId(threadId) !== undefined);
+  };
   const tools = await startToolServer(
     {
       bindingByChatKey: (chatKey) => store.bindingByChatKey(chatKey),
@@ -471,18 +509,7 @@ async function start(): Promise<void> {
                     : slackHost.isMemberChannel,
                 platform: platforms.find((each) => each.id === "slack"),
                 core,
-                // Only machines the bridge is set up for; the thread must answer there.
-                locate: async (threadId, environmentId) => {
-                  if (config.machines[environmentId] === undefined)
-                    throw new Error(
-                      `${environmentId} isn't one of the bridge's machines, so slack_start can't bind a thread there.`,
-                    );
-                  return threads.locate(
-                    threadId,
-                    environmentId,
-                    store.bindingByThreadId(threadId) !== undefined,
-                  );
-                },
+                locate,
               },
               request,
             ),
@@ -492,29 +519,43 @@ async function start(): Promise<void> {
           : async (request) => {
               if (!linear.started.ready())
                 throw new Error("Linear is still starting; try again shortly.");
-              // Check everything before anything changes in Linear.
-              const found = request.issue ? await linear.parts.findIssue(request.issue) : undefined;
-              const refusal = await core.attachRefusal({
-                threadId: request.threadId,
-                chatThreadKey: found ? `linear:${found.issueId}` : undefined,
-                replace: request.replace,
-              });
-              if (refusal !== undefined) throw new Error(refusal);
-              const issue = found ?? (await linear.parts.createIssue(request.newIssue!));
-              await linear.parts.openSession(issue);
-              await core.attach({
-                chatThreadKey: `linear:${issue.issueId}`,
-                channelId: issue.teamKey,
-                threadId: request.threadId,
-                createdByUserId: "",
-                note: (chatKey) => linear.parts.workNote(issue, chatKey),
-              });
-              return `${issue.identifier} (${issue.url}) now shows thread ${request.threadId}'s work in a Linear agent session, and its final message in each run posts there.`;
+              const settle = request.environmentId
+                ? await locate(request.threadId, request.environmentId)
+                : undefined;
+              try {
+                // Check everything before anything changes in Linear.
+                const found = request.issue
+                  ? await linear.parts.findIssue(request.issue)
+                  : undefined;
+                const refusal = await core.attachRefusal({
+                  threadId: request.threadId,
+                  chatThreadKey: found ? `linear:${found.issueId}` : undefined,
+                  replace: request.replace,
+                });
+                if (refusal !== undefined) throw new Error(refusal);
+                const issue = found ?? (await linear.parts.createIssue(request.newIssue!));
+                await linear.parts.openSession(issue);
+                await core.attach({
+                  chatThreadKey: `linear:${issue.issueId}`,
+                  channelId: issue.teamKey,
+                  threadId: request.threadId,
+                  createdByUserId: "",
+                  note: (chatKey) => linear.parts.workNote(issue, chatKey),
+                });
+                return `${issue.identifier} (${issue.url}) now shows thread ${request.threadId}'s work in a Linear agent session, and its final message in each run posts there.`;
+              } finally {
+                settle?.(store.bindingByThreadId(request.threadId) !== undefined);
+              }
             },
     },
     config.toolsPort,
     { host: config.toolsHost, token: toolsToken, mail: mail?.handle.bind(mail) },
   );
+  if (agents) {
+    const retry = () => void agents.retry().catch(() => log("Agent chat retry failed."));
+    setInterval(retry, 10000).unref();
+    retry();
+  }
   const webhookRoutes: Array<WebhookRoute> = config.linear
     ? [
         {
