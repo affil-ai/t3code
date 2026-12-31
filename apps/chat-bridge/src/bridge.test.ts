@@ -949,6 +949,40 @@ it("keeps other people and messages for other bots as context, once", async () =
   assert.include(sends[1], "Chat key:");
 });
 
+it("preserves a DM reaction reference when the live membership lookup fails", async () => {
+  const references: string[] = [];
+  const { bridge, t3, store } = harness(undefined, {
+    allowEveryone: true,
+    slack: {
+      isEligible: async () => {
+        throw Error("ratelimited");
+      },
+    },
+    onSlackEvent: (event) => references.push(event.eventId),
+  });
+  const chatThreadKey = "slack:D1:100.1";
+  store.insertBinding({
+    chatThreadKey,
+    channelId: "D1",
+    projectId: PROJECT,
+    threadId: THREAD,
+    chatKey: "dm",
+    createdByUserId: "U2",
+  });
+  await bridge.reacted({
+    eventId: "reaction:owner",
+    chatThreadKey,
+    messageId: "100.1",
+    author: { userId: "U2", userName: "owner", fullName: "Owner" },
+    emoji: "eyes",
+    rawEmoji: "eyes",
+    added: true,
+  });
+  assert.deepEqual(references, ["reaction:owner"]);
+  assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_send"));
+  bridge.stop();
+});
+
 it("hands an added reaction to the thread as a message, and keeps a removed one as context", async () => {
   const { t3, bridge, store } = harness(undefined, {
     slack: {

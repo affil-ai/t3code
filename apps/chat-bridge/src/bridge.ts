@@ -801,8 +801,8 @@ export class Bridge {
     readonly readOnlyBase?: (environmentId: string) => Promise<string | undefined>;
     /** Chooses the machine a pooled route's new chat starts on; see `MachinePools.place`. */
     readonly place?: (route: ThreadRoute, eventId: string) => Promise<ThreadRoute>;
-    /** Told when a run the bridge followed ends, by its thread; see `ScheduleWakes.runEnded`. */
     readonly onSlackEvent?: ((event: InboundEvent | InboundReaction) => void) | undefined;
+    /** Told when a run the bridge followed ends, by its thread; see `ScheduleWakes.runEnded`. */
     readonly onFollowedRunEnd?: (threadId: string) => void;
   }) {
     this.store = options.store;
@@ -3056,12 +3056,14 @@ export class Bridge {
       this.log(`${reaction.eventId}: ignored (a reaction in a conversation with no thread).`);
       return;
     }
+    // Queue the owner-only reference before the fallible membership lookup.
+    // Its delivery independently checks access and retries transient errors.
+    if (reaction.chatThreadKey.startsWith("slack:D")) this.onSlackEvent?.(reaction);
     const platform = this.platform(reaction.chatThreadKey);
     if (!(await this.isAllowed(platform, reaction.author.userId))) {
       this.log(`${reaction.eventId}: ignored (a reaction from someone not allowed).`);
       return;
     }
-    if (reaction.chatThreadKey.startsWith("slack:D")) this.onSlackEvent?.(reaction);
     const who = platform.person(
       reaction.author.userId,
       reaction.author.fullName || reaction.author.userName,
