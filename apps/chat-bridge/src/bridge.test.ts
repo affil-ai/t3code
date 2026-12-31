@@ -5176,25 +5176,27 @@ it("refuses changed bindings, muted threads, unauthorized users and busy turns i
   assert.isFalse(t3.calls.some((c) => c.tool === "t3_thread_configure"));
 });
 
-it("queues a Slack message behind a private turn and binds its visible reply to the queued run", async () => {
-  const { bridge, store, t3 } = harness();
+it("steers Slack into a private turn without posting its final message", async () => {
+  const { bridge, store, t3, posted } = harness(undefined, SILENT);
   await bridge.receive(event("100.1"));
-  t3.finish("run-1", "completed", "Done.");
+  t3.finish("run-1", "completed", "NO_REPLY");
   await bridge.idle();
-  t3.options.activeRunId = "private-turn";
-  const result = await bridge.receive(
-    event("100.2", { text: "Where's the review?", kind: "follow_up" }),
-  );
-  assert.deepInclude(result, { delivery: "queued" });
-  const sent = t3.calls.findLast((c) => c.tool === "t3_thread_send")!;
-  assert.equal(sent.args.mode, "queue");
-  const [key, reference] = JSON.parse(store.meta("slack_request:run-2")!);
-  assert.equal(key, "slack:C1:100.1");
-  assert.include(String(sent.args.message), 'fromItemId "latest"');
-  assert.isTrue(String(sent.args.message).endsWith("Slack delivery reference: " + reference));
-  assert.isUndefined(store.meta("chat_run:private-turn"));
-  t3.finish("run-2", "completed", "Reviewed.");
+  await t3.tools.call("t3_thread_send", { threadId: THREAD, mode: "queue" });
+  t3.options.activeRunId = "run-2";
+  for (const id of ["100.2", "100.3"]) {
+    const result = await bridge.receive(event(id, { text: "Show the table", kind: "follow_up" }));
+    assert.deepInclude(result, { delivery: "steered" });
+    const sent = t3.calls.findLast((c) => c.tool === "t3_thread_send")!;
+    assert.equal(sent.args.mode, "auto");
+    const [key, reference] = JSON.parse(store.meta("slack_request:run-2")!);
+    assert.equal(key, "slack:C1:100.1");
+    assert.include(String(sent.args.message), "Slack delivery reference: " + reference);
+    assert.isUndefined(store.meta("chat_run:run-2"));
+    assert.equal(store.meta("run_withheld:run-2"), "1");
+  }
+  t3.finish("run-2", "completed", "PRIVATE RELEASE NOTES");
   await bridge.idle();
+  assert.isEmpty(posted);
 });
 
 it("sends a visible public answer once and never forwards the private wrap-up", async () => {
