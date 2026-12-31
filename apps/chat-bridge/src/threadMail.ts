@@ -16,7 +16,7 @@ const MODES = ["approval-required", "auto-accept-edits", "auto", "full-access"];
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const nonce = () => randomBytes(24).toString("hex");
 
-type Recipient = { environment: string; thread?: string; chat?: string };
+type Recipient = { environment: string; thread?: string; chat?: string; returning?: boolean };
 type Thread = {
   threadId: string;
   archived: boolean;
@@ -140,7 +140,11 @@ export class ThreadMail {
     requireThat(
       meta.expires > Date.now() &&
         to.environment === from.environment &&
-        (to.thread ?? (to.chat && this.opts.boundThread(to.chat))) === from.thread,
+        (to.thread ??
+          (to.chat &&
+            (to.chat.startsWith("agent_")
+              ? this.opts.agents?.recipient(to.chat, to.returning)
+              : this.opts.boundThread(to.chat)))) === from.thread,
       "File expired or addressed to a different thread.",
     );
     const data = await fs.readFile(join(dest, "bytes"));

@@ -127,7 +127,7 @@ async function start(): Promise<void> {
   store.setMeta(RUNNING_PID_KEY, String(process.pid));
   const t3 = new T3Client(new URL(config.t3Url), token, config.t3EnvironmentId);
   const localEnvironmentId = await t3.verifyEnvironment();
-  const agents =
+  const agents: AgentChat | undefined =
     config.threadMail && config.startTools && config.agentChats
       ? new AgentChat({
           store,
@@ -136,6 +136,7 @@ async function start(): Promise<void> {
           model: config.modelSelection,
           directory: () => config.dmMachines,
           configured: (id) => Object.hasOwn(config.machines, id),
+          reviewRefusal: (thread) => core.reviewRefusal(thread),
           allowed: async (owner) =>
             slackStartRefusal(config, owner) === undefined &&
             !!slackHost &&
@@ -164,8 +165,7 @@ async function start(): Promise<void> {
         t3,
         dir: NodePath.join(dir, "thread-mail"),
         agents,
-        boundThread: (key) =>
-          key.startsWith("agent_") ? agents?.recipient(key) : store.bindingByChatKey(key)?.threadId,
+        boundThread: (key) => store.bindingByChatKey(key)?.threadId,
       })
     : undefined;
   if (mail) {
@@ -427,7 +427,10 @@ async function start(): Promise<void> {
           onInteraction: (body) => shortcut?.(body) ?? Promise.resolve(false),
           deliverBots: config.slack.deliverBots,
           // The bridge logs each outcome as it handles the event.
-          onEvent: receive,
+          onEvent: (event) => {
+            agents?.observeSlack(event);
+            return receive(event);
+          },
           log: (level, line) => log(`slack ${level}: ${line}`),
         })
       : undefined;
@@ -455,7 +458,10 @@ async function start(): Promise<void> {
           // A replayed stop carries Slack's time, so a replayed one can't stop a later run.
           onStop: (chatThreadKey, userId) =>
             core.stopRequested(chatThreadKey, userId, currentSlackEnvelope()?.eventTimeMs),
-          onReaction: (reaction) => core.reacted(reaction),
+          onReaction: (reaction) => {
+            agents?.observeSlack(reaction);
+            return core.reacted(reaction);
+          },
           log,
         })
       : undefined;
@@ -465,6 +471,10 @@ async function start(): Promise<void> {
   // Read once and dropped, so agents the bridge starts never inherit it.
   const toolsToken = process.env.T3_CHAT_BRIDGE_TOOLS_TOKEN || undefined;
   delete process.env.T3_CHAT_BRIDGE_TOOLS_TOKEN;
+  const locate = async (threadId: string, environmentId: string) => {
+    if (!Object.hasOwn(config.machines, environmentId)) throw new Error("Unknown chat machine.");
+    return threads.locate(threadId, environmentId, store.bindingByThreadId(threadId) !== undefined);
+  };
   const tools = await startToolServer(
     {
       bindingByChatKey: (chatKey) => store.bindingByChatKey(chatKey),
@@ -504,18 +514,7 @@ async function start(): Promise<void> {
                     : slackHost.isMemberChannel,
                 platform: platforms.find((each) => each.id === "slack"),
                 core,
-                // Only machines the bridge is set up for; the thread must answer there.
-                locate: async (threadId, environmentId) => {
-                  if (config.machines[environmentId] === undefined)
-                    throw new Error(
-                      `${environmentId} isn't one of the bridge's machines, so slack_start can't bind a thread there.`,
-                    );
-                  return threads.locate(
-                    threadId,
-                    environmentId,
-                    store.bindingByThreadId(threadId) !== undefined,
-                  );
-                },
+                locate,
               },
               request,
             ),
@@ -525,24 +524,33 @@ async function start(): Promise<void> {
           : async (request) => {
               if (!linear.started.ready())
                 throw new Error("Linear is still starting; try again shortly.");
-              // Check everything before anything changes in Linear.
-              const found = request.issue ? await linear.parts.findIssue(request.issue) : undefined;
-              const refusal = await core.attachRefusal({
-                threadId: request.threadId,
-                chatThreadKey: found ? `linear:${found.issueId}` : undefined,
-                replace: request.replace,
-              });
-              if (refusal !== undefined) throw new Error(refusal);
-              const issue = found ?? (await linear.parts.createIssue(request.newIssue!));
-              await linear.parts.openSession(issue);
-              await core.attach({
-                chatThreadKey: `linear:${issue.issueId}`,
-                channelId: issue.teamKey,
-                threadId: request.threadId,
-                createdByUserId: "",
-                note: (chatKey) => linear.parts.workNote(issue, chatKey),
-              });
-              return `${issue.identifier} (${issue.url}) now shows thread ${request.threadId}'s work in a Linear agent session, and its final message in each run posts there.`;
+              const settle = request.environmentId
+                ? await locate(request.threadId, request.environmentId)
+                : undefined;
+              try {
+                // Check everything before anything changes in Linear.
+                const found = request.issue
+                  ? await linear.parts.findIssue(request.issue)
+                  : undefined;
+                const refusal = await core.attachRefusal({
+                  threadId: request.threadId,
+                  chatThreadKey: found ? `linear:${found.issueId}` : undefined,
+                  replace: request.replace,
+                });
+                if (refusal !== undefined) throw new Error(refusal);
+                const issue = found ?? (await linear.parts.createIssue(request.newIssue!));
+                await linear.parts.openSession(issue);
+                await core.attach({
+                  chatThreadKey: `linear:${issue.issueId}`,
+                  channelId: issue.teamKey,
+                  threadId: request.threadId,
+                  createdByUserId: "",
+                  note: (chatKey) => linear.parts.workNote(issue, chatKey),
+                });
+                return `${issue.identifier} (${issue.url}) now shows thread ${request.threadId}'s work in a Linear agent session, and its final message in each run posts there.`;
+              } finally {
+                settle?.(store.bindingByThreadId(request.threadId) !== undefined);
+              }
             },
     },
     config.toolsPort,

@@ -60,6 +60,7 @@ function fixture() {
       home: "fly",
       directory: () => directory,
       configured: (id) => ["a", "b"].includes(id),
+      reviewRefusal: (id) => (id === "review" ? Promise.resolve("automated review") : undefined),
       allowed: async () => state.allowed,
       wake: (id) => wake.push(id),
       log: () => {},
@@ -151,6 +152,7 @@ it("reuses the pinned delivery after a lost T3 response and refuses changed retr
 it("never repeats an uncertain DM and rejects unassigned, disallowed or elevated recipients", async () => {
   const { chat, state, dms, sends, launches } = fixture();
   await rejects(chat.accept(origin, { ...request, owner: "UOTHER" }, empty), /No assigned/);
+  await rejects(chat.accept({ ...origin, thread: "review" }, request, empty), /Automated reviews/);
   state.allowed = false;
   await rejects(chat.accept(origin, request, empty), /unavailable/);
   assert.isEmpty(launches);
@@ -167,4 +169,71 @@ it("never repeats an uncertain DM and rejects unassigned, disallowed or elevated
   assert.equal("delivery" in retry && retry.delivery, "held");
   assert.lengthOf(dms, 1);
   assert.isEmpty(sends);
+});
+
+it("returns only owner event references, including removed reactions, even with the recipient paused", async () => {
+  const { chat, open, sends, store } = fixture();
+  const first = await chat.accept(origin, request, empty);
+  const key = first.slack!;
+  const author = { userId: "UTEST", userName: "test", fullName: "Test" };
+  const reply = {
+    eventId: "event",
+    chatThreadKey: key,
+    channelId: "DTEST",
+    messageId: "101.1",
+    kind: "follow_up" as const,
+    addressed: true,
+    direct: true,
+    author,
+    text: "private material",
+    files: [],
+    mentions: [],
+  };
+  const add = {
+    eventId: "reaction-1",
+    chatThreadKey: key,
+    messageId: "100.1",
+    author,
+    emoji: "eyes",
+    rawEmoji: "eyes",
+    added: true,
+  };
+  chat.observeSlack({ ...reply, eventId: "foreign", author: { ...author, userId: "UWRONG" } });
+  chat.observeSlack({ ...reply, eventId: "bot", author: { ...author, isBot: true } });
+  chat.observeSlack({ ...reply, eventId: "another", chatThreadKey: "slack:DTEST:999.1" });
+  chat.observeSlack(reply);
+  chat.observeSlack(add);
+  chat.observeSlack({ ...add, eventId: "reaction-2", added: false });
+  const restarted = open();
+  restarted.observeSlack(reply);
+  restarted.observeSlack(add);
+  await restarted.retry();
+  assert.lengthOf(sends, 4);
+  const kinds = [];
+  for (const { env, args } of sends.slice(1)) {
+    assert.equal(env, origin.environment);
+    assert.equal(args.threadId, origin.thread);
+    const messageId = String(args.clientRequestId).slice("agent-post-".length);
+    const evidence = await restarted.accept(
+      origin,
+      { action: "chat_resolve", chatKey: first.chatKey, messageId },
+      empty,
+    );
+    if (!("slackEvent" in evidence) || !evidence.slackEvent) throw Error("Missing Slack reference");
+    const event = evidence.slackEvent;
+    kinds.push(event.kind);
+    assert.deepEqual(event, {
+      kind: event.kind,
+      threadTs: "100.1",
+      memberId: "UTEST",
+      channelId: "DTEST",
+      messageTs: event.kind === "reply" ? "101.1" : "100.1",
+    });
+    assert.notInclude(JSON.stringify([args, evidence]), reply.text);
+  }
+  assert.sameMembers(kinds, ["reply", "reaction_added", "reaction_removed"]);
+  store.database.prepare("DELETE FROM binding WHERE chat_thread_key=?").run(key);
+  restarted.observeSlack({ ...reply, eventId: "stale" });
+  await restarted.retry();
+  assert.lengthOf(sends, 4);
 });

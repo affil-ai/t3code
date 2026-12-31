@@ -855,7 +855,7 @@ export class Bridge {
 
   // An unanswered review handoff can still be running after restart. Hold posts
   // from an unassigned continuation until we can prove the review has settled.
-  private reviewRefusal(threadId: string): Promise<string | undefined> | undefined {
+  reviewRefusal(threadId: string): Promise<string | undefined> | undefined {
     if (this.sendingReview.has(threadId)) return Promise.resolve(REVIEW_STARTING);
     if (!this.reviewMayRun(threadId)) return undefined;
     return this.threads.activeRun(threadId).then((runId) => {
@@ -3918,7 +3918,10 @@ export class Bridge {
         this.log(`Asking the question from ${reply.runId} failed: ${String(error)}`);
       });
     }
-    if (feed.askingPermission) await this.refusePermission(reply);
+    // A recipient-owned DM has a desktop link. Its owner can address the
+    // permission there; Slack can neither grant it nor interrupt that choice.
+    if (feed.askingPermission && !this.store.agentChatKey(key, reply.threadId))
+      await this.refusePermission(reply);
   }
 
   /**

@@ -169,7 +169,10 @@ it("discovers human tools, preserves SSE results and infers Slack routing only o
     name: "slack_start",
     arguments: { threadId, environmentId: "sprite", ...slack },
   });
-  assert.deepInclude(calls, { name: "linear_start", arguments: { threadId, issue: "ENG-1" } });
+  assert.deepInclude(calls, {
+    name: "linear_start",
+    arguments: { threadId, environmentId: "sprite", issue: "ENG-1" },
+  });
   assert.deepInclude(calls, { name: "slack_resolve_thread", arguments: route });
   assert.deepInclude(calls, { name: "chat_post", arguments: post });
   assert.lengthOf(calls, 6);

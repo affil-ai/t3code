@@ -479,7 +479,13 @@ async function callTool(name, args) {
       const { issue, newIssue, replace } = destination;
       if ((issue === undefined) === (newIssue === undefined))
         throw Error("Pass either issue or newIssue.");
-      return proxy("linear_start", { threadId: currentThread(args), issue, newIssue, replace });
+      return proxy("linear_start", {
+        threadId: currentThread(args),
+        environmentId: localBridge ? undefined : await environmentId(),
+        issue,
+        newIssue,
+        replace,
+      });
     }
     throw Error("Choose an agent, Slack or Linear destination.");
   }

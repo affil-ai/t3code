@@ -1946,6 +1946,18 @@ it("stops a run that asks for a permission, and says why, once", async () => {
   await bridge.idle();
 });
 
+it("leaves a recipient permission visible in T3 without interrupting or posting a second DM", async () => {
+  const { t3, bridge, posted, store } = harness();
+  await bridge.receive(event("100.1"));
+  store.bindAgentChat("slack:C1:100.1", THREAD, "agent_key");
+  t3.activity.push({ itemId: "perm", type: "approval_request", runId: "run-1", status: "waiting" });
+  await t3.tick();
+  assert.isFalse(t3.calls.some((call) => call.tool === "t3_thread_interrupt"));
+  assert.isEmpty(posted);
+  t3.finish("run-1", "completed", "NO_REPLY");
+  await bridge.idle();
+});
+
 it("gives the chat thread the T3 thread's title, once per title", async () => {
   const { t3, bridge, renamed } = harness();
   await bridge.receive(event("100.1"));
@@ -5583,6 +5595,7 @@ it("reports a private review's verdict to the peer and posts none of it, across 
   first.bridge.stop();
   first.t3.options.activeRunId = "run-1";
   const second = harness(first.db, { ...options, t3: first.t3 });
+  assert.match((await second.bridge.reviewRefusal(THREAD)) ?? "", /automated review/);
   await expect(
     second.bridge.postFromAgent({
       chatThreadKey: SLACK_KEY,
@@ -5618,6 +5631,7 @@ it("refuses posts from an unknown run after a restart cut short sending a review
   first.bridge.stop();
   first.t3.options.activeRunId = "run-unknown";
   const second = harness(first.db, { ...options, t3: first.t3 });
+  assert.match((await second.bridge.reviewRefusal(THREAD)) ?? "", /automated review/);
   await expect(
     second.bridge.postFromAgent({
       chatThreadKey: SLACK_KEY,
