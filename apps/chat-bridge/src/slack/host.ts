@@ -6,7 +6,7 @@
  */
 import type * as NodeSqlite from "node:sqlite";
 
-import { createSlackAdapter, type SlackAdapter, SlackFormatConverter } from "@chat-adapter/slack";
+import { createSlackAdapter, type SlackAdapter } from "@chat-adapter/slack";
 import type { Chat, Logger, Message, MessageContext, Thread } from "chat";
 
 import type {
@@ -23,13 +23,15 @@ import type { Deliver, Route } from "../chatHost.ts";
 import {
   slackErrorCode,
   slackTitle,
+  slackOpening,
+  slackText,
   splitMarkdown,
   withoutAttribution,
   withRichContent,
 } from "./text.ts";
 
 export { splitMarkdown };
-import { agentNoticeBlock, slackPosts, type SlackPost } from "./tables.ts";
+import { slackPosts, type SlackPost } from "./tables.ts";
 import type { InboundFile } from "../threads.ts";
 import {
   createSlackIngress,
@@ -182,7 +184,7 @@ export interface SlackChatHost {
     channel: string,
     text: string,
     replyTo?: string,
-    button?: object,
+    options?: { button?: object; allowMentions?: boolean },
   ) => Promise<string>;
   /** Follows a channel thread, so its replies arrive without a mention. */
   readonly follow: (chatThreadKey: string) => Promise<void>;
@@ -794,7 +796,6 @@ export function createSlackHost(options: SlackChatHostOptions): {
   };
   const log = options.log ?? (() => {});
   const connect = (chat: Chat): SlackChatHost => {
-    const mrkdwn = new SlackFormatConverter();
     const api = async (method: string, args: Record<string, unknown>) =>
       (await slack.webClient.apiCall(method, args)) as unknown as Record<string, unknown>;
 
@@ -864,7 +865,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
           const posted = await slack.webClient.chat.postMessage({
             channel,
             ...(threadTs ? { thread_ts: threadTs } : {}),
-            text: mrkdwn.toResponseUrlText({ markdown: post.fallback }),
+            text: slackText(post.fallback),
             blocks: post.blocks as never,
           });
           messageTs ??= posted.ts;
@@ -878,7 +879,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
         if (files.length === 0) return { confirmed: true, messageTs };
         // The SDK uploads files and posts the text as two messages. Slack's
         // `initial_comment` puts the text on the file message itself, in mrkdwn.
-        const comment = last.trim() === "" ? "" : mrkdwn.toResponseUrlText({ markdown: last });
+        const comment = last.trim() === "" ? "" : slackText(last);
         const uploaded = (await slack.webClient.files.uploadV2({
           channel_id: channel,
           ...(threadTs ? { thread_ts: threadTs } : {}),
@@ -1058,19 +1059,15 @@ export function createSlackHost(options: SlackChatHostOptions): {
       tookPart,
       message,
       download,
-      startThread: async (channel, text, replyTo, button) => {
-        // A user id posts in the bot's DM with them, which needs only chat:write.
+      startThread: async (channel, input, replyTo, options) => {
+        const { button, allowMentions = true } = options ?? {};
+        const { text, body } = slackOpening(input, allowMentions);
         const posted = await slack.webClient.chat.postMessage({
           channel,
-          ...(button
-            ? {
-                text,
-                mrkdwn: false,
-                unfurl_links: false,
-                unfurl_media: false,
-                blocks: [agentNoticeBlock(text), button] as never,
-              }
-            : { text: mrkdwn.toResponseUrlText({ markdown: text }) }),
+          text,
+          unfurl_links: false,
+          unfurl_media: false,
+          blocks: [body, ...(button ? [button] : [])] as never,
           ...(replyTo === undefined ? {} : { thread_ts: replyTo }),
         });
         if (!posted.channel || !posted.ts) throw new Error("Slack didn't say where it posted.");

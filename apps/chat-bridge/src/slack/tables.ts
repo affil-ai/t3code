@@ -75,29 +75,6 @@ function plainText(node: Content): string {
   return "children" in node ? (node.children as Array<Content>).map(plainText).join("") : "";
 }
 
-/** Agent DMs may link to web pages, but untrusted prose must never become a Slack mention. */
-export function agentNoticeBlock(text: string) {
-  const elements: Array<Element> = [];
-  let at = 0;
-  function visit(node: Content | Root): void {
-    if (node.type === "link") {
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      if (start === undefined || end === undefined || !/^https?:\/\//i.test(node.url)) return;
-      if (!URL.canParse(node.url)) return;
-      if (start > at) elements.push({ type: "text", text: text.slice(at, start) });
-      elements.push({ type: "link", url: node.url, text: plainText(node) || node.url });
-      at = end;
-    } else if ("children" in node) {
-      for (const child of node.children) visit(child);
-    }
-  }
-  visit(parseMarkdown(text));
-  if (!elements.length) return { type: "section", text: { type: "plain_text", text } };
-  if (at < text.length) elements.push({ type: "text", text: text.slice(at) });
-  return { type: "rich_text", elements: [{ type: "rich_text_section", elements }] };
-}
-
 function inlineElements(
   nodes: ReadonlyArray<Content>,
   style: Style,

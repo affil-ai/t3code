@@ -8,6 +8,10 @@ import type { Answer, Question } from "./questions.ts";
 import type { ThreadMail } from "./threadMail.ts";
 import { T3ToolError, type T3Tools } from "./t3Client.ts";
 
+export async function requestThreadTitle(t3: T3Tools, threadId: string, environmentId?: string) {
+  await t3.call("t3_thread_update", { threadId, action: "regenerate_title" }, { environmentId });
+}
+
 export type Delivery = "started" | "queued" | "steered" | "restarted" | "sent";
 
 /** A pending T3 attachment, as `t3_thread_launch` and `t3_thread_send_attachments` take it. */
@@ -678,7 +682,7 @@ export class T3Threads {
 
   /** Asks T3 to write a short title for the thread from its conversation. */
   async regenerateTitle(threadId: string): Promise<void> {
-    await this.call("t3_thread_update", { threadId, action: "regenerate_title" });
+    await requestThreadTitle(this.t3, threadId, this.environmentOf(threadId));
   }
 
   /**
