@@ -14,6 +14,23 @@ interface Link {
 type UnknownRecord = Readonly<Record<string, unknown>>;
 
 const converter = new SlackFormatConverter();
+/** Shared by Slack thread starts, notification fallbacks and attachment comments. */
+export function slackText(markdown: string, allowMentions = true): string {
+  const text = converter.toResponseUrlText({ markdown });
+  // Escape after conversion because the Markdown parser decodes HTML entities.
+  return allowMentions ? text : text.replace(/<(?=[@#!])/g, "&lt;");
+}
+
+export function slackOpening(markdown: string, allowMentions = true) {
+  const text = slackText(markdown, allowMentions);
+  // One receipt per opener. Slack sections have a lower limit than Markdown blocks.
+  const body =
+    text.length <= 3000
+      ? { type: "section", text: { type: "mrkdwn", text, verbatim: !allowMentions } }
+      : { type: "markdown", text: allowMentions ? markdown : markdown.replace(/<(?=[@#!])/g, "&lt;") };
+  return { text, body };
+}
+
 const toPlainText = (text: string) => converter.extractPlainText(text);
 
 const isRecord = (value: unknown): value is UnknownRecord =>

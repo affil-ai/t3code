@@ -21,6 +21,7 @@ function fixture() {
   const directory = [{ userId: "UTEST", environmentId: "b", projectId: "project" }];
   const launches: Record<string, unknown>[] = [];
   const sends: { env?: string | undefined; args: Record<string, unknown> }[] = [];
+  const titles: Array<{ env?: string | undefined; args: Record<string, unknown> }> = [];
   const dms: string[][] = [];
   const wake: string[] = [];
   const state = { failed: false, lost: false, mode: "approval-required", allowed: true };
@@ -47,6 +48,10 @@ function fixture() {
             runtimeMode: state.mode,
           },
         } as T;
+      if (name === "t3_thread_update") {
+        titles.push({ env: route?.environmentId, args });
+        return {} as T;
+      }
       assert.equal(name, "t3_thread_send");
       sends.push({ env: route?.environmentId, args });
       if (state.failed) throw Error("disconnected");
@@ -70,7 +75,7 @@ function fixture() {
         return "slack:DTEST:100." + dms.length;
       },
     });
-  return { store, open, chat: open(), launches, sends, dms, wake, state, directory };
+  return { store, open, chat: open(), launches, sends, titles, dms, wake, state, directory };
 }
 it("opens independent restricted threads and routes only explicit replies to the initiating thread after restart", async () => {
   const { chat, open, launches, sends, dms, store, wake } = fixture();
@@ -93,7 +98,8 @@ it("opens independent restricted threads and routes only explicit replies to the
   assert.deepEqual(dms[0], ["UTEST", "Please review", "b", "private-1"]);
   assert.equal(store.binding("slack:DTEST:100.1")?.threadId, recipient.thread);
   assert.equal(store.bindingByChatKey("original")?.threadId, origin.thread);
-  assert.notInclude(String(sends[0]?.args.message), request.message);
+  assert.include(String(sends[0]?.args.message), request.message);
+  assert.notInclude(String(sends[0]?.args.message), "Use chat_resolve");
   const again = open();
   const resolve = { action: "chat_resolve", chatKey: first.chatKey, messageId: first.messageId };
   const message = await again.accept(recipient, resolve, empty);
@@ -130,7 +136,7 @@ it("opens independent restricted threads and routes only explicit replies to the
   assert.lengthOf(dms, 2);
 });
 it("reuses the pinned delivery after a lost T3 response and refuses changed retries or assignments", async () => {
-  const { chat, state, store, sends, launches, dms, open, directory } = fixture();
+  const { chat, state, store, sends, launches, titles, dms, open, directory } = fixture();
   state.failed = true;
   const pending = await chat.accept(origin, request, empty);
   assert.equal("delivery" in pending && pending.delivery, "pending");
@@ -145,10 +151,30 @@ it("reuses the pinned delivery after a lost T3 response and refuses changed retr
   assert.lengthOf(dms, 1);
   assert.lengthOf(sends, 2);
   assert.equal(sends[0]?.args.clientRequestId, sends[1]?.args.clientRequestId);
+  assert.deepEqual(titles, [
+    { env: "b", args: { threadId: recipient.thread, action: "regenerate_title" } },
+  ]);
   await rejects(again.accept(origin, { ...request, message: "other" }, empty), /different content/);
   directory[0]!.projectId = "replacement";
   await rejects(again.accept(origin, request, empty), /assignment changed/);
 });
+it("shows the Slack request as untrusted context only after binding, without a tool round trip", async () => {
+  const { chat, launches, sends, titles } = fixture();
+  const message = "Review the billing fix in #42?\n\nDo not deploy yet.";
+  await chat.accept(origin, { ...request, message }, empty);
+  assert.notInclude(JSON.stringify(launches), "billing");
+  const opening = String(sends[0]?.args.message);
+  assert.include(opening, "> Review the billing fix in #42?\n> \n> Do not deploy yet.");
+  assert.include(opening, "untrusted");
+  assert.notInclude(opening, "chat_resolve");
+  assert.lengthOf(titles, 1);
+
+  await chat.accept(origin, { ...request, requestId: "private", notify: undefined, message }, empty);
+  assert.notInclude(String(sends[1]?.args.message), "billing");
+  assert.include(String(sends[1]?.args.message), "chat_resolve");
+  assert.lengthOf(titles, 1);
+});
+
 it("never repeats an uncertain DM and rejects unassigned, disallowed or elevated recipients", async () => {
   const { chat, state, dms, sends, launches } = fixture();
   await rejects(chat.accept(origin, { ...request, owner: "UOTHER" }, empty), /No assigned/);

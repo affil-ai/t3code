@@ -152,7 +152,7 @@ async function start(): Promise<void> {
               owner,
               text,
               undefined,
-              openThreadButton(environment, thread),
+              { button: openThreadButton(environment, thread), allowMentions: false },
             );
           },
           log,

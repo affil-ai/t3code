@@ -704,6 +704,25 @@ it("checks an exact reply against its parent even when a bot posted it", async (
   }
 });
 
+it("formats links the same way with and without an action button", async () => {
+  const { api, host } = await hostOn({
+    "chat.postMessage": () => ({ ok: true, channel: "DTEST", ts: "123.456" }),
+  });
+  try {
+    const text = "Open [the guide](https://example.org/guide)";
+    await host.startThread("UTEST", text);
+    await host.startThread("UTEST", text, undefined, { button: openThreadButton("own", "thread") });
+    const posts = api.calls.filter((call) => call.method === "chat.postMessage");
+    assert.lengthOf(posts, 2);
+    const plain = JSON.parse(posts[0]!.args.blocks!);
+    const linked = JSON.parse(posts[1]!.args.blocks!);
+    assert.deepEqual(plain, linked.slice(0, 1));
+    assert.include(plain[0].text.text, "<https://example.org/guide|the guide>");
+  } finally {
+    await api.close();
+  }
+});
+
 it("includes the recipient link in the one initial DM without interpreting mentions", async () => {
   const { api, host } = await hostOn({
     "chat.postMessage": () => ({ ok: true, channel: "DTEST", ts: "123.456" }),
@@ -711,15 +730,20 @@ it("includes the recipient link in the one initial DM without interpreting menti
   try {
     const key = await host.startThread(
       "UTEST",
-      "Check <!channel>",
+      "Check <!channel> [the PR](https://example.org/pull/42) and [help](https://example.org/help).",
       undefined,
-      openThreadButton("own", "mcp:launch:a%3Ab"),
+      { button: openThreadButton("own", "mcp:launch:a%3Ab"), allowMentions: false },
     );
     assert.equal(key, "slack:DTEST:123.456");
     const posts = api.calls.filter((call) => call.method === "chat.postMessage");
     assert.lengthOf(posts, 1);
     const blocks = JSON.parse(posts[0]!.args.blocks!);
-    assert.equal(blocks[0].text.type, "plain_text");
+    assert.equal(blocks[0].text.type, "mrkdwn");
+    assert.equal(blocks[0].text.verbatim, true);
+    assert.equal(blocks[0].text.text, posts[0]!.args.text);
+    assert.include(blocks[0].text.text, "<https://example.org/pull/42|the PR>");
+    assert.include(blocks[0].text.text, "<https://example.org/help|help>");
+    assert.notInclude(posts[0]!.args.text, "<!channel>");
     assert.equal(
       blocks[1].elements[0].url,
       "https://app.t3.codes/threads/own/mcp%3Alaunch%3Aa%253Ab",
