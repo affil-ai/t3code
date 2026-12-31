@@ -711,7 +711,7 @@ it("includes the recipient link in the one initial DM without interpreting menti
   try {
     const key = await host.startThread(
       "UTEST",
-      "Check <!channel>",
+      "Check <!channel> [the PR](https://example.org/pull/42) and [help](https://example.org/help).",
       undefined,
       openThreadButton("own", "mcp:launch:a%3Ab"),
     );
@@ -719,7 +719,14 @@ it("includes the recipient link in the one initial DM without interpreting menti
     const posts = api.calls.filter((call) => call.method === "chat.postMessage");
     assert.lengthOf(posts, 1);
     const blocks = JSON.parse(posts[0]!.args.blocks!);
-    assert.equal(blocks[0].text.type, "plain_text");
+    assert.equal(blocks[0].type, "rich_text");
+    assert.deepEqual(blocks[0].elements[0].elements, [
+      { type: "text", text: "Check <!channel> " },
+      { type: "link", url: "https://example.org/pull/42", text: "the PR" },
+      { type: "text", text: " and " },
+      { type: "link", url: "https://example.org/help", text: "help" },
+      { type: "text", text: "." },
+    ]);
     assert.equal(
       blocks[1].elements[0].url,
       "https://app.t3.codes/threads/own/mcp%3Alaunch%3Aa%253Ab",

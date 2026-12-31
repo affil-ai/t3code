@@ -29,7 +29,7 @@ import {
 } from "./text.ts";
 
 export { splitMarkdown };
-import { slackPosts, type SlackPost } from "./tables.ts";
+import { agentNoticeBlock, slackPosts, type SlackPost } from "./tables.ts";
 import type { InboundFile } from "../threads.ts";
 import {
   createSlackIngress,
@@ -1068,7 +1068,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
                 mrkdwn: false,
                 unfurl_links: false,
                 unfurl_media: false,
-                blocks: [{ type: "section", text: { type: "plain_text", text } }, button] as never,
+                blocks: [agentNoticeBlock(text), button] as never,
               }
             : { text: mrkdwn.toResponseUrlText({ markdown: text }) }),
           ...(replyTo === undefined ? {} : { thread_ts: replyTo }),
