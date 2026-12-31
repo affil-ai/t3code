@@ -178,7 +178,12 @@ export interface SlackChatHost {
    * with a person when `channel` is their user id, and returns the chat thread
    * key of the Slack thread it starts.
    */
-  readonly startThread: (channel: string, text: string, replyTo?: string) => Promise<string>;
+  readonly startThread: (
+    channel: string,
+    text: string,
+    replyTo?: string,
+    button?: object,
+  ) => Promise<string>;
   /** Follows a channel thread, so its replies arrive without a mention. */
   readonly follow: (chatThreadKey: string) => Promise<void>;
   /**
@@ -1053,11 +1058,19 @@ export function createSlackHost(options: SlackChatHostOptions): {
       tookPart,
       message,
       download,
-      startThread: async (channel, text, replyTo) => {
+      startThread: async (channel, text, replyTo, button) => {
         // A user id posts in the bot's DM with them, which needs only chat:write.
         const posted = await slack.webClient.chat.postMessage({
           channel,
-          text: mrkdwn.toResponseUrlText({ markdown: text }),
+          ...(button
+            ? {
+                text,
+                mrkdwn: false,
+                unfurl_links: false,
+                unfurl_media: false,
+                blocks: [{ type: "section", text: { type: "plain_text", text } }, button] as never,
+              }
+            : { text: mrkdwn.toResponseUrlText({ markdown: text }) }),
           ...(replyTo === undefined ? {} : { thread_ts: replyTo }),
         });
         if (!posted.channel || !posted.ts) throw new Error("Slack didn't say where it posted.");

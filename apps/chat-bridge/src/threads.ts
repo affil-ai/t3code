@@ -160,7 +160,9 @@ export interface ThreadEnvironments {
 
 export class T3Threads {
   private readonly t3: T3Tools;
-  private readonly mail: Pick<ThreadMail, "stage"> | undefined;
+  private readonly mail:
+    | (Pick<ThreadMail, "stage"> & Partial<Pick<ThreadMail, "pickupTool">>)
+    | undefined;
   private readonly launchOptions: LaunchOptions;
   private readonly log: (line: string) => void;
   private readonly environments: ThreadEnvironments | undefined;
@@ -172,7 +174,7 @@ export class T3Threads {
     launchOptions: LaunchOptions = {},
     log: (line: string) => void = () => {},
     environments?: ThreadEnvironments,
-    mail?: Pick<ThreadMail, "stage">,
+    mail?: Pick<ThreadMail, "stage"> & Partial<Pick<ThreadMail, "pickupTool">>,
   ) {
     this.mail = mail;
     this.t3 = t3;
@@ -317,11 +319,11 @@ export class T3Threads {
             await file.fetch(),
           );
           pickups.push(
-            "Use thread_receive with file " +
+            "Use " +
+              (this.mail.pickupTool ?? "thread_receive") +
+              " with file " +
               ref +
-              " (or thread-mail receive " +
-              ref +
-              ") within 24 hours for " +
+              " within 24 hours for " +
               JSON.stringify(name) +
               ".",
           );

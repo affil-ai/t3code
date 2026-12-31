@@ -2,7 +2,7 @@ import type { Chat } from "chat";
 import { assert, it } from "vite-plus/test";
 
 import { fakeSlackApi } from "./fakeSlackApi.ts";
-import { NO_REACT_TO_STARTER, slackPlatform } from "./platform.ts";
+import { NO_REACT_TO_STARTER, openThreadButton, slackPlatform } from "./platform.ts";
 
 import {
   chatThreadKeyOf,
@@ -699,6 +699,31 @@ it("checks an exact reply against its parent even when a bot posted it", async (
     assert.isUndefined(await host.messageRoot("C123", "1700000000.000333", root));
     const call = api.calls.find((x) => x.method === "conversations.replies")!;
     assert.deepInclude(call.args, { channel: "C123", ts: root, oldest: reply, latest: reply });
+  } finally {
+    await api.close();
+  }
+});
+
+it("includes the recipient link in the one initial DM without interpreting mentions", async () => {
+  const { api, host } = await hostOn({
+    "chat.postMessage": () => ({ ok: true, channel: "DTEST", ts: "123.456" }),
+  });
+  try {
+    const key = await host.startThread(
+      "UTEST",
+      "Check <!channel>",
+      undefined,
+      openThreadButton("own", "mcp:launch:a%3Ab"),
+    );
+    assert.equal(key, "slack:DTEST:123.456");
+    const posts = api.calls.filter((call) => call.method === "chat.postMessage");
+    assert.lengthOf(posts, 1);
+    const blocks = JSON.parse(posts[0]!.args.blocks!);
+    assert.equal(blocks[0].text.type, "plain_text");
+    assert.equal(
+      blocks[1].elements[0].url,
+      "https://app.t3.codes/threads/own/mcp%3Alaunch%3Aa%253Ab",
+    );
   } finally {
     await api.close();
   }

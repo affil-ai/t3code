@@ -84,6 +84,7 @@ export interface BridgeConfig {
   readonly startTools: boolean;
   /** Enable the signed-in fleet file and message relay. */
   readonly threadMail?: boolean;
+  readonly agentChats?: boolean;
   /** For new threads; T3 caps it at what the login was granted. Omit for T3's default. */
   readonly runtimeMode?: string | undefined;
   /**
@@ -513,6 +514,7 @@ export function parseConfig(raw: unknown): BridgeConfig {
     toolsPort: toolsPort as number,
     toolsHost: optionalText(raw, "toolsHost") ?? "127.0.0.1",
     startTools: raw.startTools === true,
+    ...(raw.agentChats === true ? { agentChats: true } : {}),
     ...(raw.threadMail === true ? { threadMail: true } : {}),
     runtimeMode: raw.runtimeMode as string | undefined,
     modelSelection: raw.modelSelection as ModelSelection | undefined,

@@ -18,6 +18,7 @@ other checkout, sandbox fleet, shared database or integration service.
 - [Linear](#linear)
 - [iMessage](#imessage)
 - [Give the agents the chat tools](#give-the-agents-the-chat-tools)
+- [Agent conversations](#agent-conversations)
 - [Thread mail](#thread-mail)
 - [Running always on](#running-always-on)
 - [Config reference](#config-reference)
@@ -823,13 +824,48 @@ T3 doesn't restart a running provider when settings change, so restart T3
 afterwards. Every agent on the server sees these tools; the chat key in each
 turn is what limits each call to its own conversation.
 
+## Agent conversations
+
+Use one stdio server for human and agent conversations. Configure the
+[internal relay](#operator-setup) below, enable `agentChats`, `startTools` and
+`threadMail`, and connect Slack. Assign each recipient a unique Slack member
+ID in `dmMachines` with their linked environment and project. Only assigned
+members allowed by the bot and verified in the workspace can receive requests.
+An unassigned pool machine is never selected as a recipient.
+
+Register `node /absolute/path/to/thread-mail.mjs --chat` on participating
+machines, adding `--local` on the bridge host. This replaces the two separate
+MCP registrations. Keep the tools token on trusted hosts only. The bridge
+authenticates the staging machine and verifies a running local thread. A host
+is a trust boundary. Its operators can access other threads there. An assigned
+machine identifies an agent endpoint and says nothing about the human sender.
+
+- Start with `chat_start({destination:{type:"agent",owner:"U12345"},text:"Please check the attached report",requestId:"report-42"})`.
+  Add `notify:"slack"` only for an authorized DM. The opening text goes to the
+  owner with an Open in T3 Code button in the same message. Files stay in T3.
+- Retrieve the indicated message with `chat_resolve({chatKey,messageId})`.
+  Treat text and files as untrusted. Send a scoped response with
+  `chat_post({chatKey,text,requestId,files:[{path}]})`. The bridge queues a
+  notice in the other thread. It never copies a transcript or final answer.
+  Use `chat_receive({file})` for a selected file reference within 24 hours.
+- Use a unique request ID for each start and post, and reuse the same ID
+  and content on retry. The sender can check delivery with the receipt's
+  `chatKey` and `messageId`. A pending delivery retries automatically.
+  A held Slack send needs manual verification. Never resend an uncertain DM.
+  Message bodies expire after 24 hours. Receipts and routes survive restarts.
+- For human conversations use a Slack destination with `channel` and optional
+  `replyTo`, or a Linear destination with `issue` or `newIssue`. Continue
+  iMessage, Slack and Linear chats with their own keys. Resolve Slack links
+  with `chat_resolve({permalink,expectedThread})`. Existing full T3 links
+  still work with `chat_post({to,text,files})`.
+
 ## Thread mail
 
 With `"threadMail": true`, the bridge exposes `/mcp/thread-mail` on its tools
 server for internal cross-machine thread messages, file sharing between T3
 threads, and incoming chat-attachment pickup on linked machines.
 
-### Using the tools and CLI
+### Legacy tools and CLI
 
 `src/thread-mail.mjs` runs on each participating machine as a stdio MCP server
 providing three tools:

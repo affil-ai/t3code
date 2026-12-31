@@ -36,7 +36,8 @@ import {
   type SlackTransport,
 } from "./slack/host.ts";
 import { currentSlackEnvelope, isChatSdkDedupeKey } from "./slack/ingress.ts";
-import { slackPlatform } from "./slack/platform.ts";
+import { AgentChat } from "./agentChat.ts";
+import { openThreadButton, slackPlatform } from "./slack/platform.ts";
 import { startSlackThread } from "./slack/start.ts";
 import { resendSlackMessage, RUNNING_PID_KEY, runningBridge } from "./slack/resend.ts";
 import { checkLegacyPeer } from "./legacyPeer.ts";
@@ -56,7 +57,7 @@ import {
 } from "./move.ts";
 import { holdMachineAwake, MachineFileError, readMachineFile } from "./machineFiles.ts";
 import { ScheduleWakes } from "./scheduleWakes.ts";
-import { startToolServer } from "./toolServer.ts";
+import { slackStartRefusal, startToolServer } from "./toolServer.ts";
 import { startWebhookServer, type WebhookRoute } from "./webhookServer.ts";
 
 const log = (line: string) =>
@@ -126,13 +127,45 @@ async function start(): Promise<void> {
   store.setMeta(RUNNING_PID_KEY, String(process.pid));
   const t3 = new T3Client(new URL(config.t3Url), token, config.t3EnvironmentId);
   const localEnvironmentId = await t3.verifyEnvironment();
+  const agents =
+    config.threadMail && config.startTools && config.agentChats
+      ? new AgentChat({
+          store,
+          home: localEnvironmentId,
+          t3,
+          model: config.modelSelection,
+          directory: () => config.dmMachines,
+          configured: (id) => Object.hasOwn(config.machines, id),
+          allowed: async (owner) =>
+            slackStartRefusal(config, owner) === undefined &&
+            !!slackHost &&
+            (await slackHost.isWorkspaceMember(owner)),
+          wake: (id) => {
+            void holdMachineAwake(config.machines[id]!, AbortSignal.timeout(120000)).catch(() =>
+              log("Agent machine wake failed."),
+            );
+          },
+          notify: (owner, text, environment, thread) => {
+            if (!slackHost) throw new Error("Slack unavailable.");
+            return slackHost.startThread(
+              owner,
+              text,
+              undefined,
+              openThreadButton(environment, thread),
+            );
+          },
+          log,
+        })
+      : undefined;
   const mail = config.threadMail
     ? new ThreadMail({
         home: localEnvironmentId,
         machines: () => config.machines,
         t3,
         dir: NodePath.join(dir, "thread-mail"),
-        boundThread: (key) => store.bindingByChatKey(key)?.threadId,
+        agents,
+        boundThread: (key) =>
+          key.startsWith("agent_") ? agents?.recipient(key) : store.bindingByChatKey(key)?.threadId,
       })
     : undefined;
   if (mail) {
@@ -515,6 +548,11 @@ async function start(): Promise<void> {
     config.toolsPort,
     { host: config.toolsHost, token: toolsToken, mail: mail?.handle.bind(mail) },
   );
+  if (agents) {
+    const retry = () => void agents.retry().catch(() => log("Agent chat retry failed."));
+    setInterval(retry, 10000).unref();
+    retry();
+  }
   const webhookRoutes: Array<WebhookRoute> = config.linear
     ? [
         {

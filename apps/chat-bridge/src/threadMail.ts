@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { readMachineFile, type MachineFiles } from "./machineFiles.ts";
+import { type Address, type AgentChat, Refusal, requireThat } from "./agentChat.ts";
 import type { T3Tools } from "./t3Client.ts";
 
 const FILE_LIMIT = 50 * 1024 * 1024;
@@ -14,7 +15,7 @@ const THREAD = /^[\w.:%-]{1,300}$/;
 const MODES = ["approval-required", "auto-accept-edits", "auto", "full-access"];
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const nonce = () => randomBytes(24).toString("hex");
-type Address = { environment: string; thread: string };
+
 type Recipient = { environment: string; thread?: string; chat?: string };
 type Thread = {
   threadId: string;
@@ -30,10 +31,7 @@ interface Options {
   dir: string;
   boundThread: (chat: string) => string | undefined;
   outbox?: string;
-}
-class Refusal extends Error {}
-function requireThat(test: unknown, message: string): asserts test {
-  if (!test) throw new Refusal(message);
+  agents?: AgentChat | undefined;
 }
 function safeName(name: string) {
   return (
@@ -102,6 +100,10 @@ export class ThreadMail {
     return environment === this.opts.home ? {} : { environmentId: environment };
   }
 
+  get pickupTool() {
+    return this.opts.agents ? "chat_receive" : "thread_receive";
+  }
+
   async sweep() {
     await fs.mkdir(this.opts.dir, { recursive: true, mode: 0o700 });
     for (const id of await fs.readdir(this.opts.dir)) {
@@ -146,6 +148,32 @@ export class ThreadMail {
     return { data, name: meta.name, digest: meta.sha256 };
   }
 
+  private async files(
+    environment: string,
+    id: string,
+    files: Array<{ name: string; size: number; sha256: string }>,
+    to: Recipient,
+    tool: string,
+  ) {
+    const lines: string[] = [];
+    let total = 0;
+    for (const [index, file] of files.entries()) {
+      requireThat(
+        typeof file.name === "string" &&
+          Number.isSafeInteger(file.size) &&
+          file.size > 0 &&
+          file.size <= FILE_LIMIT &&
+          (total += file.size) <= 100 * 1024 * 1024,
+        "Invalid file or over 100 MiB total.",
+      );
+      const data = await this.read(environment, id, String(index), file.size);
+      requireThat(data.length === file.size && sha(data) === file.sha256, "Source file changed.");
+      const ref = await this.stage(to, file.name, data);
+      lines.push(`${safeName(file.name)} · ${tool} ${ref}`);
+    }
+    return lines;
+  }
+
   async deliver(environment: string, id: string, proof: string) {
     const bytes = await this.read(environment, id, "request", 100_000);
     const req = JSON.parse(bytes.toString("utf8"));
@@ -161,6 +189,17 @@ export class ThreadMail {
     const from: Address = { environment, thread: req.thread };
     const source = await this.thread(from);
     requireThat(source.activeRunId, "The sending thread must be running.");
+    if (["chat_start", "chat_post", "chat_resolve"].includes(req.action)) {
+      requireThat(
+        this.opts.agents &&
+          source.interactionMode === "default" &&
+          MODES.includes(source.runtimeMode),
+        "Agent conversations unavailable.",
+      );
+      return this.opts.agents.accept(from, req, (to) =>
+        this.files(environment, id, req.files, to, "chat_receive"),
+      );
+    }
     if (req.action === "receive") return this.receive(from, req.file);
     requireThat(req.action === "send" && typeof req.to === "string", "Expected send or receive.");
     const match = /^t3-thread:\/\/v2\/([\w-]{1,100})\/([\w.:%-]{1,300})$/.exec(req.to);
@@ -191,21 +230,7 @@ export class ThreadMail {
     try {
       const lines = [`[Sender](t3-thread://v2/${environment}/${from.thread})`];
       if (req.message.trim()) lines.push(req.message);
-      let total = 0;
-      for (const [index, file] of req.files.entries()) {
-        requireThat(
-          typeof file.name === "string" &&
-            Number.isSafeInteger(file.size) &&
-            file.size > 0 &&
-            file.size <= FILE_LIMIT &&
-            (total += file.size) <= 100 * 1024 * 1024,
-          "Invalid file or over 100 MiB total.",
-        );
-        const data = await this.read(environment, id, String(index), file.size);
-        requireThat(data.length === file.size && sha(data) === file.sha256, "Source file changed.");
-        const ref = await this.stage(to, file.name, data);
-        lines.push(`${safeName(file.name)} · thread_receive ${ref}`);
-      }
+      lines.push(...(await this.files(environment, id, req.files, to, this.pickupTool)));
       const sent = await this.opts.t3.call<{ delivery: string; messageId: string }>(
         "t3_thread_send",
         {
@@ -236,7 +261,7 @@ export class ThreadMail {
       }
       const { environment, id, proof } = JSON.parse(payload);
       const result = await this.deliver(environment, id, proof);
-      if ("data" in result) {
+      if ("data" in result && "name" in result && "digest" in result) {
         response
           .writeHead(200, {
             "content-type": "application/octet-stream",
