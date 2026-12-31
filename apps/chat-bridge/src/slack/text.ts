@@ -14,6 +14,18 @@ interface Link {
 type UnknownRecord = Readonly<Record<string, unknown>>;
 
 const converter = new SlackFormatConverter();
+/** Convert already labeled Slack web links before the Markdown parser can autolink the label. */
+export function slackMarkdown(text: string): string {
+  return text.replace(
+    /(`+)[\s\S]*?\1|<(https?:\/\/[^\s<>|]+)\|([^<>|\r\n]+)>/gi,
+    (original, _code, url?: string, label?: string) => {
+      if (!url || !label || !URL.canParse(url)) return original;
+      const escaped = label.replace(/[\\[\]`*_]/g, "\\$&");
+      return `[${escaped}](<${url}>)`;
+    },
+  );
+}
+
 /** Shared by Slack thread starts, notification fallbacks and attachment comments. */
 export function slackText(markdown: string, allowMentions = true): string {
   const text = converter.toResponseUrlText({ markdown });
@@ -21,7 +33,8 @@ export function slackText(markdown: string, allowMentions = true): string {
   return allowMentions ? text : text.replace(/<(?=[@#!])/g, "&lt;");
 }
 
-export function slackOpening(markdown: string, allowMentions = true) {
+export function slackOpening(input: string, allowMentions = true) {
+  const markdown = slackMarkdown(input);
   const text = slackText(markdown, allowMentions);
   // One receipt per opener. Slack sections have a lower limit than Markdown blocks.
   const body =
