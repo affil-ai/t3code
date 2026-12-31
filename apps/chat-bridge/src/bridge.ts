@@ -1880,6 +1880,14 @@ export class Bridge {
     if (answered && this.store.meta(key) === wanted) this.store.deleteMeta(key);
   }
 
+  /** Scope an explicit displayed reply to the latest Slack message, independent of final-post authority. */
+  private markSlackRequest(runId: string, event: InboundEvent, chatKey: string): void {
+    this.store.setMeta(
+      "slack_request:" + runId,
+      JSON.stringify([event.chatThreadKey, slackRequestTag(chatKey, event.eventId)]),
+    );
+  }
+
   /** A chat message started, joined or answered this run, so the idle fallback may post its final message. */
   private markChatRun(runId: string, event?: InboundEvent, chatKey?: string): void {
     if (
@@ -1888,10 +1896,7 @@ export class Bridge {
       event.chatThreadKey.startsWith("slack:") &&
       event.author.isBot !== true
     ) {
-      this.store.setMeta(
-        "slack_request:" + runId,
-        JSON.stringify([event.chatThreadKey, slackRequestTag(chatKey, event.eventId)]),
-      );
+      this.markSlackRequest(runId, event, chatKey);
     }
     this.store.setMeta(`chat_run:${runId}`, "1");
   }
@@ -2332,7 +2337,7 @@ export class Bridge {
       // A run answers the conversations it was started for. Another one's message waits as a
       // run of its own, so neither gets the other's answer.
       const shared = this.store.audiences(binding.threadId).length > 1;
-      // Nor does it join a run the chat didn't start: that one's final message is private.
+      // Delivery and permission to publish the run's final message are separate.
       const joins = (runId: string) =>
         (platform.id === "slack"
           ? this.isSlackRun(runId, event.chatThreadKey)
@@ -2340,7 +2345,10 @@ export class Bridge {
         !this.isWithheld(runId) &&
         (!shared || this.isFor(runId, event.chatThreadKey));
       const active = await this.threads.activeRun(binding.threadId);
-      const queue = reviewWork || (active !== undefined && !joins(active));
+      // A human Slack follow-up can steer a desktop turn. Keep reviews and
+      // independent audiences isolated, even when a message has attachments.
+      const steerSlack = platform.id === "slack" && !fromBot && !automated && !shared;
+      const queue = reviewWork || (active !== undefined && !steerSlack && !joins(active));
       // Stock T3 attachment sends always steer. Hold the event in our durable inbox instead.
       if (queue && event.files.length && this.threads.environmentOf(binding.threadId) === undefined)
         throw new RetryAfter(
@@ -2472,7 +2480,8 @@ export class Bridge {
         this.store.deleteMeta("answer_wanted:" + binding.chatThreadKey);
         // Now it answers two audiences, or a chat and a private turn, so its text goes to neither.
         if (shared || !this.isChatRun(sent.runId)) this.store.setMeta(withheldKey(sent.runId), "1");
-        this.log("Delivery raced another conversation's turn. Automatic reply suppressed.");
+        if (steerSlack) this.markSlackRequest(sent.runId, event, binding.chatKey);
+        this.log("Message joined another turn. Automatic reply suppressed.");
       } else if (review === undefined) {
         this.markChatRun(sent.runId, event, binding.chatKey);
       }
