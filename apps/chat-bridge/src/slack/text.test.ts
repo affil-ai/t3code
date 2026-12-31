@@ -1,6 +1,16 @@
 import { assert, it } from "vite-plus/test";
 
-import { slackTitle, withoutAttribution, withRichContent } from "./text.ts";
+import { slackOpening, slackTitle, withoutAttribution, withRichContent } from "./text.ts";
+
+it("renders mixed Slack and Markdown links once and keeps mentions separate", () => {
+  const { text } = slackOpening(
+    "<@UTEST> See <https://example.org/pay|Payouts>, <https://example.org/a_(b)|Payment history> and [help](https://example.org/help).",
+  );
+  assert.equal(
+    text,
+    "<@UTEST> See <https://example.org/pay|Payouts>, <https://example.org/a_(b)|Payment history> and <https://example.org/help|help>.",
+  );
+});
 
 it("leaves a plain message alone", () => {
   assert.strictEqual(withRichContent("fix the build", { text: "fix the build" }), "fix the build");

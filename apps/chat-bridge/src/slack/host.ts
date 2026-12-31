@@ -24,6 +24,7 @@ import {
   slackErrorCode,
   slackTitle,
   slackOpening,
+  slackMarkdown,
   slackText,
   splitMarkdown,
   withoutAttribution,
@@ -870,7 +871,7 @@ export function createSlackHost(options: SlackChatHostOptions): {
           });
           messageTs ??= posted.ts;
         };
-        const posts = slackPosts(message.text);
+        const posts = slackPosts(slackMarkdown(message.text));
         // With files, a last post in markdown goes on the upload as its comment; blocks can't.
         const final = posts.at(-1);
         const last = files.length > 0 && final && "markdown" in final ? final.markdown : "";

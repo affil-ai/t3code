@@ -26,6 +26,7 @@ const to = {
   description:
     "Exact t3-thread://v2/<environmentId>/<threadId> link of the recipient. Preserve percent escapes.",
 };
+const slackFormat = "Use Markdown for Slack links: [label](https://example.org). Use <@USER_ID> for intentional mentions.";
 const message = { type: "string", maxLength: 12000 };
 const files = {
   type: "array",
@@ -314,12 +315,14 @@ async function chatTools() {
     {
       name: "chat_start",
       description:
-        "Start an agent conversation with text or local files. Slack requires opening text (up to 4000 characters). Linear takes issue or newIssue. Send human attachments with chat_post. iMessage supports replies only.",
+        "Start an agent conversation with text or local files. Slack requires opening text (up to 4000 characters). " +
+        slackFormat +
+        " Linear takes issue or newIssue. Send human attachments with chat_post. iMessage supports replies only.",
       inputSchema: object(
         {
           ...common,
           destination: { type: "object", oneOf: destinations },
-          text: message,
+          text: { ...message, description: slackFormat },
           files,
           requestId: requestIdSchema,
           notify: notifySchema,
@@ -331,7 +334,7 @@ async function chatTools() {
       name: "chat_post",
       description:
         "Give chatKey for a conversation or to for an exact T3 thread link. Agents need requestId. For human chats include kind. " +
-        post.description,
+        slackFormat + " " + post.description,
       inputSchema: object({
         ...post.inputSchema.properties,
         ...common,
