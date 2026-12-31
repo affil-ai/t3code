@@ -407,6 +407,7 @@ function freshDatabase(): NodeSqlite.DatabaseSync {
 function harness(
   db = freshDatabase(),
   options: {
+    onSlackEvent?: ConstructorParameters<typeof Bridge>[0]["onSlackEvent"];
     directRoute?: ThreadRoute;
     dmMachines?: ConstructorParameters<typeof Bridge>[0]["dmMachines"];
     mail?: ConstructorParameters<typeof T3Threads>[4];
@@ -457,6 +458,7 @@ function harness(
   const quieted: Array<string> = [];
   const bridge = new Bridge({
     store,
+    onSlackEvent: options.onSlackEvent,
     threads: new T3Threads(t3.tools, {}, undefined, store, options.mail),
     settings: {},
     platforms: [
@@ -2230,6 +2232,33 @@ it("catches up on messages sent while down, without duplicates", async () => {
       reason: "duplicate",
     });
   }
+});
+
+it("records a recovered DM reply once even when Slack also delivers it live", async () => {
+  const db = freshDatabase();
+  const first = harness(db, { directRoute: { projectId: PROJECT } });
+  const dm = { direct: true, channelId: "D1", chatThreadKey: "slack:D1:100.1" };
+  first.store.setCaughtUpTo(1);
+  await first.bridge.receive(event("100.1", dm));
+  first.bridge.stop();
+  const references: string[] = [];
+  const second = harness(db, { onSlackEvent: (e) => references.push(e.messageId) });
+  const reply = event("100.2", { ...dm, kind: "follow_up" });
+  await second.bridge.catchUp("slack", async () => [reply]);
+  assert.deepEqual(references, ["100.2"]);
+  await second.bridge.receive(reply);
+  assert.deepEqual(references, ["100.2"]);
+  second.bridge.stop();
+  const resent = event("100.3", { ...dm, kind: "follow_up" });
+  second.store.enqueue({
+    eventId: resent.eventId,
+    chatThreadKey: resent.chatThreadKey,
+    event: JSON.stringify(resent),
+  });
+  const third = harness(db, { onSlackEvent: (e) => references.push(e.messageId) });
+  await third.bridge.resume();
+  assert.deepEqual(references, ["100.2", "100.3"]);
+  third.bridge.stop();
 });
 
 it("keeps the old mark when catch-up cannot read Slack", async () => {

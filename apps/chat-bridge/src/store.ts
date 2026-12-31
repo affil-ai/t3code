@@ -617,7 +617,6 @@ export class BridgeStore {
     if (runId !== continuedIn) this.setMeta(`run_continues:${continuedIn}`, runId);
   }
 
-  /** The private conversation this thread holds or once held, or whose work it was told. */
   agentChatKey(slackKey: string, threadId: string): string | undefined {
     const saved = this.meta("agent-slack:" + slackKey);
     if (!saved) return undefined;
@@ -629,6 +628,7 @@ export class BridgeStore {
     this.setMeta("agent-slack:" + slackKey, JSON.stringify({ key, threadId }));
   }
 
+  /** The private conversation this thread holds or once held, or whose work it was told. */
   privateOwner(threadId: string): string | undefined {
     return this.meta(privateThreadKey(threadId));
   }

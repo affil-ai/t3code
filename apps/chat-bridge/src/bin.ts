@@ -385,6 +385,7 @@ async function start(): Promise<void> {
   const pools = new MachinePools({ t3: loadReads, log });
   bridge = new Bridge({
     store,
+    onSlackEvent: (event) => agents?.observeSlack(event),
     threads,
     ...(scheduleWakes
       ? {
@@ -427,10 +428,7 @@ async function start(): Promise<void> {
           onInteraction: (body) => shortcut?.(body) ?? Promise.resolve(false),
           deliverBots: config.slack.deliverBots,
           // The bridge logs each outcome as it handles the event.
-          onEvent: (event) => {
-            agents?.observeSlack(event);
-            return receive(event);
-          },
+          onEvent: receive,
           log: (level, line) => log(`slack ${level}: ${line}`),
         })
       : undefined;
@@ -458,10 +456,7 @@ async function start(): Promise<void> {
           // A replayed stop carries Slack's time, so a replayed one can't stop a later run.
           onStop: (chatThreadKey, userId) =>
             core.stopRequested(chatThreadKey, userId, currentSlackEnvelope()?.eventTimeMs),
-          onReaction: (reaction) => {
-            agents?.observeSlack(reaction);
-            return core.reacted(reaction);
-          },
+          onReaction: (reaction) => core.reacted(reaction),
           log,
         })
       : undefined;
