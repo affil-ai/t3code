@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# One registered, drained permanent machine. No sizing, project, T3 or credential changes.
+set -euo pipefail
+. "$(cd "$(dirname "$0")" && pwd)/sprite-lib.sh"
+name="${1:?usage: sprite-preview-migrate NAME [--preserve-scratch] [--apply]}"
+[[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ && "$name" != "$GOLDEN" ]] && ! is_lease "$name" &&
+  awk -F '\t' -v n="$name" '$1==n{matchCount++} END{exit matchCount!=1}' "$SPRITES_REGISTRY" || die "expected one registered permanent machine"
+shift
+preserve=""
+if [ "${1:-}" = --preserve-scratch ]; then preserve="$1"; shift; fi
+lock_maintenance "$name"
+use_backend "$name"
+[ "$(on "$name" 'cat ~/.sprite-name')" = "$name" ] || die "wrong guest identity"
+api script "$name" "$SPRITES_HERE/preview-install.sh" check "" "$preserve"
+[ "$#" -gt 0 ] || exit 0
+[ "$#" = 1 ] && [ "$1" = --apply ] || die "use --apply after checking the owner is idle"
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+{
+  cat <<'REMOTE'
+set -euo pipefail
+stage="$(mktemp -d)"
+trap 'rm -rf -- "$stage"' EXIT
+base64 -d <<'ARCHIVE' | tar -xz -C "$stage"
+REMOTE
+  tar -C "$SPRITES_HERE" -czf - preview-install.sh app-preview dev-proxy.mjs sprite-memguard.sh | base64
+  cat <<'REMOTE'
+ARCHIVE
+bash "$stage/preview-install.sh" install "$stage" "$1"
+for _ in {1..10}; do
+  node "$HOME/.local/bin/dev-proxy.mjs" status 2>/dev/null | jq -e '.running == false and .dir == null' && exit 0
+  sleep 1
+done
+exit 1
+REMOTE
+} > "$tmp"
+api script "$name" "$tmp" "$preserve"
+if [ "$FLEET_PUBLIC_DEV_URLS" = true ]; then "$SPRITES_HERE/sprite-dev-open" "$name"; fi

@@ -20,6 +20,7 @@ State: ~/.local/state/worker-broker (requests/<id>.json, owners.json, events.jso
 """
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import http.client
@@ -64,12 +65,15 @@ DEFAULTS = {
     "hostLabel": "Worker host",
     "maxLeasesPerEnvironment": 1,
     "maxLeasesTotal": 4,
+    "maxPreviewsPerEnvironment": 1,
+    "maxPreviewsTotal": 4,
     "maxLeaseSeconds": 3 * 3600,
     "maxRequestAgeSeconds": 600,
     "pollSeconds": 20,
     "maxConcurrent": 4,
     "allowLink": True,
     "releaseSprite": str(HOME / ".local/bin/release-sprite"),
+    "previewSprite": "",
     "spritesDir": str(HOME / "ops/sprites"),
     "registryDir": str(HOME / ".config/sprites"),
     "leasesDir": str(HOME / ".config/sprites/release-leases"),
@@ -77,7 +81,8 @@ DEFAULTS = {
     "remoteRoot": "/home/sprite/work/.worker-broker",
 }
 
-ACTIONS = ("acquire", "resize", "prepare", "run", "gate", "wait", "release")
+PREVIEW_ACTIONS = ("preview-create", "preview-stop")
+ACTIONS = ("acquire", "resize", "prepare", "run", "gate", "wait", "release", *PREVIEW_ACTIONS)
 JOB_ACTIONS = ("prepare", "run", "gate", "wait")
 FINAL = ("done", "failed", "refused", "reaped")
 # T3 run statuses that count as running.
@@ -90,8 +95,12 @@ TIMEOUTS = {
     "gate": 3300,
     "wait": 3300,
     "release": 900,
+    "preview-create": 1200,
+    "preview-stop": 300,
 }
 MAX_OUTBOX = 65536
+MAX_PREVIEW = 1 << 20
+PREVIEW_TTL = 3 * 3600
 MAX_PENDING = 8
 MAX_T3_ANSWER = 4 << 20
 MAX_THREAD_PAGES = 10
@@ -142,12 +151,14 @@ def owner_of(env, thread):
 
 
 def lease_file(owner):
-    # release-sprite keys a lease by the sha256 of T3CODE_THREAD_ID; the broker passes the owner.
+    # Both runners key a lease by the sha256 of T3CODE_THREAD_ID; the broker passes the owner.
     return hashlib.sha256(owner.encode()).hexdigest() + ".json"
 
 
 def digest(request):
     fields = {k: request.get(k) for k in ("action", "profile", "sha", "pr", "argv", "link", "thread", "createdAt")}
+    if request.get("action") in PREVIEW_ACTIONS:
+        fields["previewSha256"] = request.get("previewSha256")
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -291,6 +302,10 @@ def config_problems(cfg):
     need(loopback_origin(cfg["t3Url"]), "t3Url must be this machine's own T3 server, such as http://127.0.0.1:3773")
     for key in ("t3Login", "releaseSprite", "spritesDir", "registryDir", "leasesDir"):
         need(cfg[key].startswith("/"), f"{key} must be an absolute path")
+    if cfg["previewSprite"]:
+        need(cfg["previewSprite"].startswith("/"), "previewSprite must be an absolute path")
+        for key in ("maxPreviewsPerEnvironment", "maxPreviewsTotal"):
+            need(cfg[key] >= 0, f"{key} must be nonnegative")
     for key in ("remoteHome", "remoteRoot"):
         need(REMOTE_PATH.fullmatch(cfg[key]) and ".." not in cfg[key].split("/"), f"{key} must be a plain absolute path")
     need(cfg["pollSeconds"] >= 1, "pollSeconds must be at least 1")
@@ -306,6 +321,8 @@ def host_problems(cfg):
     out = [f"{name} is missing" for name, path in files.items() if not path.is_file()]
     if not os.access(cfg["releaseSprite"], os.X_OK):
         out.append("releaseSprite is not executable")
+    if cfg["previewSprite"] and not (Path(cfg["previewSprite"]).is_file() and os.access(cfg["previewSprite"], os.X_OK)):
+        out.append("previewSprite is not executable")
     try:
         t3_token(cfg)
     except ConfigError as e:
@@ -376,6 +393,17 @@ def problem(request, now, cfg):
         return "Request from the future"
     if now - created > cfg["maxRequestAgeSeconds"]:
         return "Request expired"
+    if action in PREVIEW_ACTIONS:
+        if not cfg["previewSprite"]:
+            return "Previews are not enabled"
+        keys = {"v", "id", "action", "thread", "createdAt"}
+        if action == "preview-create":
+            keys.add("previewSha256")
+            checksum = request.get("previewSha256")
+            if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                return "Invalid preview digest"
+        if set(request) != keys or not isinstance(request["thread"], str):
+            return "Invalid preview request"
     if action in ("acquire", "resize"):
         if request.get("profile") not in cfg["profileSpaceGiB"]:
             return "Unknown profile"
@@ -399,6 +427,30 @@ def problem(request, now, cfg):
     if "link" in request and not isinstance(request["link"], bool):
         return "Invalid link"
     return None
+
+
+def valid_preview(body, expected):
+    if not body or len(body) > MAX_PREVIEW or hashlib.sha256(body).hexdigest() != expected:
+        return False
+    try:
+        data = json.loads(body.decode("utf-8"))
+        if not isinstance(data, dict) or set(data) != {"sha", "app", "convex", "files"}:
+            return False
+        if not re.fullmatch(r"apps/[a-z0-9-]+", data["app"]) or not SHA.fullmatch(data["sha"]):
+            return False
+        if not re.fullmatch(r"(?:https://[a-z0-9-]{1,63}\.convex\.cloud)?", data["convex"]):
+            return False
+        files = data["files"]
+        if not isinstance(files, dict) or len(files) > 256:
+            return False
+        for path, content in files.items():
+            if "\\" in path or not path.isprintable() or any(p in ("", ".", "..") for p in path.split("/")):
+                return False
+            if content is not None:
+                base64.b64decode(content, validate=True)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return True
 
 
 def release_args(request):
@@ -449,6 +501,7 @@ class Broker:
         self.lock = threading.RLock()
         self.busy = set()
         self.reserved = {}
+        self.preview_reserved = {}
         self.seen = {}
         self.pool = ThreadPoolExecutor(max_workers=max(1, int(cfg["maxConcurrent"])))
         self.futures = []
@@ -559,7 +612,7 @@ class Broker:
                 requests = data["requests"]
                 if data.get("v") != VERSION or not isinstance(requests, list) or len(requests) > MAX_PENDING:
                     raise ValueError
-            except (ValueError, KeyError, TypeError):
+            except (ValueError, KeyError, TypeError, RecursionError):
                 self.log("outbox-invalid", sprite=sprite.name)
                 continue
             for request in requests:
@@ -586,7 +639,7 @@ class Broker:
         thread = str(request.get("thread", ""))
         record = self.load_record(rid)
         if record:
-            if record["sprite"] != sprite.name:
+            if record["sprite"] != sprite.name or record["env"] != sprite.env:
                 self.refuse_replay(sprite, rid, thread)
             elif record["digest"] != digest(request):
                 # Same Sprite, altered request: answering would overwrite the owner's own answer.
@@ -602,7 +655,8 @@ class Broker:
             "owner": owner_of(sprite.env, thread),
             "digest": digest(request),
             "action": request.get("action") if request.get("action") in ACTIONS else "unknown",
-            "request": {k: request.get(k) for k in ("action", "profile", "sha", "pr", "argv", "link", "createdAt")},
+            "request": None if request.get("action") in PREVIEW_ACTIONS else {
+                k: request.get(k) for k in ("action", "profile", "sha", "pr", "argv", "link", "createdAt")},
             "firstSeen": now,
         }
         # Freshness counts from when this broker first saw the request, so a request queued behind
@@ -633,9 +687,13 @@ class Broker:
             if owner in self.busy:
                 return
             why = self.over_budget(sprite, owner) if request["action"] == "acquire" else None
+            if request["action"] == "preview-create":
+                why = self.preview_budget(sprite)
             if not why:
                 if request["action"] == "acquire":
                     self.reserved[owner] = sprite.env
+                elif request["action"] == "preview-create":
+                    self.preview_reserved[lease_file(owner)] = sprite.env
                 self.busy.add(owner)
                 record["state"] = "accepted"
                 record["response"] = self.response(record, "accepted")
@@ -663,6 +721,18 @@ class Broker:
             return f"{self.cfg['hostLabel']} worker budget is in use; try again later"
         return None
 
+    def preview_budget(self, sprite):
+        # The runner and keeper own the lease files. Count queued creates until those files appear,
+        # including any direct host leases and expired previews still awaiting verified removal.
+        try:
+            slots = {**self.preview_reserved, **self.deps.preview_leases()}
+        except (OSError, ValueError, TypeError, KeyError):
+            return "Preview budget could not be verified"
+        if (sum(origin == sprite.env for origin in slots.values()) >= self.cfg["maxPreviewsPerEnvironment"]
+                or len(slots) >= self.cfg["maxPreviewsTotal"]):
+            return "Preview budget in use"
+        return None
+
     def refuse_replay(self, sprite, rid, thread):
         marker = self.state / "replays" / f"{sprite.name}-{rid}"
         if marker.exists():
@@ -688,9 +758,40 @@ class Broker:
 
     # --- processing --------------------------------------------------------------------------
 
+    def process_preview(self, sprite, record, request):
+        owner, action = record["owner"], request["action"]
+        body = b""
+        if action == "preview-create":
+            body = self.deps.fetch_preview(sprite, record["id"])
+            if not valid_preview(body, request["previewSha256"]):
+                self.finish(sprite, record, "refused", error="Invalid or missing preview body")
+                return
+        rc, out = self.deps.preview_sprite(owner, action.removeprefix("preview-"), body, TIMEOUTS[action])
+        if rc:
+            self.finish(sprite, record, "failed", error="Preview runner failed")
+            return
+        result = last_json(out) or {}
+        if action == "preview-stop":
+            if result.get("verifiedAbsent") is not True:
+                self.finish(sprite, record, "failed", error="Preview removal could not be verified")
+                return
+            self.finish(sprite, record, "done", result={"stopped": True})
+            return
+        url, expires = result.get("url"), result.get("expiresAt")
+        until = parse_time(expires)
+        now = self.deps.now()
+        if (not isinstance(url, str) or not re.fullmatch(r"https://[a-z0-9.-]{1,253}/?", url)
+                or until is None or not now < until <= now + PREVIEW_TTL):
+            self.finish(sprite, record, "failed", error="Invalid preview runner response")
+            return
+        self.finish(sprite, record, "done", result={"url": url, "expiresAt": expires})
+
     def process(self, sprite, record, request):
         owner, action = record["owner"], request["action"]
         try:
+            if action in PREVIEW_ACTIONS:
+                self.process_preview(sprite, record, request)
+                return
             if action == "acquire":
                 self.update_owner(owner, lambda o: o or {
                     "sprite": sprite.name, "env": sprite.env, "thread": record["thread"],
@@ -714,6 +815,8 @@ class Broker:
             with self.lock:
                 self.busy.discard(owner)
                 self.reserved.pop(owner, None)
+                if action == "preview-create":
+                    self.preview_reserved.pop(lease_file(owner), None)
 
     def after_acquire(self, sprite, owner, request, lease):
         name, env = lease.get("name", ""), lease.get("environmentId", "")
@@ -990,12 +1093,18 @@ class Live:
         return (self.registry_dir / f"{name}.hold").read_text().strip()
 
     def fetch_outbox(self, sprite):
-        query = urllib.parse.urlencode({"root": self.cfg["remoteRoot"], "path": "outbox.json", "max": MAX_OUTBOX})
+        return self.fetch_file(sprite, "outbox.json", MAX_OUTBOX)
+
+    def fetch_preview(self, sprite, rid):
+        return self.fetch_file(sprite, f"preview-{rid}.json", MAX_PREVIEW)
+
+    def fetch_file(self, sprite, path, limit):
+        query = urllib.parse.urlencode({"root": self.cfg["remoteRoot"], "path": path, "max": limit})
         req = urllib.request.Request(f"https://{sprite.host}/__file?{query}",
                                      headers={"Authorization": "Bearer " + self.key(sprite.name)})
         try:
             with OPENER.open(req, timeout=20) as res:
-                return res.read(MAX_OUTBOX + 1)
+                return res.read(limit + 1)
         except urllib.error.HTTPError as e:
             if e.code in (403, 404):  # no outbox yet (the front proxy refuses a missing folder)
                 return None
@@ -1037,11 +1146,21 @@ class Live:
         return thread_running(self.cfg, env, thread)
 
     def release_sprite(self, owner, args, timeout):
+        return self.run_runner(self.cfg["releaseSprite"], owner, args, timeout)
+
+    def preview_sprite(self, owner, action, body, timeout):
+        rc, out, _ = self.run_runner(self.cfg["previewSprite"], owner, [action], timeout, body)
+        return rc, out
+
+    @staticmethod
+    def run_runner(path, owner, args, timeout, body=None):
         env = dict(os.environ, T3CODE_THREAD_ID=owner)
-        child = subprocess.Popen([self.cfg["releaseSprite"], *args], env=env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, start_new_session=True)
+        child = subprocess.Popen([path, *args], env=env, stdout=subprocess.PIPE,
+                                 stdin=subprocess.PIPE if body is not None else None,
+                                 stderr=subprocess.DEVNULL if body is not None else subprocess.PIPE,
+                                 text=True, encoding="utf-8" if body is not None else None, start_new_session=True)
         try:
-            out, err = child.communicate(timeout=timeout)
+            out, err = child.communicate(input=body.decode("utf-8") if body is not None else None, timeout=timeout)
         except subprocess.TimeoutExpired:
             # release-sprite stops its own provisioning children on SIGTERM.
             os.killpg(child.pid, signal.SIGTERM)
@@ -1055,6 +1174,15 @@ class Live:
 
     def lease_exists(self, owner):
         return (self.leases / lease_file(owner)).exists()
+
+    def preview_leases(self):
+        leases = {}
+        for path in (self.registry_dir / "preview-leases").glob("*.json"):
+            try:
+                leases[path.name] = json.loads(path.read_text())["origin"]
+            except FileNotFoundError:
+                continue  # The keeper removed it during this poll.
+        return leases
 
     def lease_count(self):
         return len(list(self.leases.glob("*.json")))

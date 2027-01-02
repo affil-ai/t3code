@@ -71,17 +71,15 @@ PY
 
 step "services"
 if node --check "$drop/x/t3-front.mjs"; then install -m 644 "$drop/x/t3-front.mjs" "$HOME/t3-front.mjs"; fi
-install -m 755 "$drop/x/sprite-memguard.sh" "$HOME/.local/bin/sprite-memguard"
+if [ "$FRONT" = http ] && [[ "$(cat "$HOME/.sprite-name")" != v2-release-* ]]; then
+  bash "$drop/x/preview-install.sh" bundle "$drop/x"
+else
+  install -m 755 "$drop/x/sprite-memguard.sh" "$HOME/.local/bin/sprite-memguard"
+fi
 install -m 755 "$drop/x/sprite-verify.sh" "$HOME/.local/bin/sprite-verify"
-install -m 755 "$drop/x/sprite-dev-url.sh" "$HOME/.local/bin/dev-url"
 install -m 755 "$drop/x/sprite-autosync.sh" "$HOME/.local/bin/sprite-autosync"
 service memguard "$HOME/.local/bin/sprite-memguard"
 service autosync "$HOME/.local/bin/sprite-autosync"
-# Sprites 2 only: an always-on Sprite never sleeps, so a dev server nobody uses is ended.
-if [ "$FRONT" = http ]; then
-  install -m 755 "$drop/x/sprite-devreaper.sh" "$HOME/.local/bin/sprite-devreaper"
-  service devreaper "$HOME/.local/bin/sprite-devreaper"
-fi
 hook post-install
 rm -rf -- "${HOME:?}/.drop"
 

@@ -120,8 +120,6 @@ function lastEvent(answer) {
   return lines.at(-1) ?? null;
 }
 
-const DEV_SERVICES = ["dev", "dev2", "dev3"];
-
 function machine(sprite) {
   const config = sprite.config ?? {};
   const services = sprite.url_settings?.services ?? {};
@@ -224,11 +222,22 @@ export default async function open({ config, fleet }) {
       ])
         await write("POST", `${path(name)}/${verb}`, body, name, approved).catch(() => {});
     };
-    driver.expose = ({ name, dev, approved }) => {
+    driver.expose = async ({ name, dev, reservation, approved }) => {
       const auth = "public";
-      const settings = dev
-        ? { services: Object.fromEntries(DEV_SERVICES.map((service) => [service, { auth }])) }
-        : { auth };
+      let settings = { auth };
+      if (dev) {
+        // The provider can replace the service map. Preserve the policy of unrelated services.
+        const before = await transport.request({
+          method: "GET",
+          path: path(name),
+          approved: false,
+        });
+        if (before.status !== 200 || before.json?.name !== name || !before.json.url_settings)
+          throw new Error("cannot verify existing service policies");
+        const services = { ...before.json.url_settings.services, "dev-proxy": { auth } };
+        if (fleet.reserveReceiver && reservation === "reserved") services.dev3 = { auth };
+        settings = { services };
+      }
       return write("PUT", path(name), { url_settings: settings }, name, approved);
     };
   }

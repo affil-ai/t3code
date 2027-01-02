@@ -16,6 +16,8 @@ names: ~/.config/worker-broker/client.json, written by install-worker-client.
   worker gate PR SHA                 run only missing required PR gates on the worker
   worker wait                        wait for the current job after an interrupted run
   worker release                     return the worker; prints verifiedAbsent
+  worker preview create              read a preview request from stdin; print URL and expiry as JSON
+  worker preview stop                stop this thread's isolated preview
   worker result [ID]                 an answer again (default: this thread's latest)
 
 Answers stay in the inbox, so a result outlives the worker. Exit codes: 0 done (run, gate,
@@ -24,6 +26,7 @@ prepare and wait pass the job's own exit code), 1 failed or refused, 64 usage, 7
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -35,7 +38,7 @@ from pathlib import Path
 
 VERSION = 1
 CONFIG = Path.home() / ".config/worker-broker/client.json"
-ACTIONS = ("acquire", "resize", "prepare", "run", "gate", "wait", "release")
+ACTIONS = ("acquire", "resize", "prepare", "run", "gate", "wait", "release", "preview-create", "preview-stop")
 FINAL = ("done", "failed", "refused", "reaped")
 # The broker refuses anything past these limits; checking here gives the agent a clear message.
 MAX_PENDING = 8
@@ -43,6 +46,7 @@ MAX_ARGV = 64
 MAX_ARG = 512
 MAX_ARGV_BYTES = 8192
 MAX_OUTBOX = 65536
+MAX_PREVIEW = 1 << 20
 TIMEOUTS = {
     "acquire": 1200,
     "resize": 1200,
@@ -51,6 +55,8 @@ TIMEOUTS = {
     "gate": 3300,
     "wait": 3300,
     "release": 900,
+    "preview-create": 1500,
+    "preview-stop": 600,
 }
 THREAD = re.compile(r"[A-Za-z0-9:%._-]{1,200}")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -255,23 +261,55 @@ def validate(request, cfg):
                 raise Usage(message)
 
 
-def submit(request, cfg, root):
+def read_preview(stream):
+    body = stream.read(MAX_PREVIEW + 1)
+    if len(body) > MAX_PREVIEW:
+        raise Usage(f"Preview JSON exceeds {MAX_PREVIEW} bytes")
+    try:
+        if not isinstance(json.loads(body.decode("utf-8")), dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise Usage("Expected a preview JSON object on stdin") from None
+    return body
+
+
+def submit(request, cfg, root, preview=None):
     """Adds the request to the outbox, dropping requests that already have a final answer."""
     validate(request, cfg)
     ensure_root(root)
 
     def update():
-        pending = [r for r in read_outbox(root) if (answer(r.get("id", ""), root) or {}).get("state") not in FINAL]
+        pending = []
+        for old in read_outbox(root):
+            rid = old.get("id", "")
+            if (answer(rid, root) or {}).get("state") not in FINAL:
+                pending.append(old)
+            elif old.get("action") == "preview-create" and re.fullmatch(r"[0-9a-f]{32}", rid):
+                (root / f"preview-{rid}.json").unlink(missing_ok=True)
         if len(pending) >= MAX_PENDING:
             raise Usage("Too many pending requests on this Sprite; wait for them first")
         pending.append(request)
-        write_outbox(pending, root)
+        if preview is None:
+            return write_outbox(pending, root)
+        # Publish the body before its digest. Regular polls still fetch only the small outbox.
+        request["previewSha256"] = hashlib.sha256(preview).hexdigest()
+        path = root / f"preview-{request['id']}.json"
+        with open(path, "xb", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            try:
+                f.write(preview)
+                f.flush()
+                os.fsync(f.fileno())
+                write_outbox(pending, root)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
 
     locked(root, update)
 
 
 def forget(rid, root):
     locked(root, lambda: write_outbox([r for r in read_outbox(root) if r.get("id") != rid], root))
+    (root / f"preview-{rid}.json").unlink(missing_ok=True)
 
 
 def wait(rid, timeout, root, host_label, sleep=time.sleep, clock=time.monotonic):
@@ -355,6 +393,10 @@ def parse(argv, cfg):
         if len(rest) != 2:
             raise Usage("worker gate PR SHA")
         request.update(pr=rest[0], sha=rest[1])
+    elif action == "preview":
+        if rest not in (["create"], ["stop"]):
+            raise Usage("worker preview create|stop")
+        request["action"] = "preview-" + rest[0]
     elif action in ("wait", "release"):
         if rest:
             raise Usage(f"worker {action}")
@@ -390,12 +432,19 @@ def main(argv=None):
             got = answer(request["id"], root) if request["id"] else latest_for(thread, root)
             if not got:
                 fail("No answer yet")
+            if (got.get("action") == "preview-create" and got.get("state") in FINAL
+                    and re.fullmatch(r"[0-9a-f]{32}", got.get("id", ""))):
+                forget(got["id"], root)
             print(json.dumps(got))
             return exit_code(got)
         request.update(v=VERSION, id=secrets.token_hex(16), thread=thread, createdAt=now())
-        submit(request, cfg, root)
+        preview = read_preview(sys.stdin.buffer) if action == "preview-create" else None
+        submit(request, cfg, root, preview)
         response = wait(request["id"], TIMEOUTS[action], root, cfg["hostLabel"])
-        print(json.dumps(response))
+        if action.startswith("preview-") and response.get("state") == "done":
+            print(json.dumps(response["result"]))
+        else:
+            print(json.dumps(response))
         return exit_code(response)
     except Usage as e:
         print(str(e), file=sys.stderr)

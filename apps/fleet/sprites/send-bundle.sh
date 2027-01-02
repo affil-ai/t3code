@@ -12,7 +12,7 @@ scratch="$(mktemp -d)"; trap 'rm -rf -- "${scratch:?}"' EXIT
 work="$scratch/content"; mkdir -p "$work/home"
 if has_hook bundle; then run_hook bundle "$work"; fi
 # After the hook, so it cannot replace a guest script by accident.
-for f in sprite-install.sh t3-front.mjs sprite-memguard.sh sprite-devreaper.sh sprite-autosync.sh sprite-dev-url.sh sprite-verify.sh; do
+for f in sprite-install.sh t3-front.mjs sprite-memguard.sh sprite-autosync.sh app-preview dev-proxy.mjs preview-install.sh sprite-verify.sh; do
   cp "$SPRITES_HERE/$f" "$work/"
 done
 tar -czf "$scratch/bundle.tgz" -C "$work" .

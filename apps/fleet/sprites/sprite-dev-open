@@ -1,30 +1,38 @@
 #!/usr/bin/env bash
-# On the main machine: open a Sprite's three dev server names (dev, dev2, dev3) to the
-# internet, so `dev-url` there gives links that need no Sprites login.
-#   sprite-dev-open <sprite name>
-# Only a call from outside the Sprite can open a service's address, and only while the service
-# exists; once opened, the name stays open across delete and recreate. So this starts a
-# placeholder under each name that is free, opens all three, and removes the placeholders.
-# Safe to run again: a name with a real dev server on it is opened and left running.
+# Provider authorization is sticky by service name. Only open the installed proxy and,
+# if configured, reserve dev3 for a one-time receiver. Never replace a running receiver.
 set -euo pipefail
-here="$(cd "$(dirname "$0")" && pwd)"
-. "$here/sprite-lib.sh"
+. "$(cd "$(dirname "$0")" && pwd)/sprite-lib.sh"
 name="${1:?usage: sprite-dev-open <sprite name>}"
+[[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ && "$name" != "$GOLDEN" ]] && ! is_lease "$name" || die "expected a permanent guest"
 [ "$FLEET_PUBLIC_DEV_URLS" = true ] || die "publicDevUrls is off in fleet.json"
 use_backend "$name"
-on "$name" 'PATH="/.sprite/bin:$PATH"; mkdir -p /tmp/dev-open
-for s in dev dev2 dev3; do
-  if ! curl -sS --unix-socket /.sprite/api.sock http://sprite.internal/services | grep -q "\"$s\":"; then
-    case $s in dev) p=3401;; dev2) p=3402;; dev3) p=3403;; esac
-    sprite-env services create $s --http-port $p --dir /tmp/dev-open -- /usr/bin/python3 -m http.server $p >/dev/null 2>&1
+state() { on "$name" 'curl -fsS --unix-socket /.sprite/api.sock http://sprite.internal/services' | jq -e '.services'; }
+services="$(state)"
+jq -e '.["dev-proxy"].process.argv | any(endswith("/dev-proxy.mjs"))' <<<"$services" >/dev/null || die "install the preview proxy first"
+reservation=""
+before="$(jq -c 'with_entries(select(.key | test("^dev[23]?$"))) | map_values([.public_url,.exposure])' <<<"$services")"
+if [ "$FLEET_RESERVE_RECEIVER" = true ] && jq -e 'has("dev3") | not' <<<"$services" >/dev/null; then
+  # sleep does not listen or serve any files. Verify the placeholder before removing it.
+  marker="reserve-$(openssl rand -hex 8)"
+  cleanup() {
+    if state | jq -e --arg marker "$marker" '.dev3.process.env.RESERVATION == $marker' >/dev/null; then
+      on "$name" 'sprite-env services delete dev3' >/dev/null
+    fi
+  }
+  trap cleanup EXIT
+  on "$name" "sprite-env services create dev3 --http-port 3403 --dir \$HOME --env RESERVATION=$marker -- /bin/sleep 90" >/dev/null
+  state | jq -e --arg marker "$marker" '.dev3.process.env.RESERVATION == $marker' >/dev/null || die "receiver reservation lost"
+  reservation=reserved
+fi
+SPRITE_AUTO_APPROVE="$name" api expose "$name" dev "$reservation"
+for _ in {1..10}; do
+  if state | jq -e --argjson before "$before" --argjson reserve "$FLEET_RESERVE_RECEIVER" \
+    '.["dev-proxy"].exposure == "public" and (($reserve | not) or ($before | has("dev3")) or .dev3.exposure == "public") and
+      (. as $after | $before | to_entries | all(. as $old | ($after[$old.key] | [.public_url,.exposure]) == $old.value))' >/dev/null; then
+    echo "preview exposure verified"
+    exit 0
   fi
-done; sleep 3' >/dev/null
-# publicDevUrls is the standing approval to open these three names, so this call needs no other.
-SPRITE_AUTO_APPROVE="$name" api expose "$name" dev
-on "$name" 'PATH="/.sprite/bin:$PATH"; sleep 2
-curl -sS --unix-socket /.sprite/api.sock http://sprite.internal/services | python3 -I -c "import json,sys
-d=json.load(sys.stdin)[\"services\"]
-print(\" \".join(n+\"=\"+str((d.get(n) or {}).get(\"exposure\")) for n in (\"dev\",\"dev2\",\"dev3\")))"
-for s in $(curl -sS --unix-socket /.sprite/api.sock http://sprite.internal/services | python3 -I -c "import json,sys
-d=json.load(sys.stdin)[\"services\"]
-print(\" \".join(n for n in (\"dev\",\"dev2\",\"dev3\") if ((d.get(n) or {}).get(\"process\") or {}).get(\"cwd\")==\"/tmp/dev-open\"))"); do sprite-env services delete $s >/dev/null 2>&1; done; rm -rf /tmp/dev-open'
+  sleep 1
+done
+die "preview exposure unverified"
