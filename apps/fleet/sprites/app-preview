@@ -59,13 +59,14 @@ def overlay(root, base, app, untracked, include):
     require(selected <= untracked, "--include takes exact, non-ignored untracked paths from the repository root")
     names = paths("diff", "--no-renames", "--name-only", "-z", base, "--") | selected
     require(len(names) <= 256, "too many changed files, push a branch first")
+    tracked = paths("ls-files", "--cached", "-z")
     files = {}
     remaining = LIMIT
     for name in sorted(names):
         path = root / name
         require(safe_path(name, app) and path.resolve() == path and path.is_relative_to(root),
                 "unsafe path, symlink or unsupported change, push a reviewed branch first")
-        if not path.exists():
+        if (name not in tracked and name not in selected) or not path.exists():
             files[name] = None
             continue
         require(path.is_file() and path.stat().st_size <= remaining, "unsupported file or preview exceeds 1 MiB")

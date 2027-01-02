@@ -10,6 +10,7 @@ use_backend "$name"
 state() { on "$name" 'curl -fsS --unix-socket /.sprite/api.sock http://sprite.internal/services' | jq -e '.services'; }
 services="$(state)"
 jq -e '.["dev-proxy"].process.argv | any(endswith("/dev-proxy.mjs"))' <<<"$services" >/dev/null || die "install the preview proxy first"
+reservation=""
 before="$(jq -c 'with_entries(select(.key | test("^dev[23]?$"))) | map_values([.public_url,.exposure])' <<<"$services")"
 if [ "$FLEET_RESERVE_RECEIVER" = true ] && jq -e 'has("dev3") | not' <<<"$services" >/dev/null; then
   # sleep does not listen or serve any files. Verify the placeholder before removing it.
@@ -21,8 +22,10 @@ if [ "$FLEET_RESERVE_RECEIVER" = true ] && jq -e 'has("dev3") | not' <<<"$servic
   }
   trap cleanup EXIT
   on "$name" "sprite-env services create dev3 --http-port 3403 --dir \$HOME --env RESERVATION=$marker -- /bin/sleep 90" >/dev/null
+  state | jq -e --arg marker "$marker" '.dev3.process.env.RESERVATION == $marker' >/dev/null || die "receiver reservation lost"
+  reservation=reserved
 fi
-SPRITE_AUTO_APPROVE="$name" api expose "$name" dev
+SPRITE_AUTO_APPROVE="$name" api expose "$name" dev "$reservation"
 for _ in {1..10}; do
   if state | jq -e --argjson before "$before" --argjson reserve "$FLEET_RESERVE_RECEIVER" \
     '.["dev-proxy"].exposure == "public" and (($reserve | not) or ($before | has("dev3")) or .dev3.exposure == "public") and

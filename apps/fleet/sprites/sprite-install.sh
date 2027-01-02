@@ -71,8 +71,8 @@ PY
 
 step "services"
 if node --check "$drop/x/t3-front.mjs"; then install -m 644 "$drop/x/t3-front.mjs" "$HOME/t3-front.mjs"; fi
-if [ "$FRONT" = http ]; then
-  bash "$drop/x/preview-install.sh" install "$drop/x"
+if [ "$FRONT" = http ] && [[ "$(cat "$HOME/.sprite-name")" != v2-release-* ]]; then
+  bash "$drop/x/preview-install.sh" bundle "$drop/x"
 else
   install -m 755 "$drop/x/sprite-memguard.sh" "$HOME/.local/bin/sprite-memguard"
 fi

@@ -92,6 +92,7 @@ log "$name is https://$host ($path)"
 # 2. Awake, and what is already there.
 state="$(retry on "$name" '
   echo "name=$(cat ~/.sprite-name 2>/dev/null)"
+  timeout 10 sprite-env info 2>/dev/null | grep -q cluster_id && echo previews=yes
   test -x ~/t3-serve.sh && test -f ~/t3-front.mjs && echo base=yes
   echo "baselog=$(tail -1 ~/base.log 2>/dev/null)"
   echo "install=$(tail -1 ~/install.log 2>/dev/null)"
@@ -221,9 +222,16 @@ if is_lease "$name"; then
     on "$name" "printf '%s\n' '$SPRITE_RAM_GB' > ~/.lease-ram-gb; timeout 25 sprite-env services restart memguard >/dev/null && echo guard-ready" | grep -qx guard-ready || die "memory guard"
     on "$name" "test \$(nproc) = $SPRITE_CPUS && echo size-ready" | grep -qx size-ready || die "Lease not ready"
   fi
+  # Check every lease handoff, including a retry after a partial reidentification.
+  on "$name" 'set -eo pipefail
+    if sprite-env services list | jq -e ".services | has(\"dev-proxy\")" >/dev/null; then
+      timeout 20 sprite-env services delete dev-proxy >/dev/null
+    fi
+    sprite-env services list | jq -e ".services | type == \"object\" and (has(\"dev-proxy\") | not)" >/dev/null && echo no-preview' |
+    grep -qx no-preview || die "release worker retained personal proxy"
   # Open only the authenticated T3 front after reidentifying the fork. No dev URLs.
   if can expose; then api expose "$name"; fi
-elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ]; then
+elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ] && grep -qx previews=yes <<<"$state"; then
   # The template and release workers never receive public preview links.
   "$SPRITES_HERE/sprite-dev-open" "$name" >&2 || die "preview not opened; run sprite-dev-open $name"
 fi

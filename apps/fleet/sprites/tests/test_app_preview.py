@@ -72,6 +72,13 @@ echo '{"url":"https://disposable.example"}' """)
                          {"apps/site/delete.ts": None, "apps/site/add.ts": b"content",
                           "apps/site/package.json": b'{"changed":true}'})
 
+    def test_index_deletion_never_syncs_ignored_replacement(self):
+        self.git("rm", "--cached", "apps/site/delete.ts")
+        (self.repo / ".git/info/exclude").write_text("apps/site/delete.ts\n")
+        (self.app / "delete.ts").write_text("private content")
+        self.assertEqual(self.invoke(), "https://disposable.example")
+        self.assertEqual(json.loads((self.home / "request").read_text())["files"], {"apps/site/delete.ts": None})
+
     def test_unsafe_inputs_do_not_reach_runner(self):
         for name, data in [(".env.local", "x"), ("secret.json", "{}"), ("bad.ts", "token='example-test-token'"),
                            ("bin.ts", "a\0b"), ("huge.ts", "x" * 1048576)]:
@@ -90,6 +97,14 @@ echo '{"url":"https://disposable.example"}' """)
             self.assertNotEqual(r.returncode, 0)
             self.assertFalse((self.home / "mutated").exists())
             self.assertFalse((self.bin / "app-preview").exists())
+
+    def test_routine_bundle_keeps_existing_proxy_and_scratch(self):
+        self.program("sprite-env", 'test "$2" = list || touch "$HOME/mutated"\ncat "$HOME/state"')
+        (self.home / "state").write_text(json.dumps({"services": {"dev": {}, "dev-proxy": {}}}))
+        subprocess.run([HERE / "preview-install.sh", "bundle", HERE], env=self.env,
+                       check=True, capture_output=True, timeout=10)
+        self.assertFalse((self.home / "mutated").exists())
+        self.assertFalse((self.bin / "app-preview").exists())
 
     def test_audited_scratch_server_keeps_its_port_and_service(self):
         self.program("sprite-env", """

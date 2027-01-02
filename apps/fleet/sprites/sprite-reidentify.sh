@@ -64,10 +64,6 @@ done
 printf '%s\n' "$name" > "$HOME/.sprite-name"
 # The guard reads the lease name and capacity only at startup.
 if [ -n "$lease_ram" ]; then
-  # A fork can inherit the template's cold proxy. A worker only serves loopback.
-  if timeout 20 sprite-env services list | grep -q '"dev-proxy"'; then
-    timeout 20 sprite-env services delete dev-proxy >/dev/null
-  fi
   printf '%s\n' "$lease_ram" > "$HOME/.lease-ram-gb"
   timeout 25 sprite-env services restart memguard >/dev/null 2>&1 || { echo "memory guard restart failed"; exit 1; }
 fi

@@ -38,6 +38,15 @@ check_idle() {
       { echo "held: unknown devreaper" >&2; exit 1; }
   fi
 }
+# A routine bundle refresh can rotate tools and credentials while a previously
+# migrated machine still has a selection or retained scratch services. Never stop them.
+if [ "$mode" = bundle ]; then
+  if has dev-proxy && ! (check_idle); then
+    echo "keeping existing preview services; update separately once drained"
+    exit 0
+  fi
+  mode=install
+fi
 check_idle
 [ "$mode" != check ] || { echo "ready: no conflicting preview"; exit 0; }
 [ "$mode" = install ]

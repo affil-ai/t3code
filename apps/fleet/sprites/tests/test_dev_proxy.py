@@ -41,8 +41,8 @@ const server = http.createServer((req,res)=>{
   req.on("end",()=>res.end(JSON.stringify({
     pid: process.pid, worker: worker.pid, args: process.argv.slice(2), dir: process.cwd(),
     path: req.url, body, options: e.NODE_OPTIONS, leaked: !!e.TEST_PRIVATE_TOKEN,
-    urls: [e.CONVEX_URL,e.NEXT_PUBLIC_CONVEX_URL,e.OFFICE_AUTH_CONVEX_URL,e.AFFIL_CONVEX_URL],
-    sites: [e.NEXT_PUBLIC_CONVEX_SITE_URL,e.CONVEX_SITE_URL,e.OFFICE_AUTH_CONVEX_SITE_URL],
+    urls: [e.CONVEX_URL,e.NEXT_PUBLIC_CONVEX_URL,e.EXAMPLE_API_URL],
+    sites: [e.NEXT_PUBLIC_CONVEX_SITE_URL,e.CONVEX_SITE_URL,e.EXAMPLE_SITE_URL],
     deployment: e.CONVEX_DEPLOYMENT
   })));
 });
@@ -106,6 +106,12 @@ class Proxy(unittest.TestCase):
             pass
 
     def test_selection_is_local_cold_and_exclusive(self):
+        program(self.home / ".local/bin/app-preview-target", """#!/usr/bin/python3 -I
+import json, sys
+assert sys.argv[1] == 'environment'
+url = sys.argv[2]
+print(json.dumps({'EXAMPLE_API_URL': url, 'EXAMPLE_SITE_URL': url.replace('.cloud', '.site')}))
+""")
         self.boot()
         self.assertEqual(self.request(503), b"Preview unavailable\n")
         self.assertEqual((self.home / ".local/state/dev-proxy/control.sock").stat().st_mode & 0o777, 0o600)
@@ -123,7 +129,7 @@ class Proxy(unittest.TestCase):
         self.assertEqual(results, [first] * 4)
         self.assertEqual((self.home / "launches").read_text().splitlines(), [str(first["pid"])])
         self.assertFalse(first["leaked"])
-        self.assertEqual(first["urls"], [url] * 4)
+        self.assertEqual(first["urls"], [url] * 3)
         self.assertEqual(first["sites"], [url.replace(".cloud", ".site")] * 3)
         self.assertEqual(first["deployment"], "dev:dev-example-123")
         self.assertEqual(first["path"], "/stop?x=1")

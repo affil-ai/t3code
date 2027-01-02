@@ -179,7 +179,9 @@ class Fly(Base):
             self.answer("PUT", path, (200, "{}"))
             self.assertEqual(self.cli("expose", "ok-a", "dev").returncode, 0)
             result = self.bodies("PUT")[-1][1]["url_settings"]["services"]
-            self.assertEqual(result, {"dev-proxy": {"auth": "public"}, "dev3": {"auth": "public"}, **legacy})
+            self.assertEqual(result, {"dev-proxy": {"auth": "public"}, **legacy})
+        self.assertEqual(self.cli("expose", "ok-a", "dev", "reserved").returncode, 0)
+        self.assertEqual(self.bodies("PUT")[-1][1]["url_settings"]["services"]["dev3"]["auth"], "public")
 
     def test_configure_expose_fork(self):
         path = "/v1/sprites/ok-a"

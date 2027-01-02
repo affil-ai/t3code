@@ -255,10 +255,10 @@ async function main([cmd, ...args]) {
       return 0;
     }
     case "expose": {
-      const [name, what = "t3"] = args;
+      const [name, what = "t3", reservation] = args;
       if (what !== "t3" && what !== "dev") throw new Error("expose <name> [t3|dev]");
       const expose = need("expose");
-      await expose({ name, dev: what === "dev", approved: approve("change", name) });
+      await expose({ name, dev: what === "dev", reservation, approved: approve("change", name) });
       return 0;
     }
     case "run": {

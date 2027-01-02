@@ -112,18 +112,16 @@ def settings(app, url):
 
 def snapshot(tmp, sha, app, include):
     project = fleet()["project"]
-    repo = Path.home() / project["dir"]
+    # The operator checkout may contain unpublished commits. Only archive objects a fresh
+    # repository obtained from the configured remote, even for a broker-supplied SHA.
+    remote = project["repo"]
+    require(remote.startswith("https://"), "preview base unavailable")
+    repo = tmp / "base.git"
     git = ("git", "--no-replace-objects")
-    try:
-        kind = run(*git, "-C", repo, "cat-file", "-t", sha)
-    except subprocess.CalledProcessError:
-        # Never update the primary checkout or accept a repository from the guest.
-        remote = project["repo"]
-        require(remote.startswith("https://"), "preview base unavailable")
-        repo = tmp / "base.git"
-        run(*git, "init", "--bare", repo)
-        run(*git, "-C", repo, "fetch", "--no-tags", "--depth=1", "--no-recurse-submodules", remote, sha)
-        kind = run(*git, "-C", repo, "cat-file", "-t", sha)
+    run(*git, "init", "--bare", repo)
+    run(*git, "-C", repo, "fetch", "--no-tags", "--depth=1", "--no-recurse-submodules", remote, sha,
+        timeout=240)
+    kind = run(*git, "-C", repo, "cat-file", "-t", sha)
     require(kind == "commit", "preview needs an exact commit")
     path = tmp / "base.tar"
     optional = run(*git, "-C", repo, "ls-tree", "--name-only", sha, "--", "packages", "patches")

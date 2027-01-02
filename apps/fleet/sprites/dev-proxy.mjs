@@ -54,13 +54,30 @@ function convex(url) {
   return {
     CONVEX_URL: url,
     NEXT_PUBLIC_CONVEX_URL: url,
-    AFFIL_CONVEX_URL: url,
-    OFFICE_AUTH_CONVEX_URL: url,
     NEXT_PUBLIC_CONVEX_SITE_URL: site,
     CONVEX_SITE_URL: site,
-    OFFICE_AUTH_CONVEX_SITE_URL: site,
     CONVEX_DEPLOYMENT: "dev:" + new URL(url).hostname.split(".")[0],
   };
+}
+
+// Deployment-specific routing overrides live with the verified target hook. Read them
+// again at each wake so an installed safety policy also covers an idle selection.
+function routing(url) {
+  const hook = path.join(HOME, ".local/bin/app-preview-target");
+  if (!fs.existsSync(hook)) return {};
+  const result = spawnSync(hook, ["environment", url ?? ""], {
+    timeout: 3000,
+    encoding: "utf8",
+    env: { HOME, PATH },
+    maxBuffer: 8192,
+  });
+  if (result.status !== 0) throw Error();
+  const values = JSON.parse(result.stdout);
+  const allowed = new Set(["", "http://127.0.0.1:9", url, url?.replace(/\.cloud$/, ".site")]);
+  for (const [key, value] of Object.entries(values)) {
+    if (!/^[A-Z][A-Z0-9_]*_(URL|DOMAIN|HOST)$/.test(key) || !allowed.has(value)) throw Error();
+  }
+  return values;
 }
 
 function removeGroup(group) {
@@ -152,7 +169,7 @@ function tree(run) {
       children.get(Number(parent)).push(pid);
       if (
         Number(session) === run.pid ||
-        (Number(parent) <= 1 &&
+        ((!run.pid || Number(parent) <= 1) &&
           fs
             .readFileSync(base + "/environ", "utf8")
             .split("\0")
@@ -261,7 +278,8 @@ export async function serve({ host = "0.0.0.0", port = 3401, idleMs = 15 * 60_00
   }
 
   async function wake() {
-    if (!target || closing || current?.stopping) throw Error();
+    if (!target || closing) throw Error();
+    if (current?.stopping) await evict(current);
     if (!current) {
       const { dir, mode, limitMiB, url } = target;
       const stat = fs.statSync(dir);
@@ -272,6 +290,7 @@ export async function serve({ host = "0.0.0.0", port = 3401, idleMs = 15 * 60_00
         (mode === "start" && buildId(dir) !== target.build)
       )
         throw Error();
+      const routes = routing(url);
       const reservation = net.createServer((socket) => socket.destroy());
       const port = await listen(reservation, 0, loopback);
       reservation.close();
@@ -303,6 +322,7 @@ export async function serve({ host = "0.0.0.0", port = 3401, idleMs = 15 * 60_00
           NEXT_TELEMETRY_DISABLED: "1",
           DISABLE_TURBOPACK_DISK_CACHE: "1",
           ...convex(url),
+          ...routes,
         },
       });
       const run = {

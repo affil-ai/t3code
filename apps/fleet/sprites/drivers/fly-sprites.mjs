@@ -222,7 +222,7 @@ export default async function open({ config, fleet }) {
       ])
         await write("POST", `${path(name)}/${verb}`, body, name, approved).catch(() => {});
     };
-    driver.expose = async ({ name, dev, approved }) => {
+    driver.expose = async ({ name, dev, reservation, approved }) => {
       const auth = "public";
       let settings = { auth };
       if (dev) {
@@ -235,7 +235,7 @@ export default async function open({ config, fleet }) {
         if (before.status !== 200 || before.json?.name !== name || !before.json.url_settings)
           throw new Error("cannot verify existing service policies");
         const services = { ...before.json.url_settings.services, "dev-proxy": { auth } };
-        if (fleet.reserveReceiver) services.dev3 ??= { auth };
+        if (fleet.reserveReceiver && reservation === "reserved") services.dev3 = { auth };
         settings = { services };
       }
       return write("PUT", path(name), { url_settings: settings }, name, approved);
