@@ -50,6 +50,7 @@ const DEFAULTS = {
   requiredHooks: [],
   gateOnly: [],
   publicDevUrls: false,
+  reserveReceiver: false,
   agentPackages: ["@anthropic-ai/claude-code", "@openai/codex"],
   project: {
     repo: "",

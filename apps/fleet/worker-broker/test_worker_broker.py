@@ -5,7 +5,9 @@ loopback, calls a provider API or reads this machine's own settings, leases or T
   python3 -I -B -m unittest discover -s apps/fleet/worker-broker -p 'test_*.py'
 """
 
+import hashlib
 import http.server
+import io
 import json
 import os
 import re
@@ -16,6 +18,7 @@ import tempfile
 import threading
 import types
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -682,6 +685,7 @@ class TestRegistry(unittest.TestCase):
         origin = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
         for server in (target, origin):
             threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
         req = urllib.request.Request(f"http://127.0.0.1:{origin.server_port}/__file",
                                      headers={"Authorization": "Bearer hold-key"})
@@ -842,6 +846,162 @@ class TestEndToEnd(Base):
         self.assertEqual(len(self.fake.calls), 1)
 
 
+class TestPreviews(Base):
+    def setUp(self):
+        super().setUp()
+        self.cfg["previewSprite"] = "/example/preview-sprite"
+        self.payload = {"sha": SHA, "app": "apps/web", "convex": "https://dev-1.convex.cloud",
+                        "files": {"apps/web/new.ts": "Y29udGVudA==", "apps/web/old.ts": None}}
+        self.body = json.dumps(self.payload).encode()
+        self.result = {"url": "https://preview.machines.example", "expiresAt": wb.iso(self.fake.t + 300)}
+        self.fake.fetch_preview = mock.Mock(return_value=self.body)
+        self.fake.preview_leases = mock.Mock(return_value={})
+        self.fake.preview_sprite = mock.Mock(return_value=(0, json.dumps(self.result)))
+
+    def create(self, thread=T1, body=None):
+        return self.request("preview-create", thread, previewSha256=hashlib.sha256(body or self.body).hexdigest())
+
+    def test_cli_round_trip_at_limit_and_stop_leave_release_worker_intact(self):
+        root = self.root / "client"
+        self.fake.client_roots[SPRITE_A.name] = root
+        self.fake.t = wb.time.time()
+        self.result["expiresAt"] = wb.iso(self.fake.t + 300)
+        self.fake.preview_sprite.side_effect = [(0, json.dumps({**self.result, "debug": "private"})),
+                                                (0, json.dumps({"verifiedAbsent": True}))]
+        body = self.body.ljust(1 << 20)
+        owner = wb.owner_of(ENV_A, T1)
+        self.fake.leases[owner] = {"name": WORKER_NAME}
+
+        def fetch(sprite, rid):
+            path = root / f"preview-{rid}.json"
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertLess((root / "outbox.json").stat().st_size, 1024)
+            return path.read_bytes()
+
+        self.fake.fetch_preview.side_effect = fetch
+        wait = client.wait
+
+        def round_trip(*args):
+            self.tick()
+            return wait(*args, sleep=lambda _: self.fail("Missing answer"))
+
+        with mock.patch.object(client, "load_config", return_value={**CLIENT, "root": str(root)}), \
+                mock.patch.object(client, "not_a_worker"), mock.patch.object(client, "wait", round_trip), \
+                mock.patch.dict(os.environ, T3CODE_THREAD_ID=T1), \
+                mock.patch("sys.stdin", buffer=io.BytesIO(body)):
+            for command, result in (("create", self.result), ("stop", {"stopped": True})):
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(client.main(["preview", command]), 0)
+                    self.assertEqual(json.loads(output.getvalue()), result)
+                self.assertFalse(list(root.glob("preview-*.json")))
+        self.assertEqual(self.fake.preview_sprite.call_args_list, [
+            mock.call(owner, "create", body, wb.TIMEOUTS["preview-create"]),
+            mock.call(owner, "stop", b"", wb.TIMEOUTS["preview-stop"])])
+        self.assertEqual(self.fake.leases[owner]["name"], WORKER_NAME)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.owners(), {})
+        with self.assertRaises(client.Usage):
+            client.read_preview(io.BytesIO(body + b" "))
+
+    def test_unverified_disabled_or_changed_request_cannot_reach_runner(self):
+        self.cfg["previewSprite"] = ""
+        disabled = self.create()
+        self.outbox(SPRITE_A, disabled)
+        self.tick()
+        self.assertEqual(self.answer(SPRITE_A, disabled["id"])["state"], "refused")
+        self.cfg["previewSprite"] = "/example/preview-sprite"
+        self.outbox(SPRITE_A, self.create(T3B), self.request("preview-stop", T3B), self.create() | {"argv": ["other"]})
+        self.tick()
+        self.fake.fetch_preview.assert_not_called()
+        req = self.create()
+        self.fake.fetch_preview.return_value = b"{}"
+        self.outbox(SPRITE_A, req)
+        self.tick()
+        self.assertEqual(self.answer(SPRITE_A, req["id"])["state"], "refused")
+        self.fake.preview_sprite.assert_not_called()
+        self.fake.fetch_preview.return_value = self.body
+        good = self.create()
+        self.outbox(SPRITE_A, good)
+        self.tick()
+        self.outbox(SPRITE_A, good, {**good, "previewSha256": "a" * 64})
+        self.outbox(SPRITE_B, {**good, "thread": T3B})
+        self.tick()
+        self.fake.preview_sprite.assert_called_once()
+        self.assertEqual(self.answer(SPRITE_B, good["id"])["state"], "refused")
+        self.assertIn("replay-ignored", [event for event, _ in self.events])
+
+    def test_app_without_convex_and_interrupted_client_cleanup(self):
+        root = self.root / "client"
+        self.fake.client_roots[SPRITE_A.name] = root
+        body = json.dumps({**self.payload, "app": "apps/other", "convex": "", "files": {}}).encode()
+        self.fake.fetch_preview.return_value = body
+        req = self.request("preview-create")
+        client.submit(req, CLIENT, root, body)
+        self.tick()
+        self.assertEqual(client.answer(req["id"], root)["result"], self.result)
+        client.submit(self.request("preview-stop"), CLIENT, root)
+        self.assertFalse(list(root.glob("preview-*.json")))
+
+    def test_bad_payloads_and_runner_diagnostics_are_never_logged_or_returned(self):
+        for body in (self.body.ljust((1 << 20) + 1), b"[]", b"not json",
+                     *(json.dumps({**self.payload, **bad}).encode() for bad in (
+                         {"sha": "main"}, {"convex": "https://dev.convex.cloud.example"},
+                         {"files": {"../outside": None}}, {"files": {"a": "bad base64"}}, {"owner": T2}))):
+            self.fake.fetch_preview.return_value = body
+            self.outbox(SPRITE_A, self.create(body=body))
+            self.tick()
+        self.fake.preview_sprite.assert_not_called()
+        self.fake.fetch_preview.return_value = self.body
+        for rc in (1, 0):
+            self.fake.preview_sprite.return_value = (rc, json.dumps({"debug": self.payload}))
+            req = self.create()
+            self.outbox(SPRITE_A, req)
+            self.tick()
+            self.assertEqual(self.answer(SPRITE_A, req["id"])["state"], "failed")
+        state = "".join(p.read_text() for p in (self.root / "state").rglob("*") if p.is_file())
+        self.assertNotIn("Y29udGVudA==", state + str(self.fake.puts) + str(self.events))
+
+    def test_preview_budget_counts_inflight_direct_and_unreaped_leases(self):
+        self.cfg["maxPreviewsTotal"] = 2
+        leases = self.fake.preview_leases.return_value
+        leases["host.json"] = "local"
+        started, finish = threading.Event(), threading.Event()
+
+        def hold(*_):
+            started.set()
+            finish.wait(5)
+            return 0, json.dumps(self.result)
+
+        self.fake.preview_sprite.side_effect = hold
+        self.outbox(SPRITE_A, self.create())
+        self.broker.tick(SPRITES)
+        try:
+            self.assertTrue(started.wait(5))
+            other = self.create(T3B)
+            self.outbox(SPRITE_B, other)
+            self.broker.tick(SPRITES)
+            self.assertEqual(self.answer(SPRITE_B, other["id"])["state"], "refused")
+        finally:
+            finish.set()
+            self.broker.drain()
+        leases[wb.lease_file(wb.owner_of(ENV_A, T1))] = ENV_A
+        leases.pop("host.json")
+        self.broker = self.new_broker()
+        self.fake.t += 301
+        second = self.create(T2)
+        self.outbox(SPRITE_A, second)
+        self.tick()
+        self.assertEqual(self.answer(SPRITE_A, second["id"])["state"], "refused")
+        self.fake.preview_sprite.assert_called_once()
+        # Stop still runs while full and must confirm that the lease is gone.
+        stop = self.request("preview-stop")
+        self.outbox(SPRITE_A, stop)
+        self.tick()
+        self.assertEqual(self.answer(SPRITE_A, stop["id"])["state"], "failed")
+        leases.clear()
+        self.assertIsNone(self.broker.preview_budget(SPRITE_A))
+
+
 class TestSettings(unittest.TestCase):
     def test_example_is_complete_but_disabled(self):
         cfg = wb.load_config(HERE / "config.example.json")
@@ -865,6 +1025,7 @@ class TestSettings(unittest.TestCase):
 
     def test_invalid_settings_are_named(self):
         cases = [
+            ({"previewSprite": "relative"}, "previewSprite"),
             ({"permanentPrefix": "temp-", "workerPrefix": "temp-worker-"}, "must not overlap"),
             ({"permanentPrefix": ".*-"}, "permanentPrefix"),
             ({"labels": {"other-a": "maya"}}, "labels"),
@@ -1265,6 +1426,32 @@ class TestDeployment(unittest.TestCase):
         self.write(".config/sprites/release-leases/" + wb.lease_file(owner), "{}")
         self.assertEqual((live.lease_exists(owner), live.lease_count()), (True, 1))
         self.assertEqual([s.name for s in wb.live_sprites(live.cfg)], ["member-a"])
+
+    def test_preview_runner_uses_stdin_and_verified_owner(self):
+        runner = self.write("preview-sprite", """#!/usr/bin/python3 -I
+import json, os, sys
+print(json.dumps([os.environ["T3CODE_THREAD_ID"], sys.argv[1:], sys.stdin.read()]))
+""", 0o700)
+        live = self.live(previewSprite=str(runner))
+        owner = wb.owner_of(ENV_A, T1)
+        lease = wb.lease_file(owner)
+        self.write(".config/sprites/preview-leases/" + lease, json.dumps({"origin": ENV_A}))
+        self.assertEqual(live.preview_leases(), {lease: ENV_A})
+        rc, out = live.preview_sprite(owner, "create", b'{"body":"stdin only"}', 10)
+        self.assertEqual((rc, json.loads(out)), (0, [owner, ["create"], '{"body":"stdin only"}']))
+
+    def test_preview_pull_is_bounded_and_authenticated_like_the_outbox(self):
+        live = self.live()
+        rid = "a" * 32
+        with mock.patch.object(wb.OPENER, "open") as opening:
+            live.fetch_preview(SPRITE_A, rid)
+            req = opening.call_args.args[0]
+            self.assertEqual((req.type, req.host), ("https", SPRITE_A.host))
+            self.assertEqual(req.get_header("Authorization"), "Bearer fake-hold")
+            query = wb.urllib.parse.parse_qs(wb.urllib.parse.urlsplit(req.full_url).query)
+            self.assertEqual(query, {"root": [live.cfg["remoteRoot"]], "path": [f"preview-{rid}.json"],
+                                     "max": [str(1 << 20)]})
+            opening.return_value.__enter__.return_value.read.assert_called_once_with((1 << 20) + 1)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,10 @@ if isinstance(d,list): print({x["name"]:x for x in d}.get("t3-front",{}).get("en
 else: print(((d.get("services",{}).get("http") or {}).get("process") or {}).get("env",{}).get("PUBLIC_HOST",""))' 2>/dev/null; }
 
 names=(t3 "$FRONT" memguard autosync)
-[ "$FRONT" != http ] || names+=(devreaper)
+if [ "$FRONT" = http ] && [[ "$(cat "$HOME/.sprite-name")" != v2-release-* ]]; then
+  names+=(dev-proxy)
+  check "app-preview" "command installed" test -x "$HOME/.local/bin/app-preview"
+fi
 for s in "${names[@]}"; do
   st="$(svc "$s")"
   # t3-serve.sh hands over to `t3 serve`, so on Sprites 2 its definition's argv is not the live
@@ -72,7 +75,6 @@ if . "$fleet/guest.env" 2>/dev/null && [ -n "$FLEET_PROJECT_DIR" ]; then
   [ "$branch" = "$FLEET_PROJECT_BRANCH" ] && ok "project checkout" "on $branch" || bad "project checkout" "branch '${branch:-none}', want '$FLEET_PROJECT_BRANCH'"
 else bad "guest settings" "missing; run sprite-new again"; fi
 check "memguard" "script installed" test -x "$HOME/.local/bin/sprite-memguard"
-check "dev-url" "command installed" test -x "$HOME/.local/bin/dev-url"
 free_gb="$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)"
 [ "${free_gb:-0}" -ge 10 ] && ok disk "${free_gb} GB free" || bad disk "${free_gb} GB free"
 ok "machine" "$(nproc) CPUs, $(awk '/MemTotal/{printf "%.1f", $2/1048576}' /proc/meminfo) GB memory"

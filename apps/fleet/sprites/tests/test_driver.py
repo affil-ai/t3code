@@ -171,6 +171,16 @@ class Fly(Base):
         self.answer("DELETE", "/v1/sprites/ok-a", (500, "{}"))
         self.assertEqual(self.cli("delete", "ok-a").returncode, 2)
 
+    def test_expose_preserves_legacy_policies(self):
+        path = "/v1/sprites/ok-a"
+        self.settings(autoApprovePrefix="ok-", reserveReceiver=True)
+        for legacy in ({"dev": {"auth": "public"}}, {"dev3": {"auth": "sprite"}}):
+            self.answer("GET", path, (200, {"name": "ok-a", "url_settings": {"services": legacy}}))
+            self.answer("PUT", path, (200, "{}"))
+            self.assertEqual(self.cli("expose", "ok-a", "dev").returncode, 0)
+            result = self.bodies("PUT")[-1][1]["url_settings"]["services"]
+            self.assertEqual(result, {"dev-proxy": {"auth": "public"}, "dev3": {"auth": "public"}, **legacy})
+
     def test_configure_expose_fork(self):
         path = "/v1/sprites/ok-a"
         self.answer("PUT", path, (200, "{}"))

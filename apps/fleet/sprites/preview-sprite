@@ -1,0 +1,343 @@
+#!/usr/bin/python3 -I
+"""One disposable, auto-idling Next.js preview per origin. Run reap from the host keeper."""
+
+import base64
+import fcntl
+import functools
+import hashlib
+import io
+import json
+import os
+import re
+import runpy
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CFG = Path.home() / ".config/sprites"
+LEASES = CFG / "preview-leases"
+TTL = 3 * 3600
+MIB = 1 << 20
+SIZE = {"auto_idle": True, "max_cpus": 4, "max_ram_gb": 8}
+# Only installed host utilities and config are trusted. Never inherit driver, Git or Node overrides.
+ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(Path.home()), "GIT_TERMINAL_PROMPT": "0"}
+
+
+class Failure(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Failure(message)
+
+
+def run(*args, timeout=90, **env):
+    # Provider responses, application logs and credentials never reach the caller.
+    result = subprocess.run(args, env={**ENV, **env}, cwd="/", stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=timeout, check=True)
+    return result.stdout.decode().strip()
+
+
+def api(*args, name=""):
+    return run("node", HERE / "sprite-api.mjs", *args, SPRITES_API_CONFIG=str(CFG / "api-v2.json"),
+               SPRITE_NAME=name)
+
+
+@functools.cache
+def fleet():
+    return json.loads(api("config", "json"))
+
+
+def source_path(path, app, include=()):
+    parts = path.split("/")
+    if not all(p and not p.startswith(".") and p.lower() not in
+               ("node_modules", "infra", "drizzle", "source-grids") for p in parts):
+        return False
+    if path.startswith(app + "/services/"):
+        return False
+    if re.search(r"[\\\x00-\x1f\x7f]|\.(pem|p12|pfx|key|jks|keystore|db|sqlite|env)$|"
+                 r"(^|/)(credentials|service.account|secrets?)([.-]|$)", path, re.I):
+        return False
+    return (path.startswith((app + "/", "packages/", "patches/")) or path in include or
+            path in ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"))
+
+
+def request(raw):
+    require(len(raw) <= MIB, "preview request exceeds 1 MiB")
+    data = json.loads(raw)
+    require(isinstance(data, dict) and set(data) == {"app", "sha", "files", "convex"},
+            "invalid preview request")
+    app, sha, files, url = (data[k] for k in ("app", "sha", "files", "convex"))
+    require(re.fullmatch("apps/[a-z0-9-]+", app) and re.fullmatch("[0-9a-f]{40}", sha)
+            and isinstance(files, dict) and len(files) <= 256
+            and re.fullmatch(r"(?:https://[a-z0-9-]+\.convex\.cloud)?", url), "invalid preview request")
+    client = runpy.run_path(str(HERE / "app-preview"))
+    for path, body in files.items():
+        require(source_path(path, app) and client["safe_path"](path, app), "unsupported preview file")
+        if body is not None:
+            payload = base64.b64decode(body, validate=True)
+            payload.decode("utf-8")
+            require(b"\0" not in payload and not client["SECRET"].search(payload),
+                    "binary or credential-like content in overlay")
+            files[path] = payload
+    return data
+
+
+def settings(app, url):
+    try:
+        policy = json.loads(run(Path(fleet()["hooksDir"]) / "preview-policy", app, url))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Failure("could not verify the app's development target") from None
+    env, include = policy["env"], policy["include"]
+    require(isinstance(include, list) and all(re.fullmatch(r"scripts/[a-zA-Z0-9_-]+\.mjs", path)
+                                              for path in include), "invalid preview source selection")
+    site = url.removesuffix(".cloud") + ".site" if url else ""
+    require(isinstance(env, dict) and all(
+        re.fullmatch("[A-Z][A-Z0-9_]*_(URL|DOMAIN)", key) and value in (url, site, "http://127.0.0.1:9")
+        for key, value in env.items()), "invalid preview policy")
+    if url:
+        env.update(CONVEX_URL=url, NEXT_PUBLIC_CONVEX_URL=url, CONVEX_SITE_URL=site,
+                   NEXT_PUBLIC_CONVEX_SITE_URL=site)
+    return [f"{key}={value}" for key, value in env.items()], include
+
+
+def snapshot(tmp, sha, app, include):
+    project = fleet()["project"]
+    repo = Path.home() / project["dir"]
+    git = ("git", "--no-replace-objects")
+    try:
+        kind = run(*git, "-C", repo, "cat-file", "-t", sha)
+    except subprocess.CalledProcessError:
+        # Never update the primary checkout or accept a repository from the guest.
+        remote = project["repo"]
+        require(remote.startswith("https://"), "preview base unavailable")
+        repo = tmp / "base.git"
+        run(*git, "init", "--bare", repo)
+        run(*git, "-C", repo, "fetch", "--no-tags", "--depth=1", "--no-recurse-submodules", remote, sha)
+        kind = run(*git, "-C", repo, "cat-file", "-t", sha)
+    require(kind == "commit", "preview needs an exact commit")
+    path = tmp / "base.tar"
+    optional = run(*git, "-C", repo, "ls-tree", "--name-only", sha, "--", "packages", "patches")
+    roots = [root for root in ("packages", "patches") if root in optional.splitlines()]
+    run(*git, "-C", repo, "archive", "--format=tar", "-o", path, sha, "--", app, *roots,
+        "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", *include)
+    return path
+
+
+def bundle(tmp, app, sha, files, include, **_):
+    # Rebuild a regular-file-only archive. No host checkout, Git metadata, symlinks or dotenv files.
+    dest = tmp / "preview.tar.gz"
+    with tarfile.open(snapshot(tmp, sha, app, include)) as src, tarfile.open(dest, "w:gz", compresslevel=3) as out:
+        def add(name, size, stream, mode=0o644):
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = size, mode & 0o755
+            out.addfile(entry, stream)
+        for item in src:
+            if item.isfile() and item.name not in files and source_path(item.name, app, include):
+                add(item.name, item.size, src.extractfile(item), item.mode)
+        for name, payload in files.items():
+            if payload is not None:
+                add(name, len(payload), io.BytesIO(payload))
+    require(dest.stat().st_size <= 64 * MIB, "preview source exceeds 64 MiB")
+    return dest
+
+
+def save(path, lease):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        json.dump(lease, f)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def identity():
+    owner = os.environ.get("T3CODE_THREAD_ID", "")
+    require(re.fullmatch(r"[!-~]{1,2048}", owner), "missing preview owner")
+    origin = "local"
+    if owner.startswith("broker:"):
+        require(re.fullmatch("broker:[^:]+:.+", owner), "missing preview origin")
+        origin = owner.split(":", 2)[1]
+    return LEASES / (hashlib.sha256(owner.encode()).hexdigest() + ".json"), origin
+
+
+def reserve(path, origin):
+    with (LEASES / ".budget").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        leases = [json.loads(p.read_text()) for p in LEASES.glob("*.json")]
+        require(not path.exists() and all(l["origin"] != origin for l in leases),
+                "this origin already has a preview; stop it from its owning thread")
+        require(len(leases) < 4, "preview fleet full")
+        lease = dict(origin=origin, name="v2-preview-" + secrets.token_hex(10),
+                     label="preview-" + secrets.token_hex(12), expires=int(time.time()) + TTL,
+                     phase="preparing")
+        save(path, lease)
+        return lease
+
+
+def inspect(lease):
+    name = lease["name"]
+    require(re.fullmatch("v2-preview-[a-f0-9]{20}", name), "invalid preview name")
+    answer = json.loads(api("raw", "GET", "/v1/sprites/" + name))
+    if answer["status"] == 404:
+        return None
+    require(answer["status"] == 200, "preview lookup failed")
+    record = answer["json"]
+    require(record["name"] == name and record.get("id") and record.get("labels") == [lease["label"]]
+            and record["id"] == lease.get("id", record["id"]), "preview identity changed")
+    return record
+
+
+def address(lease, public=False):
+    record = inspect(lease)
+    require(record and record.get("status") != "deleting" and not record.get("fork_depth")
+            and record.get("config", {}).get("auto_idle") is True
+            and all(record["config"].get(k) == v for k, v in SIZE.items())
+            and record.get("url_settings", {}).get("auth") == ("public" if public else "sprite"),
+            "unexpected preview configuration")
+    lease["id"] = record["id"]
+    url = record["url"].removesuffix("/")
+    require(re.fullmatch("https://" + lease["name"] + r"(?:-[a-z0-9-]+)?" +
+                         re.escape(fleet()["hostSuffix"]), url), "invalid preview URL")
+    return url
+
+
+def destroy(path, lease):
+    if lease["phase"] == "preparing":
+        path.unlink()
+        return
+    lease["phase"] = "deleting"
+    save(path, lease)
+    record = inspect(lease)
+    if not record and "id" not in lease:
+        # A lost create response may precede the first successful lookup.
+        require(time.time() >= lease["expires"] - TTL + 600, "preview creation still uncertain")
+    if record:
+        lease["id"] = record["id"]
+        save(path, lease)
+        if record.get("status") != "deleting":
+            api("delete", lease["name"])
+        for _ in range(20):
+            if inspect(lease) is None:
+                break
+            time.sleep(2)
+        else:
+            raise Failure("preview removal pending")
+    path.unlink()
+
+
+def start(name, archive, app, url, env):
+    # The existing text upload transport has bounded requests. Check the whole digest before extraction.
+    digest = hashlib.sha256()
+    chunk = archive.parent / "part"
+    with archive.open("rb") as stream:
+        index = 0
+        while data := stream.read(3 * 240 * 1024):
+            digest.update(data)
+            chunk.write_bytes(base64.b64encode(data))
+            api("put", name, f"preview-part-{index:04}", chunk, "600")
+            index += 1
+    api("script", name, HERE / "sprite-node.sh")
+    api("put", name, "preview-service.sh", HERE / "preview-service.sh", "700")
+    args = shlex.join([digest.hexdigest(), app, "NEXT_PUBLIC_APP_URL=" + url, "NEXT_PUBLIC_AUTH_URL=" + url, *env])
+    result = api("run", name, '"$HOME/preview-service.sh" init ' + args, "30")
+    require(result.endswith("started"), "preview service failed")
+    probe = ('if test -e "$HOME/failed"; then echo failed; else '
+             'curl -s -m 12 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/ || true; fi')
+    failures = 0
+    for _ in range(90):
+        status = api("run", name, probe, "20")
+        require(status != "failed", "preview install failed")
+        if re.fullmatch(r"[23]\d\d|401|403|404", status):
+            return
+        if re.fullmatch(r"5\d\d", status):
+            failures += 1
+            require(failures < 3, "preview returned a server error")
+        time.sleep(4)
+    raise Failure("preview did not become ready")
+
+
+def create(path, origin, data):
+    app = data["app"]
+    env, include = settings(app, data["convex"])
+    lease = reserve(path, origin)
+    name = lease["name"]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = bundle(Path(tmp), include=include, **data)
+            body = dict(name=name, labels=[lease["label"]], config=SIZE, url_settings={"auth": "sprite"})
+            lease["phase"] = "starting"
+            save(path, lease)
+            api("raw", "POST", "/v1/sprites", json.dumps(body), name=name)
+            url = address(lease)
+            save(path, lease)
+            start(name, archive, app, url, env)
+            require(address(lease) == url, "preview changed during setup")
+            api("expose", name)
+            require(address(lease, public=True) == url, "preview not exposed")
+            lease["phase"] = "ready"
+            save(path, lease)
+            return dict(url=url, expiresAt=datetime.fromtimestamp(lease["expires"], timezone.utc)
+                        .isoformat().replace("+00:00", "Z"))
+    except BaseException:
+        destroy(path, lease)
+        raise
+
+
+def operate(command, path, origin=None):
+    with path.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            require(command == "reap", "preview operation in progress")
+            return
+        if command == "create":
+            return create(path, origin, request(sys.stdin.buffer.read(MIB + 1)))
+        if path.exists():
+            lease = json.loads(path.read_text())
+            if command == "reap" and lease["phase"] == "ready" and lease["expires"] > time.time():
+                return
+            destroy(path, lease)
+        return {"verifiedAbsent": True}
+
+
+def main(command):
+    os.umask(0o077)
+    LEASES.mkdir(parents=True, exist_ok=True)
+    if command == "reap":
+        failures = removed = 0
+        for path in LEASES.glob("*.json"):
+            try:
+                if operate("reap", path):
+                    removed += 1
+            except Exception:
+                failures += 1
+        require(not failures, f"{failures} preview removals pending")
+        return {"reaped": removed}
+    require(command in ("create", "stop"), "usage: preview-sprite create|stop|reap")
+    return operate(command, *identity())
+
+
+def interrupt(*_):
+    raise Failure("preview interrupted")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGALRM, interrupt)
+    signal.alarm(900)
+    try:
+        print(json.dumps(main(sys.argv[1] if len(sys.argv) == 2 else "")))
+    except Failure as error:
+        sys.exit(str(error))
+    except Exception:
+        sys.exit("preview operation failed; check the base commit, policy and provider")

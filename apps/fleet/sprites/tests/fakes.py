@@ -70,7 +70,8 @@ def services():
         if verb == "create":
             if name in state: stop()  # Creating a service again replaces it.
             env = dict(pair.split("=", 1) for pair in option("--env").split(",") if pair)
-            state[name] = {"process": {"argv": [a for a in (option("--cmd"), option("--args")) if a], "env": env}, "home": str(home)}
+            argv = args[args.index("--")+1:] if "--" in args else [a for a in (option("--cmd"), option("--args")) if a]
+            state[name] = {"process": {"argv": argv, "env": env}, "home": str(home)}
             start()
         elif name not in state: sys.exit("no such service")
         elif verb == "delete": stop(); del state[name]

@@ -17,12 +17,22 @@ This folder works on its own: it needs Python 3 (tested with 3.14), Node for the
 worker status [PROFILE]            local pressure, and this thread's worker
 worker acquire [PROFILE] [--link]  lease; --link also links the worker to this Sprite's T3
 worker resize PROFILE | prepare SHA | run SHA -- COMMAND ... | gate PR SHA | wait | release
+worker preview create              read a preview request from stdin and print its URL and expiry
+worker preview stop                stop the current thread's isolated preview
 worker result [ID]                 an answer again
 ```
 
 Exit codes: 0 done; job actions pass the job's own code; 1 failed or refused; 64 usage or not configured; 75 still pending. Commands are stored and logged, so keep secrets out of them.
 
 With `--link`, the thread can call `delegate_task` with the `environmentId` and `projectId` from the answer. The broker removes the link after release.
+
+## Isolated previews
+
+To enable previews, set `previewSprite` to the absolute path of the [preview runner](../sprites/preview-sprite) and run its separate keeper. The broker counts pending creates and the runner's leases under `registryDir/preview-leases`, including expired leases until the keeper removes them. The defaults allow one per environment (`maxPreviewsPerEnvironment`) and four total (`maxPreviewsTotal`). Release workers have separate budgets.
+
+`worker preview create` reads up to 1 MiB of UTF-8 JSON containing a full commit `sha`, an `app` such as `apps/web`, a `convex` development origin (empty for apps without Convex), and `files` mapping up to 256 relative paths to base64 contents or `null` for deletion. The runner verifies the app and development target. Never include secrets.
+
+The client stages a private file beside the outbox. The broker verifies its digest and passes it to the runner on stdin. The client removes the file on a final answer or the next submission after completion. Creation returns `{url, expiresAt}` and stop returns `{"stopped":true}` after verified removal.
 
 ## Install
 

@@ -66,6 +66,6 @@ The driver covers the platform's API. The scripts that run inside a machine stil
   - `sprite-env services create NAME --cmd PATH [--args ARG] [--needs NAME] [--http-port N] --dir DIR --env K=V,K=V` starts a service that restarts with the machine. With `cluster_id`, creating it again replaces it.
   - `sprite-env services start|stop|restart|delete NAME`, and `sprite-env services list`, which prints `{"services": {NAME: {"process": {"argv": [], "env": {}}, "desired_state": "running"}}}`.
 - Processes started by `exec` may end soon after it returns. Long work runs as a service.
-- `dev-url` also uses the Sprites socket at `/.sprite/api.sock`. It is optional and off unless `publicDevUrls` is set.
+- `app-preview --hmr` also uses the Sprites socket at `/.sprite/api.sock`. It is optional and off unless `publicDevUrls` is set.
 
 `tests/fakes.py` has a complete stand-in for this list.

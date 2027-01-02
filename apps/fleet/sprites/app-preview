@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+"""Select an immutable deployment, an isolated preview, or the single local Next slot."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+BIN = Path.home() / ".local/bin"
+LIMIT = 1024 * 1024
+SOURCE = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".scss", ".json", ".md", ".mdx", ".svg"}
+SECRET = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY|(?:gh[pousr]_|github_pat_|sk_live_|AKIA|xox[baprs]-)[\w-]{12,}|(?:prod|dev|preview):[\w-]+\|[\w-]{12,}|(?:password|secret|api[_-]?key|token)\s*[:=]\s*['\"][^'\"]{8,}", re.I)
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit("app-preview: " + message)
+
+
+def run(*args, data=None, timeout=60):
+    return subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=True).stdout.decode().strip()
+
+
+def git(*args):
+    return run("git", *args)
+
+
+def paths(*args):
+    raw = subprocess.run(["git", *args], capture_output=True, check=True, timeout=60).stdout
+    return {os.fsdecode(name) for name in raw.split(b"\0") if name}
+
+
+def resolve_base(branch, head):
+    names = ["refs/heads/" + name for name in dict.fromkeys([branch, "dev", "main"]) if name]
+    refs = {ref: sha for sha, ref in (line.split() for line in git("ls-remote", "--heads", "origin", *names).splitlines())}
+    if branch and refs.get(names[0]) == head:
+        return head, True
+    for ref in names:
+        if ref not in refs:
+            continue
+        try:
+            return git("merge-base", head, refs[ref]), False
+        except subprocess.CalledProcessError:
+            continue
+    require(False, "fetch origin to make a pushed base available")
+
+
+def safe_path(name, app):
+    return (name.startswith((app + "/", "packages/")) and Path(name).suffix in SOURCE
+            and all(part and not part.startswith(".") and part != "node_modules" for part in name.split("/"))
+            and not re.search(r"[\\\x00-\x1f]|(?:credential|secret|token|password|\.pem|\.key)(?:[.-]|$)", name, re.I))
+
+
+def overlay(root, base, app, untracked, include):
+    selected = set(include)
+    require(selected <= untracked, "--include takes exact, non-ignored untracked paths from the repository root")
+    names = paths("diff", "--no-renames", "--name-only", "-z", base, "--") | selected
+    require(len(names) <= 256, "too many changed files, push a branch first")
+    files = {}
+    remaining = LIMIT
+    for name in sorted(names):
+        path = root / name
+        require(safe_path(name, app) and path.resolve() == path and path.is_relative_to(root),
+                "unsafe path, symlink or unsupported change, push a reviewed branch first")
+        if not path.exists():
+            files[name] = None
+            continue
+        require(path.is_file() and path.stat().st_size <= remaining, "unsupported file or preview exceeds 1 MiB")
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as stream:
+            content = stream.read(remaining + 1)
+        require(b"\0" not in content and not SECRET.search(content), "refusing binary or credential-like content")
+        content.decode("utf-8")
+        encoded = base64.b64encode(content).decode()
+        remaining -= len(encoded)
+        require(remaining >= 0, "preview exceeds 1 MiB")
+        files[name] = encoded
+    return files
+
+
+def preview_worker(action, payload=None):
+    args = [BIN / "worker", "preview"] if (Path.home() / ".sprite-name").exists() else [BIN / "preview-sprite"]
+    return json.loads(run(*args, action, data=payload, timeout=1560))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("app", help="app folder, status or stop")
+    parser.add_argument("worktree", nargs="?", default=".")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--share", action="store_true", help="use a disposable preview even for a clean branch")
+    mode.add_argument("--hmr", action="store_true", help="select the local development server")
+    mode.add_argument("--start", action="store_true", help="select an existing dev-only next build")
+    parser.add_argument("--include", action="append", default=[], metavar="PATH")
+    args = parser.parse_args()
+    identity = Path.home() / ".sprite-name"
+    require(not identity.exists() or not identity.read_text().strip().startswith("v2-release-"),
+            "leased workers serve loopback only")
+    proxy = ["node", BIN / "dev-proxy.mjs"]
+    if args.app in ("stop", "status"):
+        if args.share:
+            require(args.app == "stop", "only stop accepts --share")
+            preview_worker("stop")
+        else:
+            print(run(*proxy, args.app))
+        return
+    os.chdir(args.worktree)
+    root = Path(git("rev-parse", "--show-toplevel")).resolve()
+    folder = Path(args.app).resolve()
+    if not folder.is_dir() and "/" not in args.app:
+        folder = (root / "apps" / args.app).resolve()
+    require(folder.is_relative_to(root) and (folder / "package.json").is_file(), "choose an app in this worktree")
+    app = folder.relative_to(root).as_posix()
+    require(re.fullmatch(r"apps/[a-z0-9-]+", app), "choose an apps/<name> folder")
+    os.chdir(root)
+    head, branch = git("rev-parse", "HEAD"), git("branch", "--show-current")
+    target = BIN / "app-preview-target"
+    require(target.is_file(), "the fleet operator must install the app-preview-target hook")
+    if args.hmr or args.start:
+        services = json.loads(run("curl", "-fsS", "--unix-socket", "/.sprite/api.sock", "http://sprite.internal/services"))
+        service = services["services"]["dev-proxy"]
+        url = service["public_url"]
+        require(service["exposure"] == "public" and re.fullmatch(r"https://[a-z0-9.-]+/?", url),
+                "the personal proxy is not provisioned")
+        dev = run(target, "start" if args.start else "dev", app)
+        run(*proxy, "select", folder, *(["--start"] if args.start else []), *(["--convex-url", dev] if dev else []))
+    else:
+        base, pushed = resolve_base(branch, head)
+        untracked = paths("ls-files", "--others", "--exclude-standard", "-z")
+        if pushed and not args.share and not untracked and not git("status", "--porcelain"):
+            require(not args.include, "no untracked paths to include")
+            url = run(target, "vercel", app, head, branch, timeout=150)
+            require(git("rev-parse", "HEAD") == head and not git("status", "--porcelain"),
+                    "worktree changed while resolving deployment")
+        else:
+            dev = run(target, "dev", app)
+            files = overlay(root, base, app, untracked, args.include)
+            if untracked - set(args.include):
+                print("Unselected untracked files omitted. Use --include PATH for each needed file.", file=sys.stderr)
+            payload = json.dumps(dict(sha=base, app=app, files=files, convex=dev), separators=(",", ":")).encode()
+            require(len(payload) <= LIMIT, "preview exceeds 1 MiB")
+            url = preview_worker("create", payload)["url"]
+    require(re.fullmatch(r"https://[a-z0-9.-]+/?", url), "invalid preview URL")
+    print(url)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        sys.exit("app-preview: cannot verify this preview. Check origin, dev setup, fleet services and deployment readiness.")

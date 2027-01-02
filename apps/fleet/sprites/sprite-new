@@ -224,8 +224,8 @@ if is_lease "$name"; then
   # Open only the authenticated T3 front after reidentifying the fork. No dev URLs.
   if can expose; then api expose "$name"; fi
 elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ]; then
-  # The three dev server names open to the internet, so dev-url links need no Sprites login.
-  "$SPRITES_HERE/sprite-dev-open" "$name" >&2 || log "dev names not opened; run sprite-dev-open $name"
+  # The template and release workers never receive public preview links.
+  "$SPRITES_HERE/sprite-dev-open" "$name" >&2 || die "preview not opened; run sprite-dev-open $name"
 fi
 
 # 6. T3 answering on the public URL.

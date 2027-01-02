@@ -24,7 +24,7 @@ You need a main machine with T3 running (`t3 serve`), Linux, bash, Node 24, Pyth
 | `sprite-golden-refresh`                   | Updates the template and publishes a checkpoint for new forks                                                                                                                        |
 | `sprite-nightly --all`, `<name>`          | Moves idle sandboxes to the newest T3 nightly, [canary first](#t3-updates)                                                                                                           |
 | `sprite-rules <name>`                     | Runs the `rules` hook                                                                                                                                                                |
-| `sprite-dev-open <name>`                  | Opens the three dev ports. Refused unless `publicDevUrls` is true                                                                                                                    |
+| `sprite-dev-open <name>`                  | Opens the personal proxy. Refused unless `publicDevUrls` is true                                                                                                                     |
 | `sprite-api.mjs`                          | The platform calls, one at a time. Run it without arguments for the list                                                                                                             |
 
 `release-sprite` runs from a T3 thread, which owns at most one lease (`T3CODE_THREAD_ID`):
@@ -36,6 +36,16 @@ release-sprite release
 ```
 
 Jobs check out the pushed commit in a fresh worktree, run `project.install`, then the command. `acquire` needs the reaper, which removes interrupted, abandoned and idle leases: run `release-reaper.sh` under any service manager, or `install-sprites --reaper` if you use the `~/ops/services` keeper. `--nightly` does the same for T3 updates.
+
+## Application previews
+
+Use `app-preview apps/site [worktree]`. A clean branch must match its live origin tip and the deployment hook must verify the exact preview. A missing deployment fails closed. Dirty or unpushed edits and `--share` use a blank, auto-idling Sprite. Review the diff first. Include each untracked source file explicitly with `--include path`. The broker accepts up to 256 files and 1 MiB of JSON. No ignored files, credentials or production targets. Stop from the same thread with `app-preview stop --share`. The keeper reaps abandoned setups and expires every preview after three hours.
+
+For live editing on a personal Sprite, check `app-preview status`, coordinate any switch and use `--hmr`. Only one worktree owns port 3401. The first HTTP request starts Next. After 15 minutes without HTTP it stops, even with an open HMR socket. Refresh to wake it. `app-preview stop` and reboot clear the selection. `--start` uses an existing dev build. Limits are 3 GiB for development and 2 GiB for start. The proxy tries a user systemd scope or delegated cgroup, and monitors aggregate RSS. With neither kernel option available a burst can exceed the limit between samples.
+
+Install the trusted `~/.local/bin/app-preview-target` hook on the host and guests. It receives `vercel APP SHA BRANCH`, `dev APP` or `start APP`, verifies repository and target, and prints only the HTTPS URL. For isolated previews, configure the broker's `previewSprite`, install `hooks/preview-policy APP CONVEX_URL` to independently verify the development target and emit JSON with public URL overrides in `env` and any required root scripts in `include`, and run `preview-reaper.sh` under the keeper. The guest receives a source archive and public development origins. Routes needing private credentials can be unavailable.
+
+Run `sprite-preview-migrate NAME` to check for a drained machine. Coordinate with the owner and rerun with `--apply` when idle. Use `--preserve-scratch` before `--apply` to retain an audited standalone Node scratch server. If it owns 3401, the proxy uses 3411. The command refuses other existing slots and selected proxies, leaves T3 running, retires the old command, replaces the reaper and restarts the memory guard. Refresh the template before new forks. Only enable `reserveReceiver` if a separate receiver needs the public dev3 name.
 
 ## T3 updates
 
@@ -50,20 +60,20 @@ Jobs check out the pushed commit in a fresh worktree, run `project.install`, the
 
 `fleet.json` holds no secrets. Unknown or malformed settings stop every command.
 
-| Setting                     | Default                               | Meaning                                                                                                                        |
-| --------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `template`                  | `v2-golden`                           | Machine that new sandboxes and leases are forked from                                                                          |
-| `autoApprovePrefix`         | `v2-`                                 | Names whose creation, change and deletion need no approval. Empty approves nothing                                             |
-| `cpus`, `ramGiB`            | 16, 32                                | Size of a sandbox                                                                                                              |
-| `t3Bin`, `t3Base`, `t3Url`  | `~/.local/bin/t3`, `~/.t3`, port 3773 | The main machine's T3                                                                                                          |
-| `t3Login`                   | none                                  | Saved `{ t3Url, accessToken }` for thread checks. Without it each check issues a read-only session that lasts ten minutes      |
-| `driver`, `apiTransport`    | none                                  | Another platform's driver; or, for the Fly driver only, another way to reach the Sprites API                                   |
-| `hostSuffix`, `guestHome`   | `.sprites.app`, `/home/sprite`        | Domain of every machine, and the home folder inside it                                                                         |
-| `agentPackages`             | Claude Code, Codex                    | npm packages installed in the sandbox                                                                                          |
-| `publicDevUrls`             | `false`                               | Open `dev-url` ports to anyone with the link                                                                                   |
-| `gateOnly`                  | none                                  | Text that `run` refuses, so it only runs through `gate`                                                                        |
-| `hooksDir`, `requiredHooks` | `~/.config/sprites/hooks`, none       | Private hooks, and those that must be present                                                                                  |
-| `project`                   | empty repository                      | `repo`, `branch`, `dir` (under `work/`), `title`, `install`, and `dev` (the default `dev-url` command, which must use `$PORT`) |
+| Setting                     | Default                               | Meaning                                                                                                                   |
+| --------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `template`                  | `v2-golden`                           | Machine that new sandboxes and leases are forked from                                                                     |
+| `autoApprovePrefix`         | `v2-`                                 | Names whose creation, change and deletion need no approval. Empty approves nothing                                        |
+| `cpus`, `ramGiB`            | 16, 32                                | Size of a sandbox                                                                                                         |
+| `t3Bin`, `t3Base`, `t3Url`  | `~/.local/bin/t3`, `~/.t3`, port 3773 | The main machine's T3                                                                                                     |
+| `t3Login`                   | none                                  | Saved `{ t3Url, accessToken }` for thread checks. Without it each check issues a read-only session that lasts ten minutes |
+| `driver`, `apiTransport`    | none                                  | Another platform's driver; or, for the Fly driver only, another way to reach the Sprites API                              |
+| `hostSuffix`, `guestHome`   | `.sprites.app`, `/home/sprite`        | Domain of every machine, and the home folder inside it                                                                    |
+| `agentPackages`             | Claude Code, Codex                    | npm packages installed in the sandbox                                                                                     |
+| `publicDevUrls`             | `false`                               | Open the personal preview to anyone with the link                                                                         |
+| `gateOnly`                  | none                                  | Text that `run` refuses, so it only runs through `gate`                                                                   |
+| `hooksDir`, `requiredHooks` | `~/.config/sprites/hooks`, none       | Private hooks, and those that must be present                                                                             |
+| `project`                   | empty repository                      | `repo`, `branch`, `dir` (under `work/`), `title`, `install`, and optional legacy `dev` metadata                           |
 
 Lease names always start with `v2-release-`. Leases always use `api-v2.json`.
 
