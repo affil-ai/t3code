@@ -233,7 +233,11 @@ if is_lease "$name"; then
   if can expose; then api expose "$name"; fi
 elif [ "$name" != "$GOLDEN" ] && [ "$FLEET_PUBLIC_DEV_URLS" = true ] && grep -qx previews=yes <<<"$state"; then
   # The template and release workers never receive public preview links.
-  "$SPRITES_HERE/sprite-dev-open" "$name" >&2 || die "preview not opened; run sprite-dev-open $name"
+  if on "$name" 'test -x ~/.local/bin/app-preview && echo installed' | grep -qx installed; then
+    "$SPRITES_HERE/sprite-dev-open" "$name" >&2 || die "preview not opened; run sprite-dev-open $name"
+  else
+    log "legacy services retained; migrate after owner drain"
+  fi
 fi
 
 # 6. T3 answering on the public URL.

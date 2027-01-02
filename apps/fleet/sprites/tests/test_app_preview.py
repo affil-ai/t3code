@@ -100,11 +100,12 @@ echo '{"url":"https://disposable.example"}' """)
 
     def test_routine_bundle_keeps_existing_proxy_and_scratch(self):
         self.program("sprite-env", 'test "$2" = list || touch "$HOME/mutated"\ncat "$HOME/state"')
-        (self.home / "state").write_text(json.dumps({"services": {"dev": {}, "dev-proxy": {}}}))
-        subprocess.run([HERE / "preview-install.sh", "bundle", HERE], env=self.env,
-                       check=True, capture_output=True, timeout=10)
-        self.assertFalse((self.home / "mutated").exists())
-        self.assertFalse((self.bin / "app-preview").exists())
+        for services in ({"dev": {}}, {"dev": {}, "dev-proxy": {}}):
+            (self.home / "state").write_text(json.dumps({"services": services}))
+            subprocess.run([HERE / "preview-install.sh", "bundle", HERE], env=self.env,
+                           check=True, capture_output=True, timeout=10)
+            self.assertFalse((self.home / "mutated").exists())
+            self.assertFalse((self.bin / "app-preview").exists())
 
     def test_audited_scratch_server_keeps_its_port_and_service(self):
         self.program("sprite-env", """
